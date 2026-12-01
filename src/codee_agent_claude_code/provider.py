@@ -29,6 +29,7 @@ MODELS = [
     AgentModel("claude-opus-5-5", "Claude Opus 5.5", EFFORTS, "medium"),
     AgentModel("claude-opus-5", "Claude Opus 5", EFFORTS, "high"),
     AgentModel("claude-sonnet-5", "Claude Sonnet 5", EFFORTS, "high"),
+    AgentModel("claude-fable-5-2", "Claude Fable 5.2", EFFORTS, "high"),
     AgentModel("claude-fable-5-1", "Claude Fable 5.1", EFFORTS, "high"),
     AgentModel("claude-fable-5", "Claude Fable 5", EFFORTS, "high"),
     AgentModel("claude-opus-4-8", "Claude Opus 4.8", EFFORTS, "high"),

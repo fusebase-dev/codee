@@ -212,6 +212,14 @@ class ClaudeCodeAuthFailureTest(unittest.TestCase):
 
         self.assertIn(("claude-opus-5-5", "Claude Opus 5.5"), models)
 
+    def test_fable_5_2_is_available_in_the_model_catalog(self) -> None:
+        models = {model.id: model for model in self.agent.list_models()}
+
+        self.assertEqual(models["claude-fable-5-2"].name, "Claude Fable 5.2")
+        self.assertEqual(models["claude-fable-5-2"].efforts,
+                         ("low", "medium", "high", "xhigh", "max"))
+        self.assertEqual(models["claude-fable-5-2"].default_effort, "high")
+
     def test_the_catalog_carries_each_models_effort_levels(self) -> None:
         models = {model.id: model for model in self.agent.list_models()}
 
