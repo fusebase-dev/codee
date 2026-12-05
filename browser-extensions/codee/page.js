@@ -222,6 +222,8 @@ if (!globalThis.codeePage) {
 
   const STYLE = `
     :host { all: initial; }
+    /* The host is in the top layer: a page rule for ::backdrop must not paint the page. */
+    :host::backdrop { display: none !important; }
     .box { position: fixed; box-sizing: border-box; border: 2px solid #e54666; border-radius: 6px;
       background: rgba(229, 70, 102, .08); }
     .tag { position: absolute; left: -2px; bottom: 100%; margin-bottom: 4px; max-width: 320px;

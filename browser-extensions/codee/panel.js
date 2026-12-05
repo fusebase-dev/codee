@@ -921,21 +921,41 @@ async function clearHighlights() {
 
 // --- View -------------------------------------------------------------------
 
-const URL_PATTERN = /(https?:\/\/[^\s<>"'`]+[^\s<>"'`.,;:!?)\]])/;
+// Code blocks, code spans, markdown links and bare links: kept as they are, out of the mark rules.
+const KEEP_PATTERN = /^[ \t]*```[^\n]*\n([\s\S]*?)^[ \t]*```[ \t]*$|`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"'`]+[^\s<>"'`.,;:!?)\]*_])/gm;
+const SLOT = /\u0000(\d+)\u0000/;
+// Same marks as plain_text in speech.py, but lists keep a bullet.
+const MARKS = [
+  [/^[ \t]{0,3}#{1,6}\s+/gm, ""],
+  [/^[ \t]{0,3}> ?/gm, ""],
+  [/^([ \t]*)[-*+]\s+/gm, "$1• "],
+  [/(\*{1,3})(\S(?:.*?\S)?)\1/g, "$2"],
+  [/(?<!\w)(_{1,3})(\S(?:.*?\S)?)\1(?!\w)/g, "$2"],
+  [/`+/g, ""],
+];
 
-// Text with clickable links, without HTML from the answer.
+// Answer text without markdown marks, with clickable links, without HTML from the answer.
 function linked(text) {
+  const kept = [];
+  let plain = text.replace(KEEP_PATTERN, (match, block, code, label, url, bare) => {
+    if (url) kept.push({ text: label.replace(/[*_`]/g, ""), url });
+    else if (bare) kept.push({ text: bare, url: bare });
+    else kept.push({ text: block?.replace(/\n$/, "") ?? code });
+    return `\u0000${kept.length - 1}\u0000`;
+  });
+  for (const [pattern, replacement] of MARKS) plain = plain.replace(pattern, replacement);
   const fragment = document.createDocumentFragment();
-  text.split(URL_PATTERN).forEach((part, index) => {
-    if (index % 2 === 0) {
-      fragment.append(part);
+  plain.split(SLOT).forEach((part, index) => {
+    const item = index % 2 === 0 ? { text: part } : kept[Number(part)];
+    if (!item.url) {
+      fragment.append(item.text);
       return;
     }
     const anchor = document.createElement("a");
-    anchor.href = part;
+    anchor.href = item.url;
     anchor.target = "_blank";
     anchor.rel = "noopener noreferrer";
-    anchor.textContent = part;
+    anchor.textContent = item.text;
     fragment.append(anchor);
   });
   return fragment;
