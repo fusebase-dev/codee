@@ -1,7 +1,10 @@
+import io
+import json
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from contextlib import closing
 from pathlib import Path
 
@@ -178,6 +181,20 @@ class VoiceTest(Case):
         while agent_requests.get(self.context, message_id).status in (
                 "queued", "running") and time.monotonic() < deadline:
             time.sleep(0.02)
+
+
+    def test_the_extension_zip_has_this_codee_address(self) -> None:
+        response = self.plugin.serve_http(None, "codee-extension.zip", {})
+        self.assertEqual(response.media_type, "application/zip")
+        with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
+            names = archive.namelist()
+            config = json.loads(archive.read("codee/config.json"))
+            manifest = json.loads(archive.read("codee/manifest.json"))
+        self.assertEqual(config, {"codeeUrl": BASE})
+        self.assertEqual(manifest["side_panel"]["default_path"], "panel.html")
+        self.assertIn("codee/panel.js", names)
+        self.assertEqual(names.count("codee/config.json"), 1)
+        self.assertIsNone(self.plugin.serve_http(None, "other.zip", {}))
 
 
 class LocalTest(Case):
