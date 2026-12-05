@@ -59,8 +59,9 @@ class LoadedPlugins:
 
 # The plugins shipped inside codee-agent, by NAME: nothing to install, and
 # still plugins (a card on the Plugins page, settings, on/off). An old copy
-# installed on its own (codee-teams before it moved here) is left out.
-BUILT_IN_PLUGINS = ("teams", "files", "mcp")
+# installed on its own (codee-teams, codee-voice before they moved here) is
+# left out.
+BUILT_IN_PLUGINS = ("teams", "files", "mcp", "voice")
 
 
 def _built_in_sources() -> list[PluginSource]:
@@ -83,8 +84,12 @@ def _built_in_sources() -> list[PluginSource]:
         from codee_mcp.plugin import McpPlugin
         return McpPlugin
 
+    def voice():
+        from codee_voice.plugin import VoicePlugin
+        return VoicePlugin
+
     return [PluginSource(load, "codee-agent", version)
-            for load in (teams, files, mcp)]
+            for load in (teams, files, mcp, voice)]
 
 
 @lru_cache(maxsize=1)
