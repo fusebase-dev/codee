@@ -20,7 +20,14 @@ async function ask() {
   $("title").textContent = "Done. You can close this tab";
   $("text").textContent = "Go back to the Codee side panel and talk.";
   chrome.runtime.sendMessage({ micAllowed: true }).catch(() => {}); // no panel open
-  setTimeout(async () => chrome.tabs.remove((await chrome.tabs.getCurrent()).id), 1200);
+  setTimeout(closeTab, 1200);
+}
+
+// Go back to the page the user talks about, then close this tab.
+async function closeTab() {
+  const back = Number(new URLSearchParams(location.search).get("back"));
+  if (back) await chrome.tabs.update(back, { active: true }).catch(() => {}); // the tab was closed
+  chrome.tabs.remove((await chrome.tabs.getCurrent()).id);
 }
 
 $("again").addEventListener("click", ask);

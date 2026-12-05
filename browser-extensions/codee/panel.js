@@ -379,6 +379,7 @@ function finishRecording(send = true) {
 }
 
 async function transcribe(audio) {
+  const startChat = chat; // New chat makes a new object
   transcribing = true;
   render();
   const form = new FormData();
@@ -388,6 +389,7 @@ async function transcribe(audio) {
     ({ text } = await call("/transcribe", { method: "POST", body: form }));
   } catch (error) {
     transcribing = false;
+    if (chat !== startChat) return render();
     const item = {
       kind: "error", text: `Codee could not turn your speech into text. ${error.message}`, retryAudio: true,
     };
@@ -400,6 +402,7 @@ async function transcribe(audio) {
   }
   transcribing = false;
   failedAudio = null;
+  if (chat !== startChat) return render();
   if (text.trim()) send(text);
   else failed(NOT_HEARD);
 }
@@ -428,7 +431,8 @@ function speechParts(text) {
     part += piece;
   }
   close();
-  return parts.filter((item) => /[\p{L}\p{N}]/u.test(item));
+  // The server removes code fences too: a part of only fence lines gets 400.
+  return parts.filter((item) => /[\p{L}\p{N}]/u.test(item.replace(/^\s*(```|~~~).*$/gm, "")));
 }
 
 async function readAloud(text) {
@@ -499,7 +503,8 @@ function toggleSpeaker() {
 }
 
 function allowMic() {
-  chrome.tabs.create({ url: chrome.runtime.getURL("mic.html") });
+  // mic.html goes back to this tab when it closes; Chrome would show the last tab.
+  chrome.tabs.create({ url: chrome.runtime.getURL(`mic.html?back=${targetId ?? ""}`) });
 }
 
 // --- Page data (debugger) ---------------------------------------------------
@@ -939,7 +944,7 @@ function itemNode(item) {
   if (item.kind === "bot") {
     const tools = document.createElement("div");
     tools.className = "tools";
-    tools.append(smallButton("Read again", () => readAloud(item.text)));
+    tools.append(smallButton("Read again", () => readAloud(item.text), Boolean(recording)));
     node.append(tools);
   }
   return node;
