@@ -260,5 +260,15 @@ class SkillTest(Case):
                       f"--link {LINK}", text)
 
 
+class ConsoleLineTest(unittest.TestCase):
+    def test_browser_entry_without_line(self):
+        # Chrome log entries (404, CORS) often have a URL but no line.
+        out = browser.show_console({"entries": [
+            {"time": 0, "level": "error", "source": "browser",
+             "text": "404", "url": "https://a.example/nope", "line": ""}]})
+        self.assertEqual(out[-1], "00:00:00.000 error browser: 404"
+                                  " (https://a.example/nope)")
+
+
 if __name__ == "__main__":
     sys.exit(unittest.main())

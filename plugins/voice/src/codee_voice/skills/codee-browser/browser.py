@@ -157,7 +157,10 @@ def show_console(result: dict) -> list[str]:
         line = (f"{moment} {entry.get('level', '')} {entry.get('source', '')}"
                 f": {cut(entry.get('text'), MAX_ENTRY)}")
         if entry.get("url"):
-            line += f" ({cut(entry['url'], MAX_URL)}:{entry.get('line', '')})"
+            where = cut(entry["url"], MAX_URL)
+            if entry.get("line"):
+                where += f":{entry['line']}"
+            line += f" ({where})"
         lines.append(line)
     return lines
 

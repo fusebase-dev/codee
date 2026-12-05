@@ -91,6 +91,8 @@ async function connect(relinked = false) {
   connected = true;
   render();
   if (chat.pending?.id) poll();
+  syncDebugger();
+  runCommandLoop();
 }
 
 const PROBLEMS = {
@@ -157,6 +159,7 @@ async function updateHost() {
     host = "";
   }
   render();
+  syncDebugger();
 }
 
 function watchTarget() {
@@ -495,6 +498,321 @@ function allowMic() {
   chrome.tabs.create({ url: chrome.runtime.getURL("mic.html") });
 }
 
+// --- Page data (debugger) ---------------------------------------------------
+
+const DEBUG_STOPPED = "Debugging was stopped, so Codee cannot read the console and network.";
+const CANNOT_READ = "Codee cannot read this kind of page (chrome:// pages, the Chrome Web Store and other extensions).";
+// ponytail: fixed cap per list, the oldest go first; the CLI shows only the newest anyway.
+const MAX_KEPT = 1000;
+
+let debugTabId = null;
+let debugState = "off"; // off, attached or stopped (Cancel on the Chrome bar)
+let debugError = "";
+let debugPort = null;
+let debugChain = Promise.resolve();
+let mainFrameId = "";
+let targetUnreadable = false;
+// Since the last main-frame navigation, or since the attach.
+let pageData = { requests: [], console: [], captureStart: "" };
+let requestById = new Map();
+
+function cannotRead(url) {
+  return !/^(https?|file):/.test(url || "")
+    || /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/.test(url);
+}
+
+// background.js detaches when this port disconnects, that is when the panel closes.
+function openDebugPort() {
+  debugPort = chrome.runtime.connect({ name: "debugger" });
+  if (debugState === "attached") debugPort.postMessage({ tabId: debugTabId });
+  // The service worker stopped: connect again, so it can still detach.
+  debugPort.onDisconnect.addListener(openDebugPort);
+}
+
+function resetPageData() {
+  pageData = { requests: [], console: [], captureStart: new Date().toISOString() };
+  requestById = new Map();
+}
+
+function keep(list, item) {
+  list.push(item);
+  if (list.length > MAX_KEPT) requestById.delete(list.shift().id);
+}
+
+// One attach at a time, in call order.
+function syncDebugger() {
+  debugChain = debugChain.then(attachTarget).catch((error) => {
+    debugError = error.message;
+    render();
+  });
+}
+
+async function attachTarget() {
+  if (!connected) return;
+  let tab = null;
+  try {
+    tab = await targetTab();
+  } catch {
+    // the fixed tab was closed
+  }
+  const tabId = tab?.id ?? null;
+  targetUnreadable = Boolean(tab) && cannotRead(tab.url);
+  if (debugState === "stopped" || (debugState === "attached" && tabId === debugTabId && !targetUnreadable)) {
+    render();
+    return;
+  }
+  if (debugState === "attached") {
+    debugState = "off";
+    await chrome.debugger.detach({ tabId: debugTabId }).catch(() => {});
+  }
+  debugTabId = tabId;
+  debugError = "";
+  resetPageData();
+  debugPort.postMessage({ tabId: null });
+  if (tabId === null || targetUnreadable) {
+    render();
+    return;
+  }
+  try {
+    await chrome.debugger.attach({ tabId }, "1.3");
+  } catch (error) {
+    // "Already attached": the panel opened again before background.js detached.
+    if (!/already attached/i.test(error.message)) throw error;
+  }
+  debugState = "attached";
+  debugPort.postMessage({ tabId });
+  // Runtime and Log also send the messages that the page wrote before the attach.
+  for (const domain of ["Page", "Network", "Runtime", "Log"]) {
+    await chrome.debugger.sendCommand({ tabId }, `${domain}.enable`);
+  }
+  const { frameTree } = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
+  mainFrameId = frameTree.frame.id;
+  render();
+}
+
+function reconnectDebugger() {
+  debugState = "off";
+  syncDebugger();
+}
+
+function debuggerDetached(source, reason) {
+  if (source.tabId !== debugTabId || debugState !== "attached") return;
+  debugState = reason === "canceled_by_user" ? "stopped" : "off";
+  if (debugState === "off") syncDebugger(); // for example, the page went to chrome://
+  render();
+}
+
+chrome.debugger.onDetach.addListener(debuggerDetached);
+
+function remoteText(value) {
+  if (value.value !== undefined) return typeof value.value === "string" ? value.value : JSON.stringify(value.value);
+  if (value.unserializableValue) return value.unserializableValue;
+  const properties = value.preview?.properties;
+  if (properties && value.subtype !== "error") {
+    const inner = properties.map((property) => `${property.name}: ${property.value}`).join(", ");
+    return value.subtype === "array" ? `[${inner}]` : `{${inner}}`;
+  }
+  return value.description ?? value.type;
+}
+
+const LEVELS = { warning: "warn", verbose: "debug", assert: "error" };
+
+const DEBUGGER_EVENTS = {
+  "Network.requestWillBeSent"(params) {
+    if (params.redirectResponse) {
+      const hop = requestById.get(params.requestId);
+      if (hop) {
+        hop.status = params.redirectResponse.status;
+        hop.mime = params.redirectResponse.mimeType;
+        hop.ms = Math.round((params.timestamp - hop.start) * 1000);
+      }
+    } else if (params.type === "Document" && params.frameId === mainFrameId
+      && params.requestId === params.loaderId) {
+      resetPageData(); // a new page in the tab
+    }
+    const request = {
+      id: params.requestId, start: params.timestamp, method: params.request.method, url: params.request.url,
+      type: params.type || "", status: 0, mime: "", size: 0, ms: 0, error: "",
+    };
+    requestById.set(request.id, request);
+    keep(pageData.requests, request);
+  },
+  "Network.responseReceived"(params) {
+    const request = requestById.get(params.requestId);
+    if (!request) return;
+    request.status = params.response.status;
+    request.mime = params.response.mimeType;
+  },
+  "Network.loadingFinished"(params) {
+    const request = requestById.get(params.requestId);
+    if (!request) return;
+    request.size = params.encodedDataLength;
+    request.ms = Math.round((params.timestamp - request.start) * 1000);
+  },
+  "Network.loadingFailed"(params) {
+    const request = requestById.get(params.requestId);
+    if (!request) return;
+    request.ms = Math.round((params.timestamp - request.start) * 1000);
+    request.error = [
+      params.errorText,
+      params.blockedReason && `blocked: ${params.blockedReason}`,
+      params.corsErrorStatus && `CORS: ${params.corsErrorStatus.corsError}`,
+    ].filter(Boolean).join(", ");
+  },
+  "Page.frameNavigated"(params) {
+    if (!params.frame.parentId) mainFrameId = params.frame.id;
+  },
+  "Runtime.consoleAPICalled"(params) {
+    const frame = params.stackTrace?.callFrames?.[0];
+    keep(pageData.console, {
+      time: params.timestamp, level: LEVELS[params.type] || params.type, source: "console",
+      text: params.args.map(remoteText).join(" "), url: frame?.url || "", line: frame ? frame.lineNumber + 1 : "",
+    });
+  },
+  "Runtime.exceptionThrown"(params) {
+    const details = params.exceptionDetails;
+    keep(pageData.console, {
+      time: params.timestamp, level: "error", source: "exception",
+      text: details.exception?.description || details.text, url: details.url || "",
+      line: details.url ? details.lineNumber + 1 : "",
+    });
+  },
+  "Log.entryAdded"(params) {
+    const entry = params.entry;
+    keep(pageData.console, {
+      time: entry.timestamp, level: LEVELS[entry.level] || entry.level, source: "browser",
+      text: entry.text, url: entry.url || "", line: entry.lineNumber === undefined ? "" : entry.lineNumber + 1,
+    });
+  },
+};
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (source.tabId === debugTabId && debugState === "attached") DEBUGGER_EVENTS[method]?.(params);
+});
+
+// --- Browser commands -------------------------------------------------------
+
+async function readableTab() {
+  const tab = await targetTab().catch(() => null);
+  if (!tab) throw new Error("No tab is open in the window of the Codee panel.");
+  if (cannotRead(tab.url)) throw new Error(CANNOT_READ);
+  return tab;
+}
+
+function debuggerReady(tab) {
+  if (debugState === "stopped") throw new Error(DEBUG_STOPPED);
+  if (debugState !== "attached" || debugTabId !== tab.id) {
+    throw new Error(`Codee could not connect to this tab${debugError ? `: ${debugError}` : ""}. Try again.`);
+  }
+}
+
+async function inTab(tabId, func) {
+  const [frame] = await chrome.scripting.executeScript({ target: { tabId }, func });
+  return frame.result;
+}
+
+async function screenshot() {
+  const tab = await readableTab();
+  const image = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+  const view = await inTab(tab.id, () => ({ width: innerWidth, height: innerHeight, dpr: devicePixelRatio }));
+  return { url: tab.url, title: tab.title, ...view, png: image.slice(image.indexOf(",") + 1) };
+}
+
+async function info() {
+  const tab = await readableTab();
+  debuggerReady(tab);
+  const page = await inTab(tab.id, () => ({
+    userAgent: navigator.userAgent,
+    language: navigator.language,
+    platform: navigator.userAgentData?.platform || navigator.platform,
+    width: innerWidth,
+    height: innerHeight,
+  }));
+  const requests = pageData.requests.map(({ id, start, ...request }) => request);
+  return { url: tab.url, title: tab.title, ...page, captureStart: pageData.captureStart, requests };
+}
+
+async function readConsole() {
+  debuggerReady(await readableTab());
+  return { entries: [...pageData.console] };
+}
+
+function counted(count, word) {
+  return `${count} ${word}${count === 1 ? "" : "s"}`;
+}
+
+// Each command shows as a grey line in the chat, so the user knows what Codee read.
+const COMMANDS = {
+  screenshot: { icon: "📷", what: "take a screenshot", run: screenshot, line: () => "Took a screenshot of this tab" },
+  info: {
+    icon: "🌐",
+    what: "read the page data",
+    run: info,
+    line: (result) => {
+      const failedCount = result.requests.filter((request) => request.error || request.status >= 400).length;
+      return `Read the page data: ${counted(result.requests.length, "request")}`
+        + (failedCount ? `, ${failedCount} failed` : "");
+    },
+  },
+  console: {
+    icon: "⌨",
+    what: "read the console",
+    run: readConsole,
+    line: (result) => {
+      const errors = result.entries.filter((entry) => entry.level === "error").length;
+      const warnings = result.entries.filter((entry) => entry.level === "warn").length;
+      if (!errors && !warnings) return "Read the console: no errors or warnings";
+      return `Read the console: ${[errors && counted(errors, "error"), warnings && counted(warnings, "warning")]
+        .filter(Boolean).join(", ")}`;
+    },
+  },
+};
+
+let commandLoop = false;
+
+// Long poll: the plugin answers when the agent sends a command, or after 25 seconds.
+async function runCommandLoop() {
+  if (commandLoop) return;
+  commandLoop = true;
+  while (connected) {
+    let command = null;
+    try {
+      ({ command } = await call(`/commands?link=${encodeURIComponent(link)}`));
+    } catch (error) {
+      if (error.kind === "signin" || error.kind === "voiceoff") showProblem(error);
+      else if (error.kind === "relink") connect();
+      else await new Promise((resolve) => setTimeout(resolve, 3000));
+      continue;
+    }
+    if (command) await runCommand(command);
+  }
+  commandLoop = false;
+}
+
+async function runCommand({ id, name, args }) {
+  const command = COMMANDS[name];
+  let result = null;
+  let error = "";
+  try {
+    if (!command) throw new Error(`The Codee extension does not know the command "${name}". Update the extension.`);
+    result = await command.run(args || {});
+  } catch (failure) {
+    error = failure.message || String(failure);
+  }
+  chat.items.push({
+    kind: "act",
+    icon: command?.icon || "⚠",
+    text: error ? `Could not ${command?.what || `run ${name}`}: ${error}` : command.line(result),
+  });
+  save();
+  render();
+  try {
+    await post(`/commands/${id}/result`, error ? { error } : { result });
+  } catch {
+    // 409: the agent stopped waiting for this command.
+  }
+}
+
 // --- View -------------------------------------------------------------------
 
 const URL_PATTERN = /(https?:\/\/[^\s<>"'`]+[^\s<>"'`.,;:!?)\]])/;
@@ -530,7 +848,13 @@ function itemNode(item) {
     }
     return node;
   }
-  node.className = { me: "msg me", bot: "msg bot", note: "note" }[item.kind];
+  node.className = { me: "msg me", bot: "msg bot", note: "note", act: "act" }[item.kind];
+  if (item.kind === "act") {
+    const icon = document.createElement("i");
+    icon.setAttribute("aria-hidden", "true");
+    icon.textContent = item.icon;
+    node.append(icon);
+  }
   node.append(item.kind === "bot" ? linked(item.text) : item.text);
   if (item.kind === "bot") {
     const tools = document.createElement("div");
@@ -558,6 +882,23 @@ function micBar() {
   const text = document.createElement("span");
   text.textContent = "Chrome needs your permission to use the microphone.";
   node.append(text, smallButton("Allow", allowMic));
+  return node;
+}
+
+function debugStoppedBar() {
+  const node = document.createElement("div");
+  node.className = "bar warn";
+  node.setAttribute("role", "alert");
+  const text = document.createElement("span");
+  text.textContent = DEBUG_STOPPED;
+  node.append(text, smallButton("Reconnect", reconnectDebugger));
+  return node;
+}
+
+function unreadableBar() {
+  const node = document.createElement("div");
+  node.className = "bar info";
+  node.textContent = "Codee cannot read this kind of page (chrome:// pages and the Chrome Web Store). Open a website tab.";
   return node;
 }
 
@@ -631,6 +972,8 @@ function render() {
   log.hidden = !connected;
   log.replaceChildren(...chat.items.map(itemNode));
   if (needMic && connected) log.append(micBar());
+  if (connected && debugState === "stopped") log.append(debugStoppedBar());
+  else if (connected && targetUnreadable) log.append(unreadableBar());
   log.lastElementChild?.scrollIntoView({ block: "end" });
 
   const text = $("text");
@@ -712,6 +1055,7 @@ async function start() {
     chat.items.push({ kind: "error", text: "The last message was not sent.", retry: chat.items.at(-1)?.text });
     save();
   }
+  openDebugPort();
   watchTarget();
   render();
   await connect();

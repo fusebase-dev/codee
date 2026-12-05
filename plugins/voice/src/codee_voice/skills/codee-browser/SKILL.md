@@ -36,6 +36,10 @@ The user sees a grey line in the panel for each command; no confirmation.
 - Highlight the parts you talk about and say their numbers in your answer
   ("box 2 is the Save button"). Keep notes short: they show on the page.
 - When the topic changes, run `clear` before you draw new boxes.
+- `info` lists only the requests since the panel connected to the tab (see
+  "Network capture since"). If a request you need is missing, ask the user to
+  reload the page, then run `info` again. `console` also has the messages from
+  before the panel connected.
 - A long output ends with "(N more not shown)". Use a narrower selector to see more.
 - Password values are never read.
 
