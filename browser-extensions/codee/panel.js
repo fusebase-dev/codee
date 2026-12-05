@@ -1,5 +1,5 @@
 "use strict";
-// Side panel: the connection to Codee and the text chat.
+// Side panel: the connection to Codee, the text chat and the voice.
 // The routes are in plugins/voice/src/codee_voice/api.py.
 
 const API = "/voice/api";
@@ -30,6 +30,9 @@ async function call(path, options = {}) {
   } catch {
     throw new ApiError("offline", "Codee is not reachable.");
   }
+  if (options.audio && response.ok && response.headers.get("content-type")?.startsWith("audio/")) {
+    return response.blob();
+  }
   // The sign-in proxy answers with a redirect or its own page, not with JSON.
   if (response.type === "opaqueredirect" || response.status === 401) {
     throw new ApiError("signin", "Sign in to Codee");
@@ -53,11 +56,12 @@ async function call(path, options = {}) {
   throw new ApiError("error", body.error || "Something went wrong. Try again.");
 }
 
-function post(path, body) {
+function post(path, body, extra = {}) {
   return call(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    ...extra,
   });
 }
 
@@ -197,7 +201,8 @@ function failed(message, retryText) {
 
 function retry(item) {
   chat.items.splice(chat.items.indexOf(item), 1);
-  submit(item.retry);
+  if (item.retryAudio) transcribe(failedAudio.audio);
+  else submit(item.retry);
 }
 
 function poll() {
@@ -224,7 +229,9 @@ function poll() {
     pending.status = reply.status;
     if (reply.status === "succeeded") {
       chat.pending = null;
-      chat.items.push({ kind: "bot", text: reply.answer || "Codee finished without an answer." });
+      const answer = reply.answer || "Codee finished without an answer.";
+      chat.items.push({ kind: "bot", text: answer });
+      if (speakerOn) readAloud(answer);
     } else if (reply.status === "failed") {
       chat.pending = null;
       chat.items.push({ kind: "error", text: reply.error || "Codee could not answer." });
@@ -240,6 +247,10 @@ function poll() {
 }
 
 async function stop() {
+  if (reading) {
+    stopReading();
+    return;
+  }
   const pending = chat.pending;
   if (!pending?.id) return;
   $("stop").disabled = true;
@@ -252,12 +263,236 @@ async function stop() {
 }
 
 function newChat() {
+  finishRecording(false);
+  stopReading();
   if (chat.pending?.id) post(`/messages/${encodeURIComponent(chat.pending.id)}/cancel`, {}).catch(() => {});
   clearTimeout(pollTimer);
   chat = { sessionId: "", items: [], pending: null };
   save();
   render();
   $("text").focus();
+}
+
+// --- Voice ------------------------------------------------------------------
+
+const SILENCE_MS = 1500; // silence after speech that sends the recording
+const NO_SPEECH_MS = 8000;
+const MAX_RECORDING_MS = 3 * 60 * 1000;
+// RMS level of the microphone signal (0 to 1) that counts as speech.
+// ponytail: fixed level; measure the room noise first if loud rooms never send.
+const SPEECH_LEVEL = 0.02;
+const NOT_HEARD = "I did not hear anything. Try again.";
+
+let speakerOn = true;
+let opening = false; // getUserMedia is not done yet
+let recording = null;
+let transcribing = false;
+let reading = null;
+let needMic = false;
+let failedAudio = null; // { audio, item }: the recording that Try again sends again
+
+async function micClick() {
+  if (recording) {
+    finishRecording();
+    return;
+  }
+  stopReading();
+  if (!connected || chat.pending || transcribing || opening) return;
+  opening = true;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (error) {
+    // A side panel cannot show the Chrome prompt: getUserMedia fails at once.
+    if (error.name === "NotAllowedError") needMic = true;
+    else failed("Chrome found no microphone. Connect one and try again.");
+    render();
+    return;
+  } finally {
+    opening = false;
+  }
+  needMic = false;
+  startRecording(stream);
+}
+
+function startRecording(stream) {
+  const recorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
+  const audioContext = new AudioContext();
+  const analyser = audioContext.createAnalyser();
+  analyser.fftSize = 1024;
+  audioContext.createMediaStreamSource(stream).connect(analyser);
+  const samples = new Float32Array(analyser.fftSize);
+  const chunks = [];
+  const rec = { recorder, started: Date.now(), heard: false, lastSpeech: 0, levels: [], send: true };
+
+  recorder.ondataavailable = (event) => chunks.push(event.data);
+  recorder.onstop = () => {
+    stream.getTracks().forEach((track) => track.stop());
+    audioContext.close();
+    if (rec.send) transcribe(new Blob(chunks, { type: recorder.mimeType }));
+  };
+  rec.timer = setInterval(() => {
+    analyser.getFloatTimeDomainData(samples);
+    let sum = 0;
+    for (const sample of samples) sum += sample * sample;
+    const level = Math.sqrt(sum / samples.length);
+    const now = Date.now();
+    if (level > SPEECH_LEVEL) {
+      rec.heard = true;
+      rec.lastSpeech = now;
+    }
+    rec.levels = [...rec.levels.slice(-5), level];
+    if (rec.heard && now - rec.lastSpeech > SILENCE_MS) {
+      finishRecording();
+    } else if (!rec.heard && now - rec.started > NO_SPEECH_MS) {
+      finishRecording(false);
+      failed(NOT_HEARD);
+    } else if (now - rec.started > MAX_RECORDING_MS) {
+      finishRecording();
+    } else {
+      renderLive();
+    }
+  }, 50);
+
+  recording = rec;
+  recorder.start();
+  render();
+}
+
+// send = false drops the recording.
+function finishRecording(send = true) {
+  const rec = recording;
+  if (!rec) return;
+  recording = null;
+  rec.send = send;
+  clearInterval(rec.timer);
+  transcribing = send; // until onstop gives the audio to transcribe()
+  rec.recorder.stop();
+  render();
+}
+
+async function transcribe(audio) {
+  transcribing = true;
+  render();
+  const form = new FormData();
+  form.append("audio", audio, "speech.webm");
+  let text;
+  try {
+    ({ text } = await call("/transcribe", { method: "POST", body: form }));
+  } catch (error) {
+    transcribing = false;
+    const item = {
+      kind: "error", text: `Codee could not turn your speech into text. ${error.message}`, retryAudio: true,
+    };
+    failedAudio = { audio, item };
+    chat.items.push(item);
+    save();
+    render();
+    if (error.kind === "signin" || error.kind === "voiceoff") showProblem(error);
+    return;
+  }
+  transcribing = false;
+  failedAudio = null;
+  if (text.trim()) send(text);
+  else failed(NOT_HEARD);
+}
+
+// The first part is short, so the first sound comes in about 4 seconds. Each next
+// part downloads while the current one plays (1500 characters take about 12 seconds).
+function speechParts(text) {
+  const parts = [];
+  let part = "";
+  const limit = () => (parts.length ? 1500 : 400);
+  const close = () => {
+    if (part.trim()) parts.push(part.trim());
+    part = "";
+  };
+  // Each piece is a sentence or a line with its end space.
+  for (let piece of text.split(/(?<=[.!?]\s|\n)/)) {
+    if (part.length + piece.length > limit()) close();
+    while (piece.length > limit()) {
+      // One sentence longer than a part: cut it at a space.
+      const space = piece.lastIndexOf(" ", limit());
+      const cut = space > 0 ? space : limit();
+      part = piece.slice(0, cut);
+      close();
+      piece = piece.slice(cut);
+    }
+    part += piece;
+  }
+  close();
+  return parts.filter((item) => /[\p{L}\p{N}]/u.test(item));
+}
+
+async function readAloud(text) {
+  stopReading();
+  const parts = speechParts(text);
+  if (!parts.length) return;
+  const run = { audio: new Audio(), stopped: false, stop: () => {} };
+  reading = run;
+  render();
+  const download = (part) => {
+    const request = post("/speech", { text: part }, { audio: true });
+    request.catch(() => {}); // the loop handles the error when it waits for this part
+    return request;
+  };
+  let next = download(parts[0]);
+  try {
+    for (let index = 0; index < parts.length && !run.stopped; index++) {
+      const audio = await next;
+      next = index + 1 < parts.length ? download(parts[index + 1]) : null;
+      if (!run.stopped) await play(run, audio);
+    }
+  } catch (error) {
+    // NotAllowedError: Chrome blocks sound before the first click in the panel.
+    if (!run.stopped && error.name !== "NotAllowedError") {
+      failed(`Codee could not read the answer aloud. ${error.message}`);
+    }
+  } finally {
+    if (reading === run) {
+      reading = null;
+      render();
+    }
+  }
+}
+
+function play(run, audio) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(audio);
+    const done = (error) => {
+      URL.revokeObjectURL(url);
+      run.stop = () => {};
+      if (error) reject(error);
+      else resolve();
+    };
+    run.stop = () => {
+      run.audio.pause();
+      done();
+    };
+    run.audio.onended = () => done();
+    run.audio.onerror = () => done(new Error("The sound did not play."));
+    run.audio.src = url;
+    run.audio.play().catch(done);
+  });
+}
+
+function stopReading() {
+  if (!reading) return;
+  reading.stopped = true;
+  reading.stop();
+  reading = null;
+  render();
+}
+
+function toggleSpeaker() {
+  speakerOn = !speakerOn;
+  chrome.storage.local.set({ speakerOn });
+  if (!speakerOn) stopReading();
+  render();
+}
+
+function allowMic() {
+  chrome.tabs.create({ url: chrome.runtime.getURL("mic.html") });
 }
 
 // --- View -------------------------------------------------------------------
@@ -290,21 +525,53 @@ function itemNode(item) {
     const text = document.createElement("span");
     text.textContent = item.text;
     node.append(text);
-    if (item.retry) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "small";
-      button.textContent = "Try again";
-      button.disabled = !connected || Boolean(chat.pending);
-      button.addEventListener("click", () => retry(item));
-      node.append(button);
+    if (item.retry || (item.retryAudio && failedAudio?.item === item)) {
+      node.append(smallButton("Try again", () => retry(item), !canTalk()));
     }
     return node;
   }
   node.className = { me: "msg me", bot: "msg bot", note: "note" }[item.kind];
   node.append(item.kind === "bot" ? linked(item.text) : item.text);
+  if (item.kind === "bot") {
+    const tools = document.createElement("div");
+    tools.className = "tools";
+    tools.append(smallButton("Read again", () => readAloud(item.text)));
+    node.append(tools);
+  }
   return node;
 }
+
+function smallButton(label, action, disabled = false) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "small";
+  button.textContent = label;
+  button.disabled = disabled;
+  button.addEventListener("click", action);
+  return button;
+}
+
+function micBar() {
+  const node = document.createElement("div");
+  node.className = "bar warn";
+  node.setAttribute("role", "alert");
+  const text = document.createElement("span");
+  text.textContent = "Chrome needs your permission to use the microphone.";
+  node.append(text, smallButton("Allow", allowMic));
+  return node;
+}
+
+// The user can send a new message: by text or by voice.
+function canTalk() {
+  return connected && !chat.pending && !recording && !transcribing;
+}
+
+const ICONS = {
+  mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
+  send: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+  speakerOn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/></svg>',
+  speakerOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 10l4 4M21 10l-4 4"/></svg>',
+};
 
 function clock(started) {
   const seconds = Math.max(0, Math.floor((Date.now() - started) / 1000));
@@ -314,15 +581,29 @@ function clock(started) {
 function renderLive() {
   const pending = chat.pending;
   let text = "";
-  if (pending && connected) {
+  if (recording) {
+    text = `Listening ${clock(recording.started)}. Sends after a short pause, or click to send.`;
+  } else if (transcribing) {
+    text = "Turning your speech into text";
+  } else if (pending && connected) {
     text = pending.status === "running"
       ? `Codee is working ${clock(pending.started)}`
       : `Waiting for a free agent ${clock(pending.started)}`;
+  } else if (reading) {
+    text = "Reading aloud";
   } else if (connected) {
     text = host ? `Codee sees ${host}` : "";
   }
   if ($("live").textContent !== text) $("live").textContent = text;
-  $("stop").hidden = !(connected && pending?.id);
+  $("meter").hidden = !recording;
+  if (recording) {
+    $("meter").replaceChildren(...recording.levels.map((level) => {
+      const bar = document.createElement("span");
+      bar.style.height = `${Math.min(16, 2 + level * 150)}px`;
+      return bar;
+    }));
+  }
+  $("stop").hidden = !(reading || (connected && pending?.id));
   if (!pending) $("stop").disabled = false;
 }
 
@@ -330,6 +611,11 @@ function render() {
   $("dot").className = connected ? "dot" : "dot off";
   $("state").textContent = connected ? "Connected" : problem?.state || "Connecting";
   $("newChat").hidden = !connected;
+  const speaker = $("speaker");
+  speaker.hidden = !connected;
+  speaker.setAttribute("aria-pressed", String(speakerOn));
+  speaker.title = speakerOn ? "Answers are read aloud. Click to turn off." : "Answers are not read aloud. Click to turn on.";
+  speaker.innerHTML = speakerOn ? ICONS.speakerOn : ICONS.speakerOff;
 
   const showProblemScreen = !connected && problem;
   $("screen").hidden = !showProblemScreen;
@@ -344,14 +630,23 @@ function render() {
   const log = $("log");
   log.hidden = !connected;
   log.replaceChildren(...chat.items.map(itemNode));
+  if (needMic && connected) log.append(micBar());
   log.lastElementChild?.scrollIntoView({ block: "end" });
 
   const text = $("text");
-  const ready = connected && !chat.pending;
+  const ready = canTalk();
   text.disabled = !ready;
-  text.placeholder = connected ? (chat.pending ? "Wait for the answer" : "Type a message")
-    : problem?.placeholder || "Connecting";
+  text.placeholder = !connected ? problem?.placeholder || "Connecting"
+    : chat.pending ? "Wait for the answer"
+      : recording || transcribing ? "Listening" : "Type a message";
   $("send").disabled = !ready;
+  const mic = $("mic");
+  mic.disabled = !recording && !ready;
+  mic.classList.toggle("rec", Boolean(recording));
+  mic.setAttribute("aria-label", recording ? "Send now" : "Talk");
+  mic.title = recording ? "Send now" : "Click and speak";
+  const icon = recording ? ICONS.send : ICONS.mic;
+  if (mic.innerHTML !== icon) mic.innerHTML = icon;
   renderLive();
 }
 
@@ -369,7 +664,7 @@ function bind() {
     event.preventDefault();
     const text = $("text");
     const value = text.value;
-    if (!value.trim() || !connected || chat.pending) return;
+    if (!value.trim() || !canTalk()) return;
     text.value = "";
     grow();
     send(value);
@@ -381,7 +676,19 @@ function bind() {
       $("form").requestSubmit();
     }
   });
-  $("text").addEventListener("input", grow);
+  $("text").addEventListener("input", () => {
+    stopReading(); // typing stops the speech
+    grow();
+  });
+  $("mic").addEventListener("click", micClick);
+  $("speaker").addEventListener("click", toggleSpeaker);
+  // mic.html got the permission: record as if the user clicked the microphone again.
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message?.micAllowed && needMic) {
+      needMic = false;
+      micClick();
+    }
+  });
   // After a sign-in in another tab, the panel connects when it gets focus.
   window.addEventListener("focus", () => connect());
   document.addEventListener("visibilitychange", () => {
@@ -394,7 +701,8 @@ async function start() {
   bind();
   const config = await (await fetch("config.json")).json();
   codeeUrl = config.codeeUrl.replace(/\/+$/, "");
-  const saved = await chrome.storage.local.get(["link", "chat"]);
+  const saved = await chrome.storage.local.get(["link", "chat", "speakerOn"]);
+  speakerOn = saved.speakerOn !== false;
   if (saved.link) link = saved.link;
   else await newLink();
   if (saved.chat) chat = saved.chat;

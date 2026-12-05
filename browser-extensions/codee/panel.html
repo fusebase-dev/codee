@@ -12,6 +12,7 @@
     <b>Codee</b>
     <span class="state"><span id="dot" class="dot off" aria-hidden="true"></span><span id="state">Connecting</span></span>
     <span class="grow"></span>
+    <button id="speaker" class="icon" type="button" aria-pressed="true" title="Read answers aloud" aria-label="Read answers aloud" hidden></button>
     <button id="newChat" class="small" type="button" hidden>New chat</button>
   </header>
 
@@ -23,17 +24,19 @@
     </section>
     <section id="empty" class="center" hidden>
       <div class="big">Ask about this page</div>
-      <p>Type below. Codee sees the active tab<span id="emptyHost"></span>.</p>
+      <p>Click the microphone and speak, or type below. Codee sees the active tab<span id="emptyHost"></span>.</p>
     </section>
     <div id="log" class="log"></div>
   </main>
 
   <footer class="foot">
     <div class="live" aria-live="polite">
+      <span id="meter" class="meter" aria-hidden="true" hidden></span>
       <span id="live"></span>
       <button id="stop" class="stop" type="button" hidden>Stop</button>
     </div>
     <form id="form" class="inputs">
+      <button id="mic" class="mic" type="button" aria-label="Talk" disabled></button>
       <textarea id="text" rows="1" aria-label="Message" placeholder="Type a message" disabled></textarea>
       <button id="send" class="send" type="submit" disabled>Send</button>
     </form>
