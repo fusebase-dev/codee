@@ -3,8 +3,10 @@
 Every route needs the signed-in Codee user. A link is the random id one
 browser makes for itself; it belongs to the first user who uses it.
 """
+import asyncio
+import base64
+import binascii
 import re
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from starlette.concurrency import run_in_threadpool
@@ -14,7 +16,7 @@ from starlette.routing import Route
 
 from codee.lib import agent_requests
 from codee.lib.runtime_control import is_paused
-from codee_main_context.context import load_settings
+from codee_main_context.context import load_settings, skills_dir
 from codee_plugin_abstract.plugin import PluginHost
 
 from codee_voice import speech
@@ -28,7 +30,9 @@ LOOPBACK = ("localhost", "127.0.0.1", "::1")
 LOCAL_USER = "local"
 MAX_TEXT = 8000
 _LINK = re.compile(r"[A-Za-z0-9_-]{16,64}")
-BROWSER_SCRIPT = Path(__file__).parent / "skills" / "codee-browser" / "browser.py"
+# The long poll answers before oauth2-proxy stops a request (30 seconds).
+POLL_SECONDS = 25
+MAX_RESULT = 20 * 1024 * 1024
 
 PREAMBLE = (
     "Codee voice panel. The user talks to you from the Codee side panel in "
@@ -60,8 +64,13 @@ def signed_in_user(request: Request, host: PluginHost) -> str:
     raise Refused(401, "Sign in to Codee")
 
 
+def browser_script():
+    # The link Codee makes in the project: from it the CLI finds browser.db.
+    return skills_dir() / "codee-browser" / "browser.py"
+
+
 def message_text(user_text: str, link: str) -> str:
-    return (PREAMBLE.format(script=BROWSER_SCRIPT, link=link)
+    return (PREAMBLE.format(script=browser_script(), link=link)
             + "\n\n" + user_text)
 
 
@@ -191,7 +200,53 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
         audio = await run_in_threadpool(speech.speech, key, model, text)
         return StreamingResponse(audio, media_type="audio/mpeg")
 
+    async def next_command(request: Request, user: str):
+        link = await run_in_threadpool(check_link,
+                                       request.query_params.get("link"), user)
+        await run_in_threadpool(store.cleanup)
+        deadline = asyncio.get_running_loop().time() + POLL_SECONDS
+        while not await request.is_disconnected():
+            command = await run_in_threadpool(store.claim_command, link)
+            if command or asyncio.get_running_loop().time() >= deadline:
+                return JSONResponse({"command": command})
+            await asyncio.sleep(0.2)
+        return JSONResponse({"command": None})
+
+    async def command_result(request: Request, user: str):
+        command_id = request.path_params["id"]
+        owner = await run_in_threadpool(store.command_owner, command_id)
+        if owner is None:
+            raise Refused(404, "No such command.")
+        if owner != user:
+            raise Refused(403, "This command belongs to another Codee user")
+        if int(request.headers.get("content-length") or 0) > MAX_RESULT:
+            raise Refused(400, "The result is larger than 20 MB.")
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise Refused(400, "Send the result as JSON.")
+        error = body.get("error") or ""
+        result = body.get("result")
+        if not isinstance(error, str):
+            raise Refused(400, "error must be text.")
+        if not error and isinstance(result, dict) and "png" in result:
+            try:
+                png = base64.b64decode(result.pop("png"), validate=True)
+            except (binascii.Error, TypeError, ValueError):
+                raise Refused(400, "The screenshot is not base64.") from None
+            path = await run_in_threadpool(store.save_shot, command_id, png)
+            result["path"] = str(path)
+        if not await run_in_threadpool(store.finish, command_id, result,
+                                       error):
+            raise Refused(409, "Codee stopped waiting for this command.")
+        return JSONResponse({"ok": True})
+
     return [
+        Route(PREFIX + "/commands", endpoint(next_command), methods=["GET"]),
+        Route(PREFIX + "/commands/{id:int}/result", endpoint(command_result),
+              methods=["POST"]),
         Route(PREFIX + "/transcribe", endpoint(transcribe), methods=["POST"]),
         Route(PREFIX + "/speech", endpoint(speak), methods=["POST"]),
         Route(PREFIX + "/status", endpoint(status), methods=["GET"]),

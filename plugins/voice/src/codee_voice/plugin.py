@@ -4,6 +4,8 @@ The extension (``browser-extensions/codee``) sends what the user said to the
 routes in ``api.py``; they run a normal agent turn through Codee's agent
 queue, the same one the MCP plugin uses.
 """
+from pathlib import Path
+
 from codee_plugin_abstract.plugin import AbstractCodeePlugin, PluginField
 
 from codee_voice.store import Store
@@ -49,6 +51,9 @@ This is how Codee reads console and network data. Close the panel to stop it.
 
     def store(self) -> Store:
         return Store(self.data_dir / "browser.db")
+
+    def skills_dir(self) -> Path:
+        return Path(__file__).parent / "skills"
 
     def http_routes(self, host):
         # Imported here: the executor loads the plugins too and serves nothing.
