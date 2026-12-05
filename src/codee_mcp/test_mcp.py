@@ -23,7 +23,10 @@ from codee.lib.runtime_control import set_paused
 from codee_main_context.context import CodeeMainContext
 from codee_mcp import store as store_module
 from codee_mcp.plugin import McpPlugin
-from codee_mcp.server import ToolError, check_arguments, send_message
+from codee_agent_abstract.provider import PeepEntry
+from codee_agent_codex.provider import CodexAgent
+from codee_mcp.server import (
+    ToolError, cancel_message, check_arguments, get_reply, send_message)
 from codee_plugin_abstract.plugin import PluginHost
 
 BASE = "https://codee.example.com"
@@ -302,11 +305,17 @@ class WorkerCase(Case):
         self.addCleanup(self.gate.set)
         self.addCleanup(stop.set)
 
-    def send(self, owner="ann", progress=None, **arguments):
+    def send(self, owner="ann", progress=None, tool=send_message, **arguments):
         async def quiet(value, message):
             pass
-        return anyio.run(send_message, self.context, owner, arguments,
+        return anyio.run(tool, self.context, owner, arguments,
                          progress or quiet)
+
+    def wait_until(self, condition) -> None:
+        deadline = time.monotonic() + 10
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
 
 
 class SendMessageTest(WorkerCase):
@@ -357,7 +366,91 @@ class SendMessageTest(WorkerCase):
         with self.assertRaisesRegex(ToolError, "paused"):
             self.send(message="hi")
 
-    def test_progress_names_the_session(self) -> None:
+    def start_slow(self, **arguments) -> str:
+        """A message whose agent is working when the call returns."""
+        self.gate.clear()
+        with patch("codee_mcp.server.WAIT_SECONDS", 0):
+            state = self.send(message="hi", provider="codex", **arguments)
+        self.assertIn(state["status"], ("queued", "running"))
+        self.assertNotIn("response", state)
+        self.assertIn("get_reply", state["next"])
+        message_id = state["message_id"]
+        calls = len(self.calls)
+        self.wait_until(lambda: agent_requests.get(
+            self.context, message_id).status == "running"
+            and len(self.calls) >= max(calls, 1))
+        return message_id
+
+    def reply(self, message_id: str, owner="ann", wait: float = 10):
+        with patch("codee_mcp.server.WAIT_SECONDS", wait):
+            return self.send(owner, tool=get_reply, message_id=message_id)
+
+    def test_a_slow_answer_is_polled_for(self) -> None:
+        message_id = self.start_slow()
+        self.assertEqual(self.reply(message_id, wait=0)["status"], "running")
+        self.gate.set()
+        answer = self.reply(message_id)
+        self.assertEqual(answer["response"], "re: hi")
+        # Asking again, after a lost reply, gives the same one.
+        self.assertEqual(self.reply(message_id), answer)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_progress_is_this_messages_steps(self) -> None:
+        message_id = self.start_slow()
+        entries = [
+            PeepEntry("tool", "old", "2020-01-01T00:00:00Z"),
+            PeepEntry("thinking", "hm", "2999-01-01T00:00:00Z"),
+            PeepEntry("text", "Looking", "2999-01-01T00:00:00Z"),
+            PeepEntry("tool", "Bash: " + "x" * 5000, "2999-01-01T00:00:00Z")]
+        with patch.object(CodexAgent, "peep", return_value=entries):
+            steps = self.reply(message_id, wait=0)["progress"]
+        self.assertEqual([step[:7] for step in steps], ["Looking", "Bash: x"])
+        self.assertLess(len(steps[1]), 400)
+        for broken in ({"return_value": None}, {"return_value": []},
+                       {"side_effect": OSError("x")}):
+            with patch.object(CodexAgent, "peep", **broken):
+                self.assertEqual(self.reply(message_id, wait=0)["progress"],
+                                 ["The agent is working"])
+
+    def test_someone_elses_message_is_unknown(self) -> None:
+        message_id = self.start_slow()
+        for tool in (get_reply, cancel_message):
+            for owner, wanted in (("bob", message_id), ("ann", "nope")):
+                with self.assertRaisesRegex(ToolError, "Unknown message_id"):
+                    self.send(owner, tool=tool, message_id=wanted)
+            with self.assertRaisesRegex(ToolError, "required"):
+                self.send(tool=tool)
+        self.assertEqual(self.reply(message_id, wait=0)["status"], "running")
+
+    def test_closing_get_reply_leaves_the_agent_alone(self) -> None:
+        message_id = self.start_slow()
+
+        async def main():
+            with anyio.move_on_after(0.5):
+                await get_reply(self.context, "ann",
+                                {"message_id": message_id}, None)
+        anyio.run(main)
+        self.gate.set()
+        self.assertEqual(self.reply(message_id)["response"], "re: hi")
+
+    def test_cancel_message(self) -> None:
+        message_id = self.start_slow()
+        for _ in range(2):
+            self.assertEqual(self.send(
+                tool=cancel_message, message_id=message_id)["status"],
+                "cancelled")
+        with self.assertRaisesRegex(ToolError, "Cancelled"):
+            self.reply(message_id)
+
+    def test_a_busy_session_names_the_message(self) -> None:
+        first = self.send(message="hi", provider="codex")
+        self.gate.clear()
+        with patch("codee_mcp.server.WAIT_SECONDS", 0):
+            state = self.send(message="a", session_id=first["session_id"])
+        with self.assertRaisesRegex(ToolError, state["message_id"]):
+            self.send(message="b", session_id=first["session_id"])
+
+    def test_progress_notifications(self) -> None:
         self.gate.clear()
         seen = []
 
@@ -365,9 +458,9 @@ class SendMessageTest(WorkerCase):
             seen.append(message)
             self.gate.set()
         with patch("codee_mcp.server.PROGRESS_SECONDS", 0):
-            answer = self.send(message="hi", progress=progress)
-        self.assertTrue(any(answer["session_id"] in line for line in seen)
-                        or "Waiting" in seen[0])
+            self.send(message="hi", progress=progress)
+        self.assertIn(seen[0], ("Waiting for a free agent",
+                                "The agent is working"))
 
     def test_cancelling_stops_the_request(self) -> None:
         self.gate.clear()
@@ -406,6 +499,29 @@ class QueueTest(WorkerCase):
             self.worker.start()
         self.assertEqual(
             agent_requests.get(self.context, request).status, "failed")
+
+    def test_waiting_too_long_for_an_agent(self) -> None:
+        request = agent_requests.submit(self.context, "ann", "x", "codex")
+        agent_requests.expire(self.context)
+        self.assertEqual(
+            agent_requests.get(self.context, request).status, "queued")
+        with patch.object(agent_requests, "QUEUE_LIMIT", -agent_requests
+                          .QUEUE_LIMIT):
+            # By whoever asks, as no executor may be there to notice.
+            with self.assertRaisesRegex(ToolError, "No agent became free"):
+                self.send(tool=get_reply, message_id=request)
+
+    def test_working_too_long_is_stopped(self) -> None:
+        request = agent_requests.submit(self.context, "ann", "x", "codex")
+        self.worker._claim()
+        self.worker._update(request, job_id=7)
+        with patch.object(agent_requests, "ANSWER_LIMIT", -agent_requests
+                          .ANSWER_LIMIT), patch.object(
+                              runs_db, "kill_job") as kill:
+            self.worker.tick()
+        kill.assert_called_once_with(7, main_context=self.context)
+        with self.assertRaisesRegex(ToolError, "too long"):
+            self.send(tool=get_reply, message_id=request)
 
     def test_cancelling_a_running_request_kills_its_job(self) -> None:
         request = agent_requests.submit(self.context, "ann", "x", "codex")
@@ -467,18 +583,25 @@ class RealClientTest(WorkerCase):
                         result.structured_content["session_id"]})
                     failed = await client.call_tool(
                         "send_message", {"message": "x", "session_id": "no"})
-                    return tools, result, again, failed
+                    polled = await client.call_tool("get_reply", {
+                        "message_id":
+                        again.structured_content["message_id"]})
+                    return tools, result, again, failed, polled
 
         for mode in ("2026-07-28", "legacy"):
             with self.subTest(mode=mode):
-                tools, result, again, failed = anyio.run(main, mode)
+                tools, result, again, failed, polled = anyio.run(main, mode)
                 self.assertEqual([t.name for t in tools.tools],
-                                 ["send_message"])
+                                 ["send_message", "get_reply",
+                                  "cancel_message"])
                 self.assertEqual(json.loads(result.content[0].text),
                                  result.structured_content)
                 self.assertEqual(again.structured_content, {
-                    "response": "re: more", "session_id":
-                    result.structured_content["session_id"]})
+                    "status": "succeeded", "response": "re: more",
+                    "message_id": again.structured_content["message_id"],
+                    "session_id": result.structured_content["session_id"]})
+                self.assertEqual(polled.structured_content,
+                                 again.structured_content)
                 self.assertTrue(failed.is_error)
 
 
