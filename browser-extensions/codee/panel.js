@@ -17,9 +17,10 @@ let chat = { sessionId: "", items: [], pending: null };
 let pollTimer = null;
 
 class ApiError extends Error {
-  constructor(kind, message) {
+  constructor(kind, message, status = 0) {
     super(message);
     this.kind = kind; // signin, voiceoff, offline, relink or error
+    this.status = status;
   }
 }
 
@@ -54,7 +55,7 @@ async function call(path, options = {}) {
   if (response.status === 403 && /another Codee user/.test(body.error)) {
     throw new ApiError("relink", body.error);
   }
-  throw new ApiError("error", body.error || "Something went wrong. Try again.");
+  throw new ApiError("error", body.error || "Something went wrong. Try again.", response.status);
 }
 
 function post(path, body, extra = {}) {
@@ -511,8 +512,15 @@ function allowMic() {
 
 const DEBUG_STOPPED = "Debugging was stopped, so Codee cannot read the console and network.";
 const CANNOT_READ = "Codee cannot read this kind of page (chrome:// pages, the Chrome Web Store and other extensions).";
+const NO_FILE_ACCESS = "Codee cannot read files on this computer. In the extension details, turn on \"Allow access to file URLs\".";
 // ponytail: fixed cap per list, the oldest go first; the CLI shows only the newest anyway.
 const MAX_KEPT = 1000;
+// The CLI shows 500 characters; the cap keeps a result far below the 20 MB limit of the plugin.
+const MAX_TEXT_KEPT = 2000;
+
+function cut(text) {
+  return text.length > MAX_TEXT_KEPT ? `${text.slice(0, MAX_TEXT_KEPT)}…` : text;
+}
 
 let debugTabId = null;
 let debugState = "off"; // off, attached or stopped (Cancel on the Chrome bar)
@@ -590,12 +598,19 @@ async function attachTarget() {
   }
   debugState = "attached";
   debugPort.postMessage({ tabId });
-  // Runtime and Log also send the messages that the page wrote before the attach.
-  for (const domain of ["Page", "Network", "Runtime", "Log"]) {
-    await chrome.debugger.sendCommand({ tabId }, `${domain}.enable`);
+  try {
+    // Runtime and Log also send the messages that the page wrote before the attach.
+    for (const domain of ["Page", "Network", "Runtime", "Log"]) {
+      await chrome.debugger.sendCommand({ tabId }, `${domain}.enable`);
+    }
+    const { frameTree } = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
+    mainFrameId = frameTree.frame.id;
+  } catch (error) {
+    // Info and console must not answer empty lists for a tab that sends no events.
+    debugState = "off";
+    await chrome.debugger.detach({ tabId }).catch(() => {});
+    throw error;
   }
-  const { frameTree } = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
-  mainFrameId = frameTree.frame.id;
   render();
 }
 
@@ -640,7 +655,7 @@ const DEBUGGER_EVENTS = {
       resetPageData(); // a new page in the tab
     }
     const request = {
-      id: params.requestId, start: params.timestamp, method: params.request.method, url: params.request.url,
+      id: params.requestId, start: params.timestamp, method: params.request.method, url: cut(params.request.url),
       type: params.type || "", status: 0, mime: "", size: 0, ms: 0, error: "",
     };
     requestById.set(request.id, request);
@@ -675,14 +690,14 @@ const DEBUGGER_EVENTS = {
     const frame = params.stackTrace?.callFrames?.[0];
     keep(pageData.console, {
       time: params.timestamp, level: LEVELS[params.type] || params.type, source: "console",
-      text: params.args.map(remoteText).join(" "), url: frame?.url || "", line: frame ? frame.lineNumber + 1 : "",
+      text: cut(params.args.map(remoteText).join(" ")), url: cut(frame?.url || ""), line: frame ? frame.lineNumber + 1 : "",
     });
   },
   "Runtime.exceptionThrown"(params) {
     const details = params.exceptionDetails;
     keep(pageData.console, {
       time: params.timestamp, level: "error", source: "exception",
-      text: details.exception?.description || details.text, url: details.url || "",
+      text: cut(details.exception?.description || details.text), url: cut(details.url || ""),
       line: details.url ? details.lineNumber + 1 : "",
     });
   },
@@ -690,7 +705,7 @@ const DEBUGGER_EVENTS = {
     const entry = params.entry;
     keep(pageData.console, {
       time: entry.timestamp, level: LEVELS[entry.level] || entry.level, source: "browser",
-      text: entry.text, url: entry.url || "", line: entry.lineNumber === undefined ? "" : entry.lineNumber + 1,
+      text: cut(entry.text), url: cut(entry.url || ""), line: entry.lineNumber === undefined ? "" : entry.lineNumber + 1,
     });
   },
 };
@@ -705,6 +720,9 @@ async function readableTab() {
   const tab = await targetTab().catch(() => null);
   if (!tab) throw new Error("No tab is open in the window of the Codee panel.");
   if (cannotRead(tab.url)) throw new Error(CANNOT_READ);
+  if (tab.url.startsWith("file:") && !(await chrome.extension.isAllowedFileSchemeAccess())) {
+    throw new Error(NO_FILE_ACCESS);
+  }
   return tab;
 }
 
@@ -741,6 +759,8 @@ async function pageCommand(name, args) {
 
 async function screenshot() {
   const tab = await readableTab();
+  // Chrome captures the active tab of the window: the PNG and the URL must be of one tab.
+  if (!tab.active) throw new Error("Codee can take a screenshot only of the tab that is open on the screen.");
   const image = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
   const view = await inTab(tab.id, () => ({ width: innerWidth, height: innerHeight, dpr: devicePixelRatio }));
   return { url: tab.url, title: tab.title, ...view, png: image.slice(image.indexOf(",") + 1) };
@@ -832,7 +852,7 @@ async function runCommandLoop() {
       ({ command } = await call(`/commands?link=${encodeURIComponent(link)}`));
     } catch (error) {
       if (error.kind === "signin" || error.kind === "voiceoff") showProblem(error);
-      else if (error.kind === "relink") connect();
+      else if (error.kind === "relink") await connect();
       else await new Promise((resolve) => setTimeout(resolve, 3000));
       continue;
     }
@@ -851,6 +871,12 @@ async function runCommand({ id, name, args = {} }) {
   } catch (failure) {
     error = failure.message || String(failure);
   }
+  try {
+    await post(`/commands/${id}/result`, error ? { error } : { result });
+  } catch (failure) {
+    // 409: the agent stopped waiting for this command, the line stays as it is.
+    if (!error && failure.status !== 409) error = `Codee did not get the result: ${failure.message}`;
+  }
   chat.items.push({
     kind: "act",
     icon: command?.icon || "⚠",
@@ -858,11 +884,6 @@ async function runCommand({ id, name, args = {} }) {
   });
   save();
   render();
-  try {
-    await post(`/commands/${id}/result`, error ? { error } : { result });
-  } catch {
-    // 409: the agent stopped waiting for this command.
-  }
 }
 
 // --- Highlights -------------------------------------------------------------
@@ -992,7 +1013,7 @@ function highlightsBar() {
 function unreadableBar() {
   const node = document.createElement("div");
   node.className = "bar info";
-  node.textContent = "Codee cannot read this kind of page (chrome:// pages and the Chrome Web Store). Open a website tab.";
+  node.textContent = `${CANNOT_READ} Open a website tab.`;
   return node;
 }
 
