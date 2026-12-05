@@ -49,6 +49,8 @@ class AgentRequest:
     response: str
     error: str
     job_id: int | None
+    # What sent it; the run is recorded under this trigger type.
+    source: str = "mcp"
 
 
 _COLUMNS = ", ".join(AgentRequest.__dataclass_fields__)
@@ -69,8 +71,14 @@ def init(context: CodeeMainContext) -> None:
                 response TEXT NOT NULL DEFAULT '',
                 error TEXT NOT NULL DEFAULT '',
                 job_id INTEGER,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'mcp'
             )""")
+        columns = [row[1] for row in conn.execute(
+            "PRAGMA table_info(agent_requests)")]
+        if "source" not in columns:
+            conn.execute("ALTER TABLE agent_requests"
+                         " ADD COLUMN source TEXT NOT NULL DEFAULT 'mcp'")
         # One turn at a time per conversation, whoever else is asking.
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_requests_open"
@@ -86,7 +94,8 @@ def init(context: CodeeMainContext) -> None:
 
 
 def submit(context: CodeeMainContext, owner: str, message: str,
-           provider: str = "", model: str = "", session_id: str = "") -> str:
+           provider: str = "", model: str = "", session_id: str = "",
+           source: str = "mcp") -> str:
     """Queue a message for the executor; returns the request's id.
 
     With ``session_id`` the provider and model are the conversation's own; a
@@ -117,11 +126,11 @@ def submit(context: CodeeMainContext, owner: str, message: str,
         try:
             conn.execute(
                 "INSERT INTO agent_requests (id, owner, message, provider,"
-                " model, session_id, resume, status, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " model, session_id, resume, status, created_at, source)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (request_id, owner, message, provider, model,
                  session_id or str(uuid.uuid4()), bool(session_id), QUEUED,
-                 now.isoformat()))
+                 now.isoformat(), source))
         except sqlite3.IntegrityError:
             raise RequestError(f"Session {session_id} is still working on the "
                                "previous message.") from None
@@ -236,7 +245,7 @@ class RequestWorker:
 
         def record(status: str, **outcome) -> None:
             runs_db.record_run(
-                "send_message", "mcp", request.session_id, status,
+                "send_message", request.source, request.session_id, status,
                 started_at=started_at, message=request.message,
                 user_message=request.message, main_context=self.context,
                 **outcome)

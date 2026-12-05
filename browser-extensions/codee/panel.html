@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codee</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header class="head">
+    <span class="logo" aria-hidden="true">C</span>
+    <b>Codee</b>
+    <span class="state"><span id="dot" class="dot off" aria-hidden="true"></span><span id="state">Connecting</span></span>
+    <span class="grow"></span>
+    <button id="speaker" class="icon" type="button" aria-pressed="true" title="Read answers aloud" aria-label="Read answers aloud" hidden></button>
+    <button id="newChat" class="small" type="button" hidden>New chat</button>
+  </header>
+
+  <main id="body" class="body">
+    <section id="screen" class="center" hidden>
+      <div id="screenTitle" class="big"></div>
+      <p id="screenText"></p>
+      <button id="screenButton" class="primary" type="button"></button>
+    </section>
+    <section id="empty" class="center" hidden>
+      <div class="big">Ask about this page</div>
+      <p>Click the microphone and speak, or type below. Codee sees the active tab<span id="emptyHost"></span>.</p>
+    </section>
+    <div id="log" class="log"></div>
+  </main>
+
+  <footer class="foot">
+    <div class="live">
+      <span id="meter" class="meter" aria-hidden="true" hidden></span>
+      <span id="live" aria-live="polite"></span>
+      <span id="clock" aria-hidden="true"></span>
+      <button id="stop" class="stop" type="button" hidden>Stop</button>
+    </div>
+    <form id="form" class="inputs">
+      <button id="mic" class="mic" type="button" aria-label="Talk" disabled></button>
+      <textarea id="text" rows="1" aria-label="Message" placeholder="Type a message" disabled></textarea>
+      <button id="send" class="send" type="submit" disabled>Send</button>
+    </form>
+  </footer>
+  <script src="panel.js"></script>
+</body>
+</html>
