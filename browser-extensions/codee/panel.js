@@ -1,6 +1,6 @@
 "use strict";
 // Side panel: the connection to Codee, the text chat and the voice.
-// The routes are in plugins/voice/src/codee_voice/api.py.
+// The routes are in src/codee_voice/api.py.
 
 const API = "/voice/api";
 // ?tab=ID uses one fixed tab, so tests can open the panel as a normal tab.

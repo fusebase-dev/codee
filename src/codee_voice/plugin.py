@@ -19,7 +19,7 @@ ZIP_NAME = "codee-extension.zip"
 # ponytail: found in the repo checkout (editable install). A released wheel
 # needs the extension files copied in at build time; add that when the plugin
 # is published.
-EXTENSION_DIR = Path(__file__).parents[4] / "browser-extensions" / "codee"
+EXTENSION_DIR = Path(__file__).parents[2] / "browser-extensions" / "codee"
 
 DEFAULT_AGENT = "default"
 AGENTS = ((DEFAULT_AGENT, "Codee default"), ("claude_code", "Claude Code"),
