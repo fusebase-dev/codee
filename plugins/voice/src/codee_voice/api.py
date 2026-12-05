@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from codee.lib import agent_requests
@@ -17,7 +17,8 @@ from codee.lib.runtime_control import is_paused
 from codee_main_context.context import load_settings
 from codee_plugin_abstract.plugin import PluginHost
 
-from codee_voice.plugin import DEFAULT_AGENT
+from codee_voice import speech
+from codee_voice.plugin import DEFAULT_AGENT, VoicePlugin
 from codee_voice.store import Store
 
 PREFIX = "/voice/api"
@@ -72,7 +73,7 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
             try:
                 user = signed_in_user(request, host)
                 return await handler(request, user)
-            except Refused as exc:
+            except (Refused, speech.SpeechError) as exc:
                 return _error(exc.status, str(exc))
         return handle
 
@@ -141,7 +142,58 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
                                             found.id)
         return JSONResponse({"cancelled": cancelled})
 
+    def openai_settings(model_field: str) -> tuple[str, str]:
+        settings = host.settings()
+        field = next(f for f in VoicePlugin.SETTINGS_FIELDS
+                     if f.key == model_field)
+        return (settings.get("openai_api_key", "").strip(),
+                settings.get(model_field, "").strip() or field.default)
+
+    async def transcribe(request: Request, user: str):
+        if int(request.headers.get("content-length") or 0) > \
+                speech.MAX_AUDIO + 64 * 1024:
+            raise Refused(400, "The recording is longer than 25 MB.")
+        try:
+            form = await request.form(max_files=1)
+        except Exception:
+            raise Refused(400, "Send the recording as multipart field audio.") \
+                from None
+        upload = form.get("audio")
+        if not hasattr(upload, "read"):
+            raise Refused(400, "Send the recording as multipart field audio.")
+        content_type = upload.content_type or ""
+        if not content_type.startswith(("audio/webm", "audio/ogg",
+                                        "video/webm")):
+            raise Refused(400, "Send the recording as webm or ogg.")
+        audio = await upload.read()
+        if not audio:
+            return JSONResponse({"text": ""})
+        if len(audio) > speech.MAX_AUDIO:
+            raise Refused(400, "The recording is longer than 25 MB.")
+        key, model = openai_settings("stt_model")
+        text = await run_in_threadpool(speech.transcribe, key, model, audio,
+                                       content_type)
+        return JSONResponse({"text": text})
+
+    async def speak(request: Request, user: str):
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str) or len(text) > speech.MAX_SPEECH:
+            raise Refused(400, f"The text must be 1 to {speech.MAX_SPEECH} "
+                               "characters.")
+        text = speech.plain_text(text)
+        if not text:
+            raise Refused(400, "The text has no words to read.")
+        key, model = openai_settings("tts_model")
+        audio = await run_in_threadpool(speech.speech, key, model, text)
+        return StreamingResponse(audio, media_type="audio/mpeg")
+
     return [
+        Route(PREFIX + "/transcribe", endpoint(transcribe), methods=["POST"]),
+        Route(PREFIX + "/speech", endpoint(speak), methods=["POST"]),
         Route(PREFIX + "/status", endpoint(status), methods=["GET"]),
         Route(PREFIX + "/messages", endpoint(send), methods=["POST"]),
         Route(PREFIX + "/messages/{id}", endpoint(read), methods=["GET"]),

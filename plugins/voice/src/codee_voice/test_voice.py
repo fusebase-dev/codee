@@ -98,7 +98,9 @@ class VoiceTest(Case):
         for method, path in (("GET", "/voice/api/status?link=" + LINK),
                              ("POST", "/voice/api/messages"),
                              ("GET", "/voice/api/messages/x"),
-                             ("POST", "/voice/api/messages/x/cancel")):
+                             ("POST", "/voice/api/messages/x/cancel"),
+                             ("POST", "/voice/api/transcribe"),
+                             ("POST", "/voice/api/speech")):
             response = self.http.request(method, path)
             self.assertEqual(response.status_code, 401, path)
             self.assertEqual(response.json(), {"error": "Sign in to Codee"})
