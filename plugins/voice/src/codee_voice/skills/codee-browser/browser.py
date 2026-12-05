@@ -217,7 +217,7 @@ def rect(value: str) -> list[float]:
     except ValueError:
         numbers = []
     if len(numbers) != 4 or numbers[2] <= 0 or numbers[3] <= 0:
-        raise argparse.ArgumentTypeError("use X,Y,W,H in page pixels")
+        raise argparse.ArgumentTypeError("use X,Y,W,H in viewport CSS pixels")
     return numbers
 
 

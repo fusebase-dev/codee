@@ -11,6 +11,7 @@ let codeeUrl = "";
 let link = "";
 let connected = false;
 let host = "";
+let targetId = null;
 // Kept in chrome.storage.local, so the conversation continues after the panel closes.
 let chat = { sessionId: "", items: [], pending: null };
 let pollTimer = null;
@@ -158,13 +159,16 @@ async function updateHost() {
   } catch {
     host = "";
   }
+  targetId = tab?.id ?? null;
   render();
   syncDebugger();
+  syncHighlights(tab);
 }
 
 function watchTarget() {
   chrome.tabs.onActivated.addListener(updateHost);
   chrome.tabs.onUpdated.addListener((tabId, change) => {
+    if (change.status === "loading" && tabId === highlights.tabId) setHighlights(tabId, 0);
     if (change.url) updateHost();
   });
   updateHost();
@@ -711,6 +715,25 @@ async function inTab(tabId, func) {
   return frame.result;
 }
 
+// Runs a command of page.js in the top frame of the tab.
+async function inPage(tabId, name, args = {}) {
+  await chrome.scripting.executeScript({ target: { tabId }, files: ["page.js"] });
+  const [frame] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (commandName, commandArgs) => globalThis.codeePage[commandName](commandArgs),
+    args: [name, args],
+  });
+  if (frame.result?.error) throw new Error(frame.result.error);
+  return frame.result;
+}
+
+async function pageCommand(name, args) {
+  const tab = await readableTab();
+  const result = await inPage(tab.id, name, args);
+  if ("total" in result) setHighlights(tab.id, result.total);
+  return result;
+}
+
 async function screenshot() {
   const tab = await readableTab();
   const image = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
@@ -743,6 +766,30 @@ function counted(count, word) {
 
 // Each command shows as a grey line in the chat, so the user knows what Codee read.
 const COMMANDS = {
+  query: {
+    icon: "🔎",
+    what: "read the page elements",
+    run: (args) => pageCommand("query", args),
+    line: (result, args) => `Looked for ${args.selector}: ${counted(result.count, "element")}`,
+  },
+  structure: {
+    icon: "🧭",
+    what: "read the page outline",
+    run: () => pageCommand("structure"),
+    line: () => "Read the page outline",
+  },
+  highlight: {
+    icon: "🖍",
+    what: "mark the page",
+    run: (args) => pageCommand("highlight", args),
+    line: (result) => `Marked ${counted(result.drawn.length, "part")} of the page`,
+  },
+  clear: {
+    icon: "🧹",
+    what: "remove the highlights",
+    run: () => pageCommand("clear"),
+    line: (result) => `Removed ${counted(result.removed, "highlight")}`,
+  },
   screenshot: { icon: "📷", what: "take a screenshot", run: screenshot, line: () => "Took a screenshot of this tab" },
   info: {
     icon: "🌐",
@@ -789,20 +836,20 @@ async function runCommandLoop() {
   commandLoop = false;
 }
 
-async function runCommand({ id, name, args }) {
+async function runCommand({ id, name, args = {} }) {
   const command = COMMANDS[name];
   let result = null;
   let error = "";
   try {
     if (!command) throw new Error(`The Codee extension does not know the command "${name}". Update the extension.`);
-    result = await command.run(args || {});
+    result = await command.run(args);
   } catch (failure) {
     error = failure.message || String(failure);
   }
   chat.items.push({
     kind: "act",
     icon: command?.icon || "⚠",
-    text: error ? `Could not ${command?.what || `run ${name}`}: ${error}` : command.line(result),
+    text: error ? `Could not ${command?.what || `run ${name}`}: ${error}` : command.line(result, args),
   });
   save();
   render();
@@ -811,6 +858,39 @@ async function runCommand({ id, name, args }) {
   } catch {
     // 409: the agent stopped waiting for this command.
   }
+}
+
+// --- Highlights -------------------------------------------------------------
+
+// The boxes that page.js drew on one tab. A reload of the tab removes them.
+let highlights = { tabId: null, count: 0 };
+
+function setHighlights(tabId, count) {
+  highlights = { tabId, count };
+  render();
+}
+
+// The panel can open again while boxes are on the page: ask the page.
+async function syncHighlights(tab) {
+  if (!tab || cannotRead(tab.url)) return;
+  try {
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => globalThis.codeePage?.count().total || 0,
+    });
+    if (frame.result || highlights.tabId === tab.id) setHighlights(tab.id, frame.result);
+  } catch {
+    // The page is loading or Chrome does not let the extension in.
+  }
+}
+
+async function clearHighlights() {
+  try {
+    await inPage(highlights.tabId, "clear");
+  } catch {
+    // The tab is closed or loading, so the boxes are gone.
+  }
+  setHighlights(highlights.tabId, 0);
 }
 
 // --- View -------------------------------------------------------------------
@@ -895,6 +975,15 @@ function debugStoppedBar() {
   return node;
 }
 
+function highlightsBar() {
+  const node = document.createElement("div");
+  node.className = "bar info";
+  const text = document.createElement("span");
+  text.textContent = `${counted(highlights.count, "highlight")} on the page`;
+  node.append(text, smallButton("Clear highlights", clearHighlights));
+  return node;
+}
+
 function unreadableBar() {
   const node = document.createElement("div");
   node.className = "bar info";
@@ -974,6 +1063,7 @@ function render() {
   if (needMic && connected) log.append(micBar());
   if (connected && debugState === "stopped") log.append(debugStoppedBar());
   else if (connected && targetUnreadable) log.append(unreadableBar());
+  if (connected && highlights.count && highlights.tabId === targetId) log.append(highlightsBar());
   log.lastElementChild?.scrollIntoView({ block: "end" });
 
   const text = $("text");
