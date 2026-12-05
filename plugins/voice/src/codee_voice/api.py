@@ -64,6 +64,15 @@ def signed_in_user(request: Request, host: PluginHost) -> str:
     raise Refused(401, "Sign in to Codee")
 
 
+def check_origin(request: Request, host: PluginHost) -> None:
+    """Refuse a POST from another site: it gets the sign-in cookie too."""
+    origin = request.headers.get("origin", "")
+    admin = urlsplit(host.base_url())
+    if (not origin.startswith("chrome-extension://")
+            and origin != f"{admin.scheme}://{admin.netloc}"):
+        raise Refused(403, "Cross-site request.")
+
+
 def browser_script():
     # The link Codee makes in the project: from it the CLI finds browser.db.
     return skills_dir() / "codee-browser" / "browser.py"
@@ -80,6 +89,8 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
     def endpoint(handler):
         async def handle(request: Request):
             try:
+                if request.method != "GET":
+                    check_origin(request, host)
                 user = signed_in_user(request, host)
                 return await handler(request, user)
             except (Refused, speech.SpeechError) as exc:

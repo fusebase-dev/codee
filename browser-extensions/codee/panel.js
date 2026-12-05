@@ -1010,21 +1010,24 @@ function clock(started) {
 
 function renderLive() {
   const pending = chat.pending;
+  // The clock is not in the aria-live text: a screen reader hears only state changes.
   let text = "";
+  let started = 0;
   if (recording) {
-    text = `Listening ${clock(recording.started)}. Sends after a short pause, or click to send.`;
+    text = "Listening. Sends after a short pause, or click to send.";
+    started = recording.started;
   } else if (transcribing) {
     text = "Turning your speech into text";
   } else if (pending && connected) {
-    text = pending.status === "running"
-      ? `Codee is working ${clock(pending.started)}`
-      : `Waiting for a free agent ${clock(pending.started)}`;
+    text = pending.status === "running" ? "Codee is working" : "Waiting for a free agent";
+    started = pending.started;
   } else if (reading) {
     text = "Reading aloud";
   } else if (connected) {
     text = host ? `Codee sees ${host}` : "";
   }
   if ($("live").textContent !== text) $("live").textContent = text;
+  $("clock").textContent = started ? clock(started) : "";
   $("meter").hidden = !recording;
   if (recording) {
     $("meter").replaceChildren(...recording.levels.map((level) => {

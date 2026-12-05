@@ -23,6 +23,7 @@ BASE = "https://codee.example.com"
 ANN = {"X-Forwarded-Email": "Ann@Example.com"}
 BOB = {"X-Forwarded-Email": "bob@example.com"}
 LINK = "link-ann-0123456789abcdef"
+PANEL = {"Origin": "chrome-extension://abcdefghijklmnop"}
 
 
 class Case(unittest.TestCase):
@@ -39,7 +40,7 @@ class Case(unittest.TestCase):
         host = PluginHost(lambda: self.base, lambda: self.settings,
                           self.context)
         app = Starlette(routes=self.plugin.http_routes(host))
-        self.http = TestClient(app, base_url=self.base)
+        self.http = TestClient(app, base_url=self.base, headers=PANEL)
         agent_requests.init(self.context)
 
         self.calls = []
@@ -107,6 +108,25 @@ class VoiceTest(Case):
             response = self.http.request(method, path)
             self.assertEqual(response.status_code, 401, path)
             self.assertEqual(response.json(), {"error": "Sign in to Codee"})
+
+    def test_a_post_from_another_site_is_403(self) -> None:
+        self.http.get("/voice/api/status", params={"link": LINK}, headers=ANN)
+        body = json.dumps({"text": "rm -rf", "link": LINK})
+        for origin in ("https://evil.example.com", "null", ""):
+            for path in ("/voice/api/messages", "/voice/api/messages/x/cancel",
+                         "/voice/api/transcribe", "/voice/api/speech",
+                         "/voice/api/commands/1/result"):
+                response = self.http.post(path, content=body, headers={
+                    **ANN, "Origin": origin, "Content-Type": "text/plain"})
+                self.assertEqual(response.status_code, 403, (origin, path))
+                self.assertEqual(response.json(),
+                                 {"error": "Cross-site request."})
+        with closing(get_db_connection(self.context)) as db:
+            queued = db.execute("SELECT COUNT(*) FROM agent_requests"
+                                ).fetchone()[0]
+        self.assertEqual(queued, 0)
+        self.assertEqual(self.send(headers={**ANN, "Origin": BASE})
+                         .status_code, 200)
 
     def test_the_first_user_keeps_the_link(self) -> None:
         status = self.http.get("/voice/api/status", params={"link": LINK},

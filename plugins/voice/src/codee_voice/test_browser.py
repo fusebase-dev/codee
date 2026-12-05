@@ -72,7 +72,8 @@ class Case(unittest.TestCase):
         host = PluginHost(lambda: "https://codee.example.com", dict,
                           CodeeMainContext(data_dir=self.root))
         self.http = TestClient(Starlette(routes=plugin.http_routes(host)),
-                               base_url="https://codee.example.com")
+                               base_url="https://codee.example.com",
+                               headers={"Origin": "chrome-extension://abc"})
         env = mock.patch.dict(os.environ, {"CODEE_DATA_DIR": str(self.root)})
         env.start()
         self.addCleanup(env.stop)
