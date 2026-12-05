@@ -2623,8 +2623,6 @@ def nav_link(label: str, icon: str, href: str,
         color=rx.cond(is_active, ACCENT, TEXT),
         background=rx.cond(is_active, ACTIVE, "transparent"),
         font_weight=rx.cond(is_active, "600", "500"),
-        box_shadow=rx.cond(
-            is_active, f"inset 3px 0 0 0 {ACCENT}", "inset 0 0 0 0 transparent"),
         padding="0.6rem 0.75rem",
         border_radius="6px",
         _hover={"background": rx.cond(is_active, ACTIVE, HOVER),
