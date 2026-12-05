@@ -1,0 +1,208 @@
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
+
+from codee.lib import agent_requests, runs_db
+from codee.lib.runtime_control import set_paused
+from codee_database.database import get_db_connection
+from codee_main_context.context import CodeeMainContext
+from codee_plugin_abstract.plugin import PluginHost
+from codee_voice.api import PREAMBLE
+from codee_voice.plugin import VoicePlugin
+
+BASE = "https://codee.example.com"
+ANN = {"X-Forwarded-Email": "Ann@Example.com"}
+BOB = {"X-Forwarded-Email": "bob@example.com"}
+LINK = "link-ann-0123456789abcdef"
+
+
+class Case(unittest.TestCase):
+    base = BASE
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.plugin = VoicePlugin()
+        self.plugin.data_dir = root / "plugins" / "voice"
+        self.context = CodeeMainContext(data_dir=root)
+        self.settings = {}
+        host = PluginHost(lambda: self.base, lambda: self.settings,
+                          self.context)
+        app = Starlette(routes=self.plugin.http_routes(host))
+        self.http = TestClient(app, base_url=self.base)
+        agent_requests.init(self.context)
+
+        self.calls = []
+        self.gate = threading.Event()
+        self.gate.set()
+        self.worker = agent_requests.RequestWorker(
+            self.run_agent, self.context, lambda: False, lambda: 2)
+        stop = threading.Event()
+
+        def loop():
+            while not stop.is_set():
+                self.worker.tick()
+                time.sleep(0.02)
+        thread = threading.Thread(target=loop)
+        thread.start()
+        self.addCleanup(self.drain)
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+        self.addCleanup(self.gate.set)
+
+    def drain(self) -> None:
+        deadline = time.monotonic() + 10
+        while self.worker._running and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    def run_agent(self, message, session_id, model="", agent="", *, label="",
+                  resume=False, on_job=None, on_session=None):
+        on_job(None)
+        on_session(session_id)
+        self.calls.append((message, session_id, model, agent, resume))
+        self.gate.wait(10)
+        return "re: " + message.rsplit("\n\n", 1)[-1]
+
+    def send(self, text="hi", headers=ANN, link=LINK, **body):
+        self.http.get("/voice/api/status", params={"link": link},
+                      headers=headers)
+        return self.http.post("/voice/api/messages", headers=headers,
+                              json={"text": text, "link": link, **body})
+
+    def wait(self, message_id, headers=ANN) -> dict:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            body = self.http.get(f"/voice/api/messages/{message_id}",
+                                 headers=headers).json()
+            if body["status"] not in ("queued", "running"):
+                return body
+            time.sleep(0.02)
+        raise AssertionError("no answer")
+
+
+class VoiceTest(Case):
+    def test_the_card(self) -> None:
+        self.assertFalse(self.plugin.ENABLED_BY_DEFAULT)
+        self.assertEqual(len(self.plugin.SETTINGS_FIELDS), 5)
+        self.assertIn("{ADMIN_URL}/p/voice/codee-extension.zip",
+                      self.plugin.describe({}))
+
+    def test_no_sign_in_header_is_401_on_every_route(self) -> None:
+        for method, path in (("GET", "/voice/api/status?link=" + LINK),
+                             ("POST", "/voice/api/messages"),
+                             ("GET", "/voice/api/messages/x"),
+                             ("POST", "/voice/api/messages/x/cancel")):
+            response = self.http.request(method, path)
+            self.assertEqual(response.status_code, 401, path)
+            self.assertEqual(response.json(), {"error": "Sign in to Codee"})
+
+    def test_the_first_user_keeps_the_link(self) -> None:
+        status = self.http.get("/voice/api/status", params={"link": LINK},
+                               headers=ANN)
+        self.assertEqual(status.json(), {"user": "ann@example.com"})
+        other = self.http.get("/voice/api/status", params={"link": LINK},
+                              headers=BOB)
+        self.assertEqual(other.status_code, 403)
+        self.assertEqual(self.send(headers=BOB).status_code, 403)
+        self.assertEqual(self.http.get("/voice/api/status", params={
+            "link": "short"}, headers=ANN).status_code, 400)
+
+    def test_send_read_and_continue(self) -> None:
+        self.settings = {"agent": "codex", "model": "gpt-x"}
+        first = self.wait(self.send("hi").json()["message_id"])
+        self.assertEqual(first["status"], "succeeded")
+        self.assertEqual(first["answer"], "re: hi")
+        message = self.calls[0][0]
+        self.assertTrue(message.startswith(PREAMBLE.split("{")[0]))
+        self.assertIn(f"--link {LINK}", message)
+        self.assertTrue(message.endswith("\n\nhi"))
+        self.assertEqual(self.calls[0][2:], ("gpt-x", "codex", False))
+
+        second = self.wait(self.send(
+            "more", session_id=first["session_id"]).json()["message_id"])
+        self.assertEqual(second["session_id"], first["session_id"])
+        self.assertTrue(self.calls[1][4])
+        runs = runs_db.recent_runs(main_context=self.context)
+        self.assertEqual([run["trigger_type"] for run in runs],
+                         ["voice"] * 2)
+
+    def test_the_default_agent_is_pinned(self) -> None:
+        self.wait(self.send().json()["message_id"])
+        self.assertIn(self.calls[0][3], ("claude_code", "github_copilot",
+                                         "codex", "opencode"))
+
+    def test_another_user_cannot_touch_the_message(self) -> None:
+        self.gate.clear()
+        message_id = self.send().json()["message_id"]
+        bob_link = "link-bob-0123456789abcdef"
+        for method, path in (("GET", f"/voice/api/messages/{message_id}"),
+                             ("POST",
+                              f"/voice/api/messages/{message_id}/cancel")):
+            self.assertEqual(self.http.request(
+                method, path, headers=BOB).status_code, 404)
+        session = agent_requests.get(self.context, message_id).session_id
+        continued = self.send(headers=BOB, link=bob_link, session_id=session)
+        self.assertEqual(continued.status_code, 409)
+        cancel = self.http.post(f"/voice/api/messages/{message_id}/cancel",
+                                headers=ANN)
+        self.assertEqual(cancel.json(), {"cancelled": True})
+        self.assertEqual(self.wait(message_id)["status"], "cancelled")
+
+    def test_bad_text_and_pause(self) -> None:
+        self.assertEqual(self.send("  ").status_code, 400)
+        self.assertEqual(self.send("x" * 8001).status_code, 400)
+        set_paused(self.context, True)
+        self.assertEqual(self.send().json(),
+                         {"error": "Codee is paused. Try again later."})
+
+    def test_an_mcp_request_is_not_a_voice_message(self) -> None:
+        message_id = agent_requests.submit(self.context, "ann@example.com",
+                                           "hi", provider="codex")
+        self.wait_mcp(message_id)
+        self.assertEqual(self.http.get(f"/voice/api/messages/{message_id}",
+                                       headers=ANN).status_code, 404)
+        runs = runs_db.recent_runs(main_context=self.context)
+        self.assertEqual(runs[0]["trigger_type"], "mcp")
+
+    def wait_mcp(self, message_id) -> None:
+        deadline = time.monotonic() + 10
+        while agent_requests.get(self.context, message_id).status in (
+                "queued", "running") and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+
+class LocalTest(Case):
+    base = "http://localhost:8501"
+
+    def test_loopback_without_header_is_local(self) -> None:
+        status = self.http.get("/voice/api/status", params={"link": LINK})
+        self.assertEqual(status.json(), {"user": "local"})
+
+
+class OldDatabaseTest(unittest.TestCase):
+    def test_init_adds_the_source_column(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            context = CodeeMainContext(data_dir=Path(directory))
+            with closing(get_db_connection(context)) as conn, conn:
+                conn.execute(
+                    "CREATE TABLE agent_requests (id TEXT PRIMARY KEY,"
+                    " owner TEXT NOT NULL, message TEXT NOT NULL,"
+                    " provider TEXT NOT NULL, model TEXT NOT NULL,"
+                    " session_id TEXT NOT NULL, resume INTEGER NOT NULL,"
+                    " status TEXT NOT NULL, response TEXT NOT NULL DEFAULT '',"
+                    " error TEXT NOT NULL DEFAULT '', job_id INTEGER,"
+                    " created_at TEXT NOT NULL)")
+                conn.execute(
+                    "INSERT INTO agent_requests VALUES ('old', 'ann', 'hi',"
+                    " 'codex', '', 's', 0, 'succeeded', 'ok', '', NULL, '')")
+            agent_requests.init(context)
+            self.assertEqual(agent_requests.get(context, "old").source, "mcp")
+            new = agent_requests.submit(context, "ann", "hi", source="voice")
+            self.assertEqual(agent_requests.get(context, new).source, "voice")

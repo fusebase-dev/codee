@@ -1,0 +1,20 @@
+[project]
+name = "codee-voice"
+version = "0.1.0"
+description = "Codee plugin: talk to Codee by voice from a Chrome side panel about the open page."
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    # The plugin API (codee_plugin_abstract) and the agent queue ship inside codee-agent.
+    "codee-agent >= 0.11.0",
+]
+
+[project.entry-points."codee.plugins"]
+voice = "codee_voice.plugin:VoicePlugin"
+
+[tool.uv.sources]
+codee-agent = { workspace = true }
+
+[build-system]
+requires = ["uv_build >= 0.11.29,<0.12"]
+build-backend = "uv_build"
