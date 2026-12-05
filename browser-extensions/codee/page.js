@@ -91,7 +91,7 @@ if (!globalThis.codeePage) {
     const matches = found.slice(0, MAX_MATCHES).map((element) => {
       const attributes = {};
       for (const name of ATTRIBUTES) {
-        if (element.hasAttribute(name)) attributes[name] = element.getAttribute(name);
+        if (element.hasAttribute(name)) attributes[name] = cut(element.getAttribute(name), MAX_TEXT);
       }
       const fieldValue = value(element);
       if (fieldValue !== null) attributes.value = fieldValue;
@@ -188,15 +188,24 @@ if (!globalThis.codeePage) {
     const lines = [`page "${cut(clean(document.title), MAX_NAME)}" ${location.href}`];
     let size = lines[0].length;
     let skipped = 0;
+    let full = false;
     const walk = (parent, depth) => {
       for (const element of parent.children) {
         if (["script", "style", "template", "noscript", "svg"].includes(element.localName)) continue;
-        if (!visible(element)) continue;
+        if (!visible(element)) {
+          // A display: contents wrapper has no box, but its children can have one.
+          if (getComputedStyle(element).display === "contents") walk(element, depth);
+          continue;
+        }
         const { line, open, same } = describe(element);
-        if (line) {
+        // When the outline is full, only count: selectorOf on each item of a long page takes many seconds.
+        if (line && full) skipped++;
+        else if (line) {
           const text = `${"  ".repeat(depth)}${line} | ${selectorOf(element)}`;
-          if (size + text.length + 1 > MAX_OUTLINE) skipped++;
-          else {
+          if (size + text.length + 1 > MAX_OUTLINE) {
+            skipped++;
+            full = true;
+          } else {
             lines.push(text);
             size += text.length + 1;
           }
@@ -229,6 +238,7 @@ if (!globalThis.codeePage) {
     if (state.host?.isConnected) return state.shadow;
     state.host = document.createElement("codee-highlights");
     state.host.style.cssText = "all: initial; position: fixed; inset: 0; pointer-events: none; z-index: 2147483647;";
+    state.host.popover = "manual";
     state.shadow = state.host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
     style.textContent = STYLE;
@@ -243,7 +253,7 @@ if (!globalThis.codeePage) {
       const rect = item.element
         ? item.element.getBoundingClientRect()
         : { x: item.rect.x - scrollX, y: item.rect.y - scrollY, width: item.rect.w, height: item.rect.h };
-      const hidden = item.element && !item.element.isConnected;
+      const hidden = item.element && (!item.element.isConnected || !visible(item.element));
       item.node.style.display = hidden ? "none" : "";
       item.node.style.transform = `translate(${rect.x}px, ${rect.y}px)`;
       item.node.style.width = `${rect.width}px`;
@@ -284,6 +294,9 @@ if (!globalThis.codeePage) {
       targets = shown.slice(0, MAX_BOXES).map((element) => ({ element }));
     }
     const drawn = targets.map((target) => addBox(target, note));
+    // Show the host again, so it is in the top layer above the modal dialogs that are open now.
+    if (state.host.matches(":popover-open")) state.host.hidePopover();
+    state.host.showPopover();
     if (!state.frame) place();
     return { drawn, total: state.boxes.length };
   }
