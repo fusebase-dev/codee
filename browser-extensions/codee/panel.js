@@ -417,6 +417,7 @@ function startRecording(tab, streams) {
     if (rec.send) sendRecording(rec);
   };
   recording = rec;
+  syncDebugger();
   chrome.storage.local.set({ lostRecording: "recording" });
   recorder.start(1000);
 }
@@ -440,6 +441,7 @@ function finishRecording(reason, send = true) {
     chrome.storage.local.remove("lostRecording");
   }
   rec.recorder.stop();
+  syncDebugger(); // back to the active tab
   render();
 }
 
@@ -790,9 +792,13 @@ async function attachTarget() {
   } catch {
     // the fixed tab was closed
   }
-  const tabId = tab?.id ?? null;
   targetUnreadable = Boolean(tab) && cannotRead(tab.url);
-  if (debugState === "stopped" || (debugState === "attached" && tabId === debugTabId && !targetUnreadable)) {
+  // During a recording the debugger stays on the recorded tab, so the log agrees with the video
+  // and a return to the tab does not replay its old console messages.
+  if (recording) tab = await chrome.tabs.get(recording.tabId).catch(() => null);
+  const tabId = tab?.id ?? null;
+  const unreadable = Boolean(tab) && cannotRead(tab.url);
+  if (debugState === "stopped" || (debugState === "attached" && tabId === debugTabId && !unreadable)) {
     render();
     return;
   }
@@ -805,7 +811,7 @@ async function attachTarget() {
   debugError = "";
   resetPageData();
   debugPort.postMessage({ tabId: null });
-  if (tabId === null || targetUnreadable) {
+  if (tabId === null || unreadable) {
     render();
     return;
   }
