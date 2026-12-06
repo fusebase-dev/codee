@@ -20,6 +20,8 @@ if (!globalThis.codeeRecord) {
   // The element a click or a hover names: the control, not the text node in it.
   const CONTROLS = "a, button, input, select, textarea, label, summary, [role], [onclick], [tabindex]";
   const FIELDS = ["input", "select", "textarea"];
+  const EDITABLE = '[contenteditable]:not([contenteditable="false"]), textarea';
+  const PORT_MS = 5000; // no port after this time: the panel is gone, remove the overlay
   const BUTTON_TYPES = ["button", "submit", "reset", "image", "checkbox", "radio"];
 
   const clean = (text) => (text || "").replace(/\s+/g, " ").trim();
@@ -32,6 +34,9 @@ if (!globalThis.codeeRecord) {
     return FIELDS.includes(element.localName) && !(element.localName === "input" && BUTTON_TYPES.includes(element.type));
   }
 
+  // An element around a field or an editable region: its innerText holds the typed text.
+  const holdsTyped = (element) => Boolean(element.querySelector(EDITABLE));
+
   // The element and its text for the log. A field gives its label, placeholder or name, never its content.
   function described(element) {
     if (element.isContentEditable) {
@@ -39,7 +44,9 @@ if (!globalThis.codeeRecord) {
     } else {
       element = element.closest(CONTROLS) || element;
     }
-    const text = nameOf(element) || (isField(element) ? element.getAttribute("name") || "" : "");
+    let text;
+    if (holdsTyped(element)) text = clean(element.getAttribute("aria-label") || element.title || "");
+    else text = nameOf(element) || (isField(element) ? element.getAttribute("name") || "" : "");
     return { element, selector: selectorOf(element), text };
   }
 
@@ -100,7 +107,7 @@ if (!globalThis.codeeRecord) {
   const queue = [];
   const state = {
     started: 0, tool: "", shapes: [], drag: null, hovered: null, hoverTimer: 0, lastPointer: 0,
-    scrollTimer: 0, resizeTimer: 0, selection: "", selectionTimer: 0, topLayer: -1,
+    scrollTimer: 0, resizeTimer: 0, selection: "", selectionTimer: 0, topLayer: -1, portTimer: 0,
   };
 
   function log(event, at = Date.now()) {
@@ -328,7 +335,11 @@ if (!globalThis.codeeRecord) {
     const at = Date.now();
     clearTimeout(state.selectionTimer);
     state.selectionTimer = setTimeout(() => {
-      const field = document.activeElement;
+      // The focused element can be inside shadow roots: activeElement then gives only the host.
+      let field = document.activeElement;
+      while (field && chrome.dom.openOrClosedShadowRoot(field)?.activeElement) {
+        field = chrome.dom.openOrClosedShadowRoot(field).activeElement;
+      }
       if (field && isField(field) && field.selectionStart !== field.selectionEnd && field.selectionStart != null) {
         // A selection in a field: only where, never its text.
         const { selector, text } = described(field);
@@ -346,13 +357,15 @@ if (!globalThis.codeeRecord) {
       state.selection = text;
       let around = selection.getRangeAt(0).commonAncestorContainer;
       if (around.nodeType !== Node.ELEMENT_NODE) around = around.parentElement;
-      if (!around || isField(around)) {
+      const typed = around && [...around.querySelectorAll(EDITABLE)].some((element) => selection.containsNode(element, true));
+      if (!around || isField(around) || typed) {
         log({ type: "selection", text: "", selector: around ? described(around).selector : "", field: "" }, at);
         return;
       }
       // About 100 characters around the selection, from its nearest block.
       const block = around.closest("p, li, td, th, h1, h2, h3, h4, h5, h6, pre, blockquote, div, section, article") || around;
-      const whole = clean(block.innerText);
+      // A block around an editable region: its text holds the typed text, so no context.
+      const whole = holdsTyped(block) ? text : clean(block.innerText);
       const start = Math.max(0, whole.indexOf(text) - 50);
       log({ type: "selection", text, selector: selectorOf(around), context: cut(whole.slice(start, start + text.length + 100)) }, at);
     }, SETTLE_MS);
@@ -401,7 +414,7 @@ if (!globalThis.codeeRecord) {
     done.abort();
     chrome.runtime.onConnect.removeListener(connected);
     clearInterval(state.interval);
-    for (const timer of [state.hoverTimer, state.scrollTimer, state.resizeTimer, state.selectionTimer]) clearTimeout(timer);
+    for (const timer of [state.hoverTimer, state.scrollTimer, state.resizeTimer, state.selectionTimer, state.portTimer]) clearTimeout(timer);
     host.remove();
     globalThis.codeeRecord = null;
   }
@@ -424,6 +437,7 @@ if (!globalThis.codeeRecord) {
     port.onDisconnect.addListener(remove);
   }
   chrome.runtime.onConnect.addListener(connected);
+  state.portTimer = setTimeout(() => port || remove(), PORT_MS);
 
   const actions = new Map([
     ...[...shadow.querySelectorAll("[data-tool]")].map((button) => [button, () => setTool(state.tool === button.dataset.tool ? "" : button.dataset.tool)]),

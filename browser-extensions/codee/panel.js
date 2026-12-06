@@ -458,8 +458,11 @@ async function addOverlay(rec) {
   } catch {
     return; // the page is not readable or is loading: the next "complete" tries again
   }
-  if (recording !== rec) return;
   const port = chrome.tabs.connect(rec.tabId, { name: "record", frameId: 0 });
+  if (recording !== rec) {
+    port.disconnect(); // the recording ended during the injection: the overlay removes itself
+    return;
+  }
   rec.ports.add(port);
   port.postMessage({ started: rec.started });
   port.onDisconnect.addListener(() => rec.ports.delete(port));
