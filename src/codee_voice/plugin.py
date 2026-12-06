@@ -44,6 +44,9 @@ class VoicePlugin(AbstractCodeePlugin):
                     hint="Agent for new voice conversations."),
         PluginField("model", "Model", placeholder="Agent default",
                     hint="A faster model answers faster."),
+        PluginField("voice_prompt", "Voice prompt", multiline=True,
+                    hint="Added to every voice message, after the built-in "
+                         "voice instructions."),
     ]
     DESCRIPTION = """\
 Talk to Codee in a Chrome side panel about the page you have open. Codee can

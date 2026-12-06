@@ -78,9 +78,10 @@ def browser_script():
     return skills_dir() / "codee-browser" / "browser.py"
 
 
-def message_text(user_text: str, link: str) -> str:
-    return (PREAMBLE.format(script=browser_script(), link=link)
-            + "\n\n" + user_text)
+def message_text(user_text: str, link: str, voice_prompt: str = "") -> str:
+    parts = [PREAMBLE.format(script=browser_script(), link=link),
+             voice_prompt.strip(), user_text]
+    return "\n\n".join(part for part in parts if part)
 
 
 def routes(store: Store, host: PluginHost) -> list[Route]:
@@ -134,18 +135,20 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
         if is_paused(context):
             raise Refused(409, "Codee is paused. Try again later.")
         provider = model = ""
+        # Read on each message: a changed prompt applies to an open chat too.
+        settings = host.settings()
         if not session_id:
-            settings = host.settings()
             # Pinned now, so the conversation survives a change of the default.
             provider = settings.get("agent", "").strip()
             if provider in ("", DEFAULT_AGENT):
                 provider = load_settings(context.data_dir).coding_agent.value
             model = settings.get("model", "").strip()
+        message = message_text(text, link, settings.get("voice_prompt", ""))
         try:
             message_id = await run_in_threadpool(
                 lambda: agent_requests.submit(
-                    context, user, message_text(text, link), provider=provider,
-                    model=model, session_id=session_id, source=SOURCE))
+                    context, user, message, provider=provider, model=model,
+                    session_id=session_id, source=SOURCE))
         except agent_requests.RequestError as exc:
             raise Refused(409, str(exc)) from None
         return JSONResponse({"message_id": message_id})

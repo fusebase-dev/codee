@@ -94,7 +94,7 @@ class Case(unittest.TestCase):
 class VoiceTest(Case):
     def test_the_card(self) -> None:
         self.assertFalse(self.plugin.ENABLED_BY_DEFAULT)
-        self.assertEqual(len(self.plugin.SETTINGS_FIELDS), 5)
+        self.assertEqual(len(self.plugin.SETTINGS_FIELDS), 6)
         self.assertIn("{ADMIN_URL}/p/voice/codee-extension.zip",
                       self.plugin.describe({}))
 
@@ -157,6 +157,24 @@ class VoiceTest(Case):
         runs = runs_db.recent_runs(main_context=self.context)
         self.assertEqual([run["trigger_type"] for run in runs],
                          ["voice"] * 2)
+
+    def test_the_voice_prompt_goes_between_preamble_and_text(self) -> None:
+        first = self.wait(self.send("hi").json()["message_id"])
+        empty = self.calls[0][0]
+        self.assertEqual(empty.split("\n\n"),
+                         [empty.rsplit("\n\n", 1)[0], "hi"])
+
+        self.settings = {"voice_prompt": "  Answer in two sentences.\n"}
+        self.wait(self.send("more", session_id=first["session_id"])
+                  .json()["message_id"])
+        self.assertEqual(self.calls[1][0], empty.rsplit("\n\n", 1)[0]
+                         + "\n\nAnswer in two sentences.\n\nmore")
+
+        self.settings = {"voice_prompt": "Use English."}
+        self.wait(self.send("again", session_id=first["session_id"])
+                  .json()["message_id"])
+        self.assertTrue(self.calls[2][0].endswith(
+            "\n\nUse English.\n\nagain"))
 
     def test_the_default_agent_is_pinned(self) -> None:
         self.wait(self.send().json()["message_id"])
