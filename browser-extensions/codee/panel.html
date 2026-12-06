@@ -13,6 +13,7 @@
     <span class="state"><span id="dot" class="dot off" aria-hidden="true"></span><span id="state">Connecting</span></span>
     <span class="grow"></span>
     <button id="speaker" class="icon" type="button" aria-pressed="true" title="Read answers aloud" aria-label="Read answers aloud" hidden></button>
+    <button id="settingsOpen" class="icon" type="button" title="Settings" aria-label="Settings"></button>
     <button id="newChat" class="small" type="button" hidden>New chat</button>
   </header>
 
@@ -43,6 +44,35 @@
       <button id="send" class="send" type="submit" disabled>Send</button>
     </form>
   </footer>
+  <section id="settings" class="settings" aria-labelledby="settingsTitle" hidden>
+    <header class="head">
+      <button id="settingsBack" class="small" type="button">&#9664; Back</button>
+      <b id="settingsTitle">Settings</b>
+    </header>
+    <div class="form">
+      <label for="language">Speech language</label>
+      <select id="language" aria-describedby="languageHint">
+        <option value="">Auto (detect)</option>
+        <option value="en">English</option>
+        <option value="ru">Russian</option>
+        <option value="uk">Ukrainian</option>
+        <option value="de">German</option>
+        <option value="fr">French</option>
+        <option value="es">Spanish</option>
+        <option value="pl">Polish</option>
+        <option value="other">Other</option>
+      </select>
+      <p id="languageHint" class="hint">Codee uses it to understand your speech. Auto lets it guess the language.</p>
+      <div id="codeRow" hidden>
+        <label for="languageCode">Language code</label>
+        <input id="languageCode" type="text" maxlength="2" autocomplete="off" spellcheck="false" placeholder="for example it" aria-describedby="codeHint">
+        <p id="codeHint" class="hint" aria-live="polite">Two letters (ISO 639-1).</p>
+      </div>
+      <div class="label">Recording shortcut</div>
+      <div class="keys"><kbd id="shortcutKey"></kbd><button id="shortcutChange" class="link" type="button">Change</button></div>
+      <p class="hint">Starts and stops a recording of the active tab.</p>
+    </div>
+  </section>
   <script src="panel.js"></script>
 </body>
 </html>

@@ -574,6 +574,55 @@ function shortcutPressed(command) {
   recordClick(command.tabId);
 }
 
+// --- Settings ---------------------------------------------------------------
+
+// Speech language goes with every recording (sendRecording), so the agent does not guess it.
+async function openSettings() {
+  const { speechLanguage = "" } = await chrome.storage.local.get("speechLanguage");
+  const select = $("language");
+  const listed = [...select.options].some((option) => option.value === speechLanguage);
+  select.value = listed ? speechLanguage : "other";
+  $("languageCode").value = listed ? "" : speechLanguage;
+  showCode(false);
+  await readShortcut();
+  const key = $("shortcutKey");
+  key.textContent = shortcut || "No shortcut yet";
+  key.classList.toggle("none", !shortcut);
+  $("shortcutChange").textContent = shortcut ? "Change" : "Set a shortcut";
+  showSettings(true);
+  select.focus();
+}
+
+function showSettings(open) {
+  $("settings").hidden = !open;
+  for (const node of document.querySelectorAll("body > header, body > main, body > footer")) node.hidden = open;
+  if (!open) $("settingsOpen").focus();
+}
+
+function showCode(error) {
+  $("codeRow").hidden = $("language").value !== "other";
+  const hint = $("codeHint");
+  hint.textContent = error ? "Type a 2-letter language code, for example it" : "Two letters (ISO 639-1).";
+  hint.classList.toggle("error", error);
+  $("languageCode").setAttribute("aria-invalid", String(error));
+}
+
+function languageChanged() {
+  const value = $("language").value;
+  showCode(false);
+  if (value !== "other") chrome.storage.local.set({ speechLanguage: value });
+  else if (/^[a-z]{2}$/i.test($("languageCode").value)) codeChanged();
+  else $("languageCode").focus();
+}
+
+// A bad code is not saved: the last good value stays.
+function codeChanged() {
+  const code = $("languageCode").value.trim().toLowerCase();
+  const good = /^[a-z]{2}$/.test(code);
+  showCode(!good && code.length > 0);
+  if (good) chrome.storage.local.set({ speechLanguage: code });
+}
+
 // --- Voice ------------------------------------------------------------------
 
 // The first part is short, so the first sound comes in about 4 seconds. Each next
@@ -1230,6 +1279,7 @@ function canTalk() {
 
 const ICONS = {
   speakerOn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/></svg>',
+  gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
   speakerOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 10l4 4M21 10l-4 4"/></svg>',
 };
 
@@ -1348,6 +1398,18 @@ function bind() {
   $("record").addEventListener("click", () => recordClick());
   $("discard").addEventListener("click", () => finishRecording("user", false));
   $("speaker").addEventListener("click", toggleSpeaker);
+  $("settingsOpen").innerHTML = ICONS.gear;
+  $("settingsOpen").addEventListener("click", openSettings);
+  $("settingsBack").addEventListener("click", () => showSettings(false));
+  $("settings").addEventListener("keydown", (event) => {
+    if (event.key === "Escape") showSettings(false);
+  });
+  $("language").addEventListener("change", languageChanged);
+  $("languageCode").addEventListener("input", codeChanged);
+  $("languageCode").addEventListener("blur", () => {
+    if (!/^[a-z]{2}$/i.test($("languageCode").value.trim())) showCode(true);
+  });
+  $("shortcutChange").addEventListener("click", () => chrome.tabs.create({ url: "chrome://extensions/shortcuts" }));
   chrome.runtime.onMessage.addListener((message) => {
     // mic.html got the permission: record as if the user clicked Record again.
     if (message?.micAllowed && needMic) {
