@@ -18,15 +18,14 @@ default, because being on lets a signed-in browser run agents on this host.
 
 | Setting | |
 |---------|---|
-| **OpenAI API key** | Turns speech into text and answers into speech. It stays on this Codee; the extension never gets it. |
-| **Speech to text model** | Default `gpt-4o-transcribe`. |
+| **OpenAI API key** | Reads answers aloud. It stays on this Codee; the extension never gets it. |
 | **Text to speech model** | Default `gpt-4o-mini-tts`. |
 | **Agent** | The agent for new voice conversations. Empty: the Codee default. |
 | **Model** | The model for new voice conversations. Empty: the agent default. A faster model answers faster. |
 | **Voice prompt** | Your instructions for voice conversations. Codee adds them to every voice message, after the built-in voice instructions. A change applies to the next message, also in an open conversation. Empty by default. |
 
-OpenAI only turns speech into text and text into speech. All the thinking is done by the
-Codee agent.
+OpenAI only reads the answers aloud. All the thinking is done by the Codee agent, and the
+agent also turns your recorded speech into text.
 
 ## Install the extension
 
@@ -74,6 +73,13 @@ Each look at the page shows as a grey line in the chat, so you always see what C
   to the tab. To give Codee the requests of the page load, reload the page.
 - The console messages and errors since the page loaded.
 - The page content and structure. Password values are never read.
+
+## Where recordings are kept
+
+A recording goes to the Codee host: the video and its event log are saved in
+`plugins/voice/recordings/<time>-<id>/` (`recording.webm` and `events.json`) under the Codee
+data folder. Codee removes them after 1 day, as it does with screenshots. The agent gets the
+two paths in its message and reads the files there. Codee takes recordings up to 300 MB.
 
 ## Limits
 

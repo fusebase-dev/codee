@@ -2,6 +2,8 @@
 browser commands of the agents (``skills/codee-browser/browser.py`` writes
 them with plain SQL, so keep the two in step)."""
 import json
+import secrets
+import shutil
 import sqlite3
 import time
 from contextlib import closing
@@ -42,6 +44,17 @@ class Store:
     @property
     def shots_dir(self) -> Path:
         return self.path.parent / "shots"
+
+    @property
+    def recordings_dir(self) -> Path:
+        return self.path.parent / "recordings"
+
+    def new_recording(self) -> Path:
+        folder = self.recordings_dir / (
+            datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-")
+            + secrets.token_hex(3))
+        folder.mkdir(parents=True)
+        return folder
 
     def claim_link(self, link: str, user: str) -> bool:
         """Mark the link seen; the first user keeps it. False for another user."""
@@ -95,7 +108,7 @@ class Store:
         return path
 
     def cleanup(self) -> None:
-        """Remove commands and screenshots older than 1 day."""
+        """Remove commands, screenshots and recordings older than 1 day."""
         with closing(self.connect()) as conn, conn:
             conn.execute("DELETE FROM commands WHERE created < ?",
                          ((datetime.now(timezone.utc) - KEEP).isoformat(),))
@@ -103,3 +116,6 @@ class Store:
         for shot in self.shots_dir.glob("*.png"):
             if shot.stat().st_mtime < oldest:
                 shot.unlink(missing_ok=True)
+        for folder in self.recordings_dir.glob("*/"):
+            if folder.stat().st_mtime < oldest:
+                shutil.rmtree(folder, ignore_errors=True)

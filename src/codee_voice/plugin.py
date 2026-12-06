@@ -34,10 +34,8 @@ class VoicePlugin(AbstractCodeePlugin):
     ENABLED_BY_DEFAULT = False
     SETTINGS_FIELDS = [
         PluginField("openai_api_key", "OpenAI API key", secret=True,
-                    hint="Turns speech into text and answers into speech. "
-                         "It stays on this Codee; the extension never gets it."),
-        PluginField("stt_model", "Speech to text model",
-                    default="gpt-4o-transcribe", placeholder="gpt-4o-transcribe"),
+                    hint="Reads answers aloud. It stays on this Codee; the "
+                         "extension never gets it."),
         PluginField("tts_model", "Text to speech model",
                     default="gpt-4o-mini-tts", placeholder="gpt-4o-mini-tts"),
         PluginField("agent", "Agent", choices=AGENTS, default=DEFAULT_AGENT,

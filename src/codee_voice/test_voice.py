@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import tempfile
 import threading
 import time
@@ -7,8 +8,10 @@ import unittest
 import zipfile
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from codee.lib import agent_requests, runs_db
@@ -16,6 +19,7 @@ from codee.lib.runtime_control import set_paused
 from codee_database.database import get_db_connection
 from codee_main_context.context import CodeeMainContext
 from codee_plugin_abstract.plugin import PluginHost
+from codee_voice import api
 from codee_voice.api import PREAMBLE
 from codee_voice.plugin import VoicePlugin
 
@@ -94,7 +98,7 @@ class Case(unittest.TestCase):
 class VoiceTest(Case):
     def test_the_card(self) -> None:
         self.assertFalse(self.plugin.ENABLED_BY_DEFAULT)
-        self.assertEqual(len(self.plugin.SETTINGS_FIELDS), 6)
+        self.assertEqual(len(self.plugin.SETTINGS_FIELDS), 5)
         self.assertIn("{ADMIN_URL}/p/voice/codee-extension.zip",
                       self.plugin.describe({}))
 
@@ -104,6 +108,7 @@ class VoiceTest(Case):
                              ("GET", "/voice/api/messages/x"),
                              ("POST", "/voice/api/messages/x/cancel"),
                              ("POST", "/voice/api/transcribe"),
+                             ("POST", "/voice/api/recordings"),
                              ("POST", "/voice/api/speech")):
             response = self.http.request(method, path)
             self.assertEqual(response.status_code, 401, path)
@@ -115,6 +120,7 @@ class VoiceTest(Case):
         for origin in ("https://evil.example.com", "null", ""):
             for path in ("/voice/api/messages", "/voice/api/messages/x/cancel",
                          "/voice/api/transcribe", "/voice/api/speech",
+                         "/voice/api/recordings",
                          "/voice/api/commands/1/result"):
                 response = self.http.post(path, content=body, headers={
                     **ANN, "Origin": origin, "Content-Type": "text/plain"})
@@ -233,6 +239,95 @@ class VoiceTest(Case):
         self.assertIn("codee/panel.js", names)
         self.assertEqual(names.count("codee/config.json"), 1)
         self.assertIsNone(self.plugin.serve_http(None, "other.zip", {}))
+
+
+EVENTS = {"version": 1, "duration_ms": 83400, "events": []}
+EVENTS_JSON = json.dumps(EVENTS)
+VIDEO = b"\x1aE\xdf\xa3" + b"v" * 2048
+
+
+class RecordingTest(Case):
+    def record(self, video=("recording.webm", VIDEO, "video/webm"),
+               events=EVENTS_JSON, headers=ANN, link=LINK, **data):
+        self.http.get("/voice/api/status", params={"link": link},
+                      headers=headers)
+        files = {"video": video}
+        if events is not None:
+            files["events"] = ("events.json", events, "application/json")
+        return self.http.post("/voice/api/recordings", headers=headers,
+                              files=files, data={"link": link, **data})
+
+    def folders(self) -> list[Path]:
+        return sorted(self.plugin.store().recordings_dir.glob("*/"))
+
+    def test_upload_saves_both_files_and_queues_one_turn(self) -> None:
+        self.settings = {"voice_prompt": "Be short."}
+        response = self.record()
+        self.assertEqual(response.status_code, 200, response.text)
+        first = self.wait(response.json()["message_id"])
+        self.assertEqual(first["status"], "succeeded")
+        [folder] = self.folders()
+        self.assertRegex(folder.name, r"^\d{8}-\d{6}-[0-9a-f]{6}$")
+        self.assertEqual((folder / "recording.webm").read_bytes(), VIDEO)
+        self.assertEqual(json.loads((folder / "events.json").read_text()),
+                         EVENTS)
+        message = self.calls[0][0]
+        self.assertIn("\n\nBe short.\n\nThe user sent a recording", message)
+        self.assertIn(f"Video: {folder / 'recording.webm'} (1:23, 0.0 MB)",
+                      message)
+        self.assertIn(f"Events: {folder / 'events.json'}", message)
+        self.assertIn("codee-browser skill, section Recordings", message)
+        self.assertNotIn("Speech language", message)
+
+        second = self.wait(self.record(
+            language="en", session_id=first["session_id"]
+        ).json()["message_id"])
+        self.assertEqual(second["session_id"], first["session_id"])
+        self.assertIn("\nSpeech language: en. Transcribe with this language "
+                      "set (language parameter), do not detect it.\n",
+                      self.calls[1][0])
+        self.assertEqual(len(self.folders()), 2)
+
+    def test_refusals(self) -> None:
+        cases = [
+            ({"video": ("a.mp4", VIDEO, "video/mp4")}, 400),
+            ({"video": ("a.webm", b"", "video/webm")}, 400),
+            ({"events": "{broken"}, 400),
+            ({"events": "[1, 2]"}, 400),
+            ({"events": None}, 400),
+            ({"language": "EN"}, 400),
+            ({"language": "eng"}, 400),
+            ({"link": "short"}, 400),
+        ]
+        for case, status in cases:
+            response = self.record(**case)
+            self.assertEqual(response.status_code, status, case)
+            self.assertTrue(response.json()["error"].endswith("."), case)
+        self.assertEqual(self.record(headers=BOB).status_code, 403)
+        set_paused(self.context, True)
+        self.assertEqual(self.record().status_code, 409)
+        self.assertEqual(self.folders(), [])
+        self.assertEqual(self.calls, [])
+
+    def test_a_large_body_is_refused_before_it_is_read(self) -> None:
+        with mock.patch.object(api, "MAX_VIDEO", 100), \
+                mock.patch.object(api, "MAX_EVENTS", 100), \
+                mock.patch.object(Request, "form") as form:
+            response = self.record(video=("a.webm", b"v" * 70 * 1024,
+                                          "video/webm"))
+        self.assertEqual((response.status_code, response.json()),
+                         (413, {"error": api.TOO_LARGE}))
+        form.assert_not_called()
+        self.assertEqual(self.folders(), [])
+
+    def test_cleanup_removes_old_recordings(self) -> None:
+        store = self.plugin.store()
+        old, new = store.new_recording(), store.new_recording()
+        (old / "recording.webm").write_bytes(b"x")
+        day_ago = time.time() - 25 * 3600
+        os.utime(old, (day_ago, day_ago))
+        store.cleanup()
+        self.assertEqual(self.folders(), [new])
 
 
 class LocalTest(Case):

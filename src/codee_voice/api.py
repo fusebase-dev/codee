@@ -6,7 +6,10 @@ browser makes for itself; it belongs to the first user who uses it.
 import asyncio
 import base64
 import binascii
+import json
 import re
+import shutil
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from starlette.concurrency import run_in_threadpool
@@ -33,6 +36,12 @@ _LINK = re.compile(r"[A-Za-z0-9_-]{16,64}")
 # The long poll answers before oauth2-proxy stops a request (30 seconds).
 POLL_SECONDS = 25
 MAX_RESULT = 20 * 1024 * 1024
+MAX_VIDEO = 300 * 1024 * 1024
+MAX_EVENTS = 5 * 1024 * 1024
+_LANGUAGE = re.compile(r"[a-z]{2}")
+TOO_LARGE = "The recording is larger than 300 MB. Record a shorter part."
+UPDATE = ("Update the Codee extension: download it again on the Voice card "
+          "and reload it.")
 
 PREAMBLE = (
     "Codee voice panel. The user talks to you from the Codee side panel in "
@@ -84,6 +93,26 @@ def message_text(user_text: str, link: str, voice_prompt: str = "") -> str:
     return "\n\n".join(part for part in parts if part)
 
 
+def recording_text(video: Path, events: Path, duration_ms,
+                   language: str) -> str:
+    """The user text of a recording: where it is and how to read it."""
+    if not isinstance(duration_ms, (int, float)) or duration_ms < 0:
+        duration_ms = 0
+    minutes, seconds = divmod(round(duration_ms / 1000), 60)
+    size = video.stat().st_size / 1024 / 1024
+    lines = ["The user sent a recording of their Chrome tab with their voice. "
+             "Their request is in what they say.",
+             f"Video: {video} ({minutes}:{seconds:02d}, {size:.1f} MB)",
+             f"Events: {events}"]
+    if language:
+        lines.append(f"Speech language: {language}. Transcribe with this "
+                     "language set (language parameter), do not detect it.")
+    lines.append("Transcribe the video audio, read events.json, take frames "
+                 "at the times you need with ffmpeg. How: the codee-browser "
+                 "skill, section Recordings.")
+    return "\n".join(lines)
+
+
 def routes(store: Store, host: PluginHost) -> list[Route]:
     context = host.context
 
@@ -132,8 +161,73 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
         if not isinstance(session_id, str):
             raise Refused(400, "session_id must be text.")
         link = await run_in_threadpool(check_link, body.get("link"), user)
+        check_paused()
+        message_id = await submit(user, link, session_id, text)
+        return JSONResponse({"message_id": message_id})
+
+    async def recording(request: Request, user: str):
+        if "content-length" not in request.headers:
+            raise Refused(411, "Send the recording with a Content-Length.")
+        if int(request.headers["content-length"]) > \
+                MAX_VIDEO + MAX_EVENTS + 64 * 1024:
+            raise Refused(413, TOO_LARGE)
+        try:
+            form = await request.form(max_files=2, max_fields=5)
+        except Exception:
+            raise Refused(400, "Send the recording as a multipart form.") \
+                from None
+        video, events = form.get("video"), form.get("events")
+        language = form.get("language") or ""
+        session_id = form.get("session_id") or ""
+        if not hasattr(video, "read") or not (video.content_type or "") \
+                .startswith("video/webm"):
+            raise Refused(400, "Send the video as a webm file in field video.")
+        if not video.size:
+            raise Refused(400, "The video is empty.")
+        if video.size > MAX_VIDEO:
+            raise Refused(413, TOO_LARGE)
+        if not hasattr(events, "read") or events.size > MAX_EVENTS:
+            raise Refused(400, "Send events.json as a file of up to 5 MB in "
+                               "field events.")
+        raw = await events.read()
+        try:
+            log = json.loads(raw)
+        except ValueError:
+            log = None
+        if not isinstance(log, dict):
+            raise Refused(400, "events.json is not a JSON object.")
+        if not isinstance(language, str) or (
+                language and not _LANGUAGE.fullmatch(language)):
+            raise Refused(400, "The speech language must be empty or two "
+                               "lowercase letters, for example en.")
+        if not isinstance(session_id, str):
+            raise Refused(400, "session_id must be text.")
+        link = await run_in_threadpool(check_link, form.get("link"), user)
+        check_paused()
+
+        def save() -> tuple[Path, Path]:
+            folder = store.new_recording()
+            with (folder / "recording.webm").open("wb") as out:
+                video.file.seek(0)
+                shutil.copyfileobj(video.file, out, 1024 * 1024)
+            (folder / "events.json").write_bytes(raw)
+            return folder / "recording.webm", folder / "events.json"
+        video_path, events_path = await run_in_threadpool(save)
+        text = recording_text(video_path, events_path,
+                              log.get("duration_ms"), language)
+        try:
+            message_id = await submit(user, link, session_id, text)
+        except Refused:
+            shutil.rmtree(video_path.parent, ignore_errors=True)
+            raise
+        return JSONResponse({"message_id": message_id})
+
+    def check_paused() -> None:
         if is_paused(context):
             raise Refused(409, "Codee is paused. Try again later.")
+
+    async def submit(user: str, link: str, session_id: str, text: str) -> str:
+        """Queue one agent turn of the panel conversation; the message id."""
         provider = model = ""
         # Read on each message: a changed prompt applies to an open chat too.
         settings = host.settings()
@@ -145,13 +239,12 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
             model = settings.get("model", "").strip()
         message = message_text(text, link, settings.get("voice_prompt", ""))
         try:
-            message_id = await run_in_threadpool(
+            return await run_in_threadpool(
                 lambda: agent_requests.submit(
                     context, user, message, provider=provider, model=model,
                     session_id=session_id, source=SOURCE))
         except agent_requests.RequestError as exc:
             raise Refused(409, str(exc)) from None
-        return JSONResponse({"message_id": message_id})
 
     async def read(request: Request, user: str):
         found = await own_request(request, user)
@@ -173,30 +266,8 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
                 settings.get(model_field, "").strip() or field.default)
 
     async def transcribe(request: Request, user: str):
-        if int(request.headers.get("content-length") or 0) > \
-                speech.MAX_AUDIO + 64 * 1024:
-            raise Refused(400, "The recording is longer than 25 MB.")
-        try:
-            form = await request.form(max_files=1)
-        except Exception:
-            raise Refused(400, "Send the recording as multipart field audio.") \
-                from None
-        upload = form.get("audio")
-        if not hasattr(upload, "read"):
-            raise Refused(400, "Send the recording as multipart field audio.")
-        content_type = upload.content_type or ""
-        if not content_type.startswith(("audio/webm", "audio/ogg",
-                                        "video/webm")):
-            raise Refused(400, "Send the recording as webm or ogg.")
-        audio = await upload.read()
-        if not audio:
-            return JSONResponse({"text": ""})
-        if len(audio) > speech.MAX_AUDIO:
-            raise Refused(400, "The recording is longer than 25 MB.")
-        key, model = openai_settings("stt_model")
-        text = await run_in_threadpool(speech.transcribe, key, model, audio,
-                                       content_type)
-        return JSONResponse({"text": text})
+        # Old extensions send speech here; now the agent transcribes it.
+        raise Refused(410, UPDATE)
 
     async def speak(request: Request, user: str):
         try:
@@ -262,6 +333,7 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
         Route(PREFIX + "/commands/{id:int}/result", endpoint(command_result),
               methods=["POST"]),
         Route(PREFIX + "/transcribe", endpoint(transcribe), methods=["POST"]),
+        Route(PREFIX + "/recordings", endpoint(recording), methods=["POST"]),
         Route(PREFIX + "/speech", endpoint(speak), methods=["POST"]),
         Route(PREFIX + "/status", endpoint(status), methods=["GET"]),
         Route(PREFIX + "/messages", endpoint(send), methods=["POST"]),
