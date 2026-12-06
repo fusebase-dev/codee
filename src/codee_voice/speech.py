@@ -1,4 +1,4 @@
-"""Speech to text and text to speech with OpenAI.
+"""Text to speech with OpenAI (the agent transcribes recordings itself).
 
 The key comes from the plugin settings on each call. It goes only into the
 request to OpenAI: never into an answer or a log line.
@@ -13,9 +13,7 @@ log = logging.getLogger(__name__)
 OPENAI = "https://api.openai.com/v1"
 TIMEOUT = 60
 VOICE = "alloy"  # Works with all OpenAI speech models.
-MAX_AUDIO = 25 * 1024 * 1024  # OpenAI limit for transcriptions.
 MAX_SPEECH = 4000
-PROMPT = "Codee, FuseBase, Jira."
 
 NO_KEY = "Set the OpenAI key on the Voice plugin card in Codee."
 BAD_KEY = "The OpenAI key on the Voice plugin card is not valid."
@@ -69,18 +67,6 @@ def _post(path: str, key: str, **kwargs) -> requests.Response:
     if response.status_code == 429:
         raise SpeechError(502, BUSY)
     raise SpeechError(502, FAILED)
-
-
-def transcribe(key: str, model: str, audio: bytes, content_type: str) -> str:
-    extension = "ogg" if "ogg" in content_type else "webm"
-    response = _post(
-        "/audio/transcriptions", key,
-        data={"model": model, "prompt": PROMPT, "response_format": "json"},
-        files={"file": (f"speech.{extension}", audio, content_type)})
-    try:
-        return (response.json().get("text") or "").strip()
-    except ValueError:
-        raise SpeechError(502, FAILED) from None
 
 
 def speech(key: str, model: str, text: str):

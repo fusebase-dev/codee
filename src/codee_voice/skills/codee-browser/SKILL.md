@@ -43,6 +43,60 @@ The user sees a grey line in the panel for each command; no confirmation.
 - A long output ends with "(N more not shown)". Use a narrower selector to see more.
 - Password values are never read.
 
+## Recordings
+
+The panel can record the tab with the user's voice. Then the message has no
+typed request; it looks like this:
+
+```
+The user sent a recording of their Chrome tab with their voice. Their request is in what they say.
+Video: /abs/path/recording.webm (1:23, 18.4 MB)
+Events: /abs/path/events.json
+Speech language: en. Transcribe with this language set (language parameter), do not detect it.
+```
+
+The `Speech language` line is there only when the user set a language. The
+files stay on this host for 1 day.
+
+1. Transcribe the audio first: the request is in it. The video can be above
+   the 25 MB limit of transcription APIs, so extract the audio:
+   `ffmpeg -i recording.webm -vn -ac 1 -ar 16000 -c:a libopus -b:a 24k speech.ogg`.
+   With a `Speech language` line, set that language in the transcription
+   request (for OpenAI: the `language` parameter); otherwise let it detect.
+2. Read events.json. `duration_ms` is the length, `page` has the URL, title
+   and browser at Stop, `stop_reason` is `user`, `limit` or `tab_closed`.
+   Each event has `t` (ms from the start) and `type`:
+
+   | type | Fields |
+   |------|--------|
+   | `start` | url, viewport {w, h}, dpr, scroll {x, y} |
+   | `pointer` | x, y |
+   | `click`, `hover` | x, y, selector, text |
+   | `selection` | text, selector, context |
+   | `arrow` | from {x, y}, to {x, y}, target {selector, text} |
+   | `rect` | x, y, w, h, elements [{selector, text}] |
+   | `clear` | shapes |
+   | `scroll` | x, y |
+   | `resize` | w, h |
+   | `key` | key (`Enter` or `Escape` only) |
+   | `visibility` | state (`hidden` or `visible`) |
+   | `navigate` | url, kind (`load` or `url`) |
+   | `console` | level, text, url, line |
+   | `request` | method, url, status, ms, error |
+   | `stop` | reason |
+
+   Coordinates are viewport CSS pixels: the video frame is the viewport,
+   scaled. Typed text and field values are never recorded. Events come from
+   the top frame only.
+3. Match what the user says with the events near the same time ("this
+   button" = the click, hover, arrow or rect at that moment). Take a frame
+   where you need to see the page:
+   `ffmpeg -ss <seconds> -i recording.webm -frames:v 1 frame.png`.
+   The dark toolbar at the bottom left, the pointer dot and the red arrows
+   and rectangles are the recording tools, not the page.
+4. The tab can have changed since the recording: use the commands above to
+   look at the page as it is now.
+
 ## Errors (exit code 1)
 
 - "The Codee panel is not open in Chrome. Ask the user to open it." Say this to

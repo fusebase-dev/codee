@@ -129,7 +129,10 @@ if (!globalThis.codeePage) {
     if (!name && FIELDS.includes(element.localName)) name = element.placeholder || "";
     if (!name && element.localName === "input" && BUTTON_TYPES.includes(element.type)) name = element.value || element.alt;
     if (!name && element.localName === "img") name = element.alt;
-    if (!name && element.localName !== "form") name = element.innerText;
+    // The text of a field or an editable region is what the user typed: not a name.
+    if (!name && element.localName !== "form" && !FIELDS.includes(element.localName) && !element.isContentEditable) {
+      name = element.innerText;
+    }
     if (!name) name = element.title || "";
     return cut(clean(name), MAX_NAME);
   }
@@ -313,6 +316,8 @@ if (!globalThis.codeePage) {
   }
 
   globalThis.codeePage = {
+    selectorOf, // record.js uses these two
+    nameOf,
     query,
     structure,
     highlight,

@@ -5,10 +5,10 @@ from unittest import mock
 import requests
 
 from codee_voice import speech
+from codee_voice.api import UPDATE
 from codee_voice.test_voice import ANN, Case
 
 KEY = "sk-secret-0123456789"
-WEBM = ("speech.webm", b"\x1aE\xdf\xa3 webm", "audio/webm;codecs=opus")
 
 
 def openai(status=200, json=None, chunks=(b"ID3", b"mp3")):
@@ -28,41 +28,16 @@ class SpeechTest(Case):
         self.post = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def transcribe(self, file=WEBM):
-        return self.http.post("/voice/api/transcribe", headers=ANN,
-                              files={"audio": file})
-
     def speak(self, text):
         return self.http.post("/voice/api/speech", headers=ANN,
                               json={"text": text})
 
-    def test_transcribe(self) -> None:
-        self.post.return_value = openai(json={"text": " Привет, Codee. "})
-        response = self.transcribe()
-        self.assertEqual(response.json(), {"text": "Привет, Codee."})
-        url = self.post.call_args.args[0]
-        kwargs = self.post.call_args.kwargs
-        self.assertEqual(url, "https://api.openai.com/v1/audio/transcriptions")
-        self.assertEqual(kwargs["headers"], {"Authorization": "Bearer " + KEY})
-        self.assertEqual(kwargs["timeout"], 60)
-        self.assertEqual(kwargs["data"]["model"], "gpt-4o-transcribe")
-        self.assertIn("FuseBase", kwargs["data"]["prompt"])
-        self.assertEqual(kwargs["files"]["file"][0], "speech.webm")
-
-    def test_silence_and_empty_audio_give_empty_text(self) -> None:
-        self.post.return_value = openai(json={"text": ""})
-        self.assertEqual(self.transcribe().json(), {"text": ""})
-        empty = self.transcribe(("a.webm", b"", "audio/webm"))
-        self.assertEqual(empty.json(), {"text": ""})
-
-    def test_transcribe_bad_input(self) -> None:
-        for file in (("a.mp3", b"x", "audio/mpeg"), ("a.txt", b"x", "text/plain")):
-            self.assertEqual(self.transcribe(file).status_code, 400)
-        no_field = self.http.post("/voice/api/transcribe", headers=ANN,
-                                  files={"other": WEBM})
-        self.assertEqual(no_field.status_code, 400)
-        with mock.patch.object(speech, "MAX_AUDIO", 4):
-            self.assertEqual(self.transcribe().status_code, 400)
+    def test_transcribe_is_gone(self) -> None:
+        response = self.http.post("/voice/api/transcribe", headers=ANN,
+                                  files={"audio": ("a.webm", b"x",
+                                                   "audio/webm")})
+        self.assertEqual((response.status_code, response.json()),
+                         (410, {"error": UPDATE}))
         self.post.assert_not_called()
 
     def test_speech_streams_mp3_of_plain_text(self) -> None:
@@ -78,10 +53,7 @@ class SpeechTest(Case):
         self.assertTrue(kwargs["stream"])
 
     def test_model_settings(self) -> None:
-        self.settings.update(stt_model="whisper-1", tts_model="tts-1")
-        self.post.return_value = openai(json={"text": "a"})
-        self.transcribe()
-        self.assertEqual(self.post.call_args.kwargs["data"]["model"], "whisper-1")
+        self.settings.update(tts_model="tts-1")
         self.post.return_value = openai()
         self.speak("a")
         self.assertEqual(self.post.call_args.kwargs["json"]["model"], "tts-1")
@@ -105,23 +77,22 @@ class SpeechTest(Case):
             (requests.ConnectionError("c " + KEY), 502, speech.OFFLINE),
         ]
         for outcome, status, message in cases:
-            for call in (self.transcribe, lambda: self.speak("hi")):
-                if isinstance(outcome, Exception):
-                    self.post.side_effect, self.post.return_value = outcome, None
-                else:
-                    self.post.side_effect, self.post.return_value = None, outcome
-                with self.assertLogs("codee_voice.speech", logging.WARNING) as logs:
-                    response = call()
-                self.assertEqual((response.status_code, response.json()),
-                                 (status, {"error": message}))
-                self.assertNotIn(KEY, response.text)
-                self.assertNotIn(KEY, "\n".join(logs.output))
+            if isinstance(outcome, Exception):
+                self.post.side_effect, self.post.return_value = outcome, None
+            else:
+                self.post.side_effect, self.post.return_value = None, outcome
+            with self.assertLogs("codee_voice.speech", logging.WARNING) as logs:
+                response = self.speak("hi")
+            self.assertEqual((response.status_code, response.json()),
+                             (status, {"error": message}))
+            self.assertNotIn(KEY, response.text)
+            self.assertNotIn(KEY, "\n".join(logs.output))
 
     def test_no_key(self) -> None:
         self.settings = {}
-        for response in (self.transcribe(), self.speak("hi")):
-            self.assertEqual((response.status_code, response.json()),
-                             (400, {"error": speech.NO_KEY}))
+        response = self.speak("hi")
+        self.assertEqual((response.status_code, response.json()),
+                         (400, {"error": speech.NO_KEY}))
         self.post.assert_not_called()
         # The chat routes do not need the key.
         status = self.http.get("/voice/api/status",
