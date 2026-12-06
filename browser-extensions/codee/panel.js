@@ -1,5 +1,5 @@
 "use strict";
-// Side panel: the connection to Codee, the text chat and the voice.
+// Side panel: the connection to Codee, the text chat, the tab recording and reading aloud.
 // The routes are in src/codee_voice/api.py.
 
 const API = "/voice/api";
@@ -160,6 +160,7 @@ async function updateHost() {
   } catch {
     host = "";
   }
+  if (targetId !== (tab?.id ?? null)) recordBar = "";
   targetId = tab?.id ?? null;
   render();
   syncDebugger();
@@ -171,6 +172,9 @@ function watchTarget() {
   chrome.tabs.onUpdated.addListener((tabId, change) => {
     if (change.status === "loading" && tabId === highlights.tabId) setHighlights(tabId, 0);
     if (change.url) updateHost();
+  });
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    if (tabId === recording?.tabId) finishRecording("tab_closed");
   });
   updateHost();
 }
@@ -209,7 +213,7 @@ function failed(message, retryText) {
 
 function retry(item) {
   chat.items.splice(chat.items.indexOf(item), 1);
-  if (item.retryAudio) transcribe(failedAudio.audio);
+  if (item.retryRecording) upload(unsent.recordingFiles);
   else submit(item.retry);
 }
 
@@ -255,6 +259,10 @@ function poll() {
 }
 
 async function stop() {
+  if (recording) {
+    finishRecording("user");
+    return;
+  }
   if (reading) {
     stopReading();
     return;
@@ -271,7 +279,8 @@ async function stop() {
 }
 
 function newChat() {
-  finishRecording(false);
+  finishRecording("user", false);
+  unsent = null;
   stopReading();
   if (chat.pending?.id) post(`/messages/${encodeURIComponent(chat.pending.id)}/cancel`, {}).catch(() => {});
   clearTimeout(pollTimer);
@@ -281,132 +290,268 @@ function newChat() {
   $("text").focus();
 }
 
-// --- Voice ------------------------------------------------------------------
+// --- Recording --------------------------------------------------------------
 
-const SILENCE_MS = 1500; // silence after speech that sends the recording
-const NO_SPEECH_MS = 8000;
-const MAX_RECORDING_MS = 3 * 60 * 1000;
-// RMS level of the microphone signal (0 to 1) that counts as speech.
-// ponytail: fixed level; measure the room noise first if loud rooms never send.
-const SPEECH_LEVEL = 0.02;
-const NOT_HEARD = "I did not hear anything. Try again.";
+// ?maxSeconds=N shortens the limit for tests.
+const MAX_RECORDING_MS = (Number(new URLSearchParams(location.search).get("maxSeconds")) || 600) * 1000;
+const NOT_GRANTED = "Chrome lets Codee record a tab only after you click the Codee icon on it or press its shortcut.";
+const CANNOT_RECORD = "Codee cannot record this kind of page (chrome:// pages, the Chrome Web Store and other extensions). Open a website tab.";
+const MIME_TYPES = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus"];
+// The note for each stop reason; "user" has none.
+const STOP_NOTES = {
+  limit: `The recording reached ${MAX_RECORDING_MS % 60000 ? `${MAX_RECORDING_MS / 1000} seconds` : `${MAX_RECORDING_MS / 60000} minutes`} and was sent.`,
+  tab_closed: "The recording stopped because the tab was closed. Codee got the part before that.",
+};
+// chrome.storage.local "lostRecording" is set while a recording runs or goes up: a closed panel loses it.
+const LOST_NOTES = {
+  recording: "The last recording was not sent: the panel was closed during it.",
+  sending: "The last recording was not sent: the panel was closed while it was sent.",
+};
 
 let speakerOn = true;
-let opening = false; // getUserMedia is not done yet
+let opening = false; // the capture is not ready yet
 let recording = null;
-let transcribing = false;
+let sending = null; // { started } while the upload runs
+let unsent = null; // { upload, item }: the recording that Try again sends again
 let reading = null;
 let needMic = false;
-let failedAudio = null; // { audio, item }: the recording that Try again sends again
+let recordBar = ""; // grant or unreadable: why the last Record did not start
+let shortcut = ""; // the Chrome shortcut of the record command, empty when there is none
+let lastCommand = 0; // the last shortcut press this panel did
 
-async function micClick() {
+async function recordClick(tabId = null) {
   if (recording) {
-    finishRecording();
+    finishRecording("user");
     return;
   }
   stopReading();
-  if (!connected || chat.pending || transcribing || opening) return;
+  if (!connected || chat.pending || sending || opening) return;
   opening = true;
-  let stream;
+  recordBar = "";
+  render();
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const tab = tabId ? await chrome.tabs.get(tabId) : await targetTab();
+    if (cannotRead(tab?.url)) {
+      recordBar = "unreadable";
+      return;
+    }
+    const streams = await capture(tab.id);
+    if (streams) startRecording(tab, streams);
+  } catch (error) {
+    failed(`Codee could not start the recording. ${error.message}`);
+  } finally {
+    opening = false;
+    render();
+  }
+}
+
+// The microphone and the tab picture and sound. Null when Chrome refuses one: a bar says what to do.
+async function capture(tabId) {
+  let mic;
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (error) {
     // A side panel cannot show the Chrome prompt: getUserMedia fails at once.
     if (error.name === "NotAllowedError") needMic = true;
     else failed("Chrome found no microphone. Connect one and try again.");
-    render();
-    return;
-  } finally {
-    opening = false;
+    return null;
   }
   needMic = false;
-  startRecording(stream);
+  const stopMic = () => mic.getTracks().forEach((track) => track.stop());
+  let streamId;
+  try {
+    streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+  } catch (error) {
+    stopMic();
+    // "Extension has not been invoked for the current page": no icon click or shortcut on this tab.
+    if (!/invoked/i.test(error.message)) throw error;
+    await readShortcut();
+    recordBar = "grant";
+    return null;
+  }
+  const source = { chromeMediaSource: "tab", chromeMediaSourceId: streamId };
+  try {
+    const tab = await navigator.mediaDevices.getUserMedia({
+      audio: { mandatory: source },
+      // Min and max of different shapes: the video follows the page size (it changes, for example
+      // when a Chrome bar opens) up to 1920x1080, with no black bars.
+      video: { mandatory: { ...source, minWidth: 320, minHeight: 240, maxWidth: 1920, maxHeight: 1080, maxFrameRate: 15 } },
+    });
+    return { mic, tab };
+  } catch (error) {
+    stopMic();
+    throw error;
+  }
 }
 
-function startRecording(stream) {
-  const recorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
-  const audioContext = new AudioContext();
-  const analyser = audioContext.createAnalyser();
-  analyser.fftSize = 1024;
-  audioContext.createMediaStreamSource(stream).connect(analyser);
-  const samples = new Float32Array(analyser.fftSize);
-  const chunks = [];
-  const rec = { recorder, started: Date.now(), heard: false, lastSpeech: 0, levels: [], send: true };
-
-  recorder.ondataavailable = (event) => chunks.push(event.data);
-  recorder.onstop = () => {
-    stream.getTracks().forEach((track) => track.stop());
-    audioContext.close();
-    if (rec.send) transcribe(new Blob(chunks, { type: recorder.mimeType }));
+function startRecording(tab, streams) {
+  const audio = new AudioContext();
+  const mix = audio.createMediaStreamDestination();
+  if (streams.tab.getAudioTracks().length) {
+    const tabSound = audio.createMediaStreamSource(streams.tab);
+    tabSound.connect(mix);
+    tabSound.connect(audio.destination); // tab capture mutes the tab: the user still hears it
+  }
+  audio.createMediaStreamSource(streams.mic).connect(mix);
+  const recorder = new MediaRecorder(
+    new MediaStream([...streams.tab.getVideoTracks(), ...mix.stream.getAudioTracks()]),
+    { mimeType: MIME_TYPES.find((type) => MediaRecorder.isTypeSupported(type)), videoBitsPerSecond: 1500000, audioBitsPerSecond: 96000 },
+  );
+  const rec = {
+    tabId: tab.id, url: tab.url, recorder, audio, chunks: [], events: [],
+    started: Date.now(), ended: 0, reason: "", send: false, timer: 0,
   };
-  rec.timer = setInterval(() => {
-    analyser.getFloatTimeDomainData(samples);
-    let sum = 0;
-    for (const sample of samples) sum += sample * sample;
-    const level = Math.sqrt(sum / samples.length);
-    const now = Date.now();
-    if (level > SPEECH_LEVEL) {
-      rec.heard = true;
-      rec.lastSpeech = now;
-    }
-    rec.levels = [...rec.levels.slice(-5), level];
-    if (rec.heard && now - rec.lastSpeech > SILENCE_MS) {
-      finishRecording();
-    } else if (!rec.heard && now - rec.started > NO_SPEECH_MS) {
-      finishRecording(false);
-      failed(NOT_HEARD);
-    } else if (now - rec.started > MAX_RECORDING_MS) {
-      finishRecording();
-    } else {
-      renderLive();
-    }
-  }, 50);
-
+  recorder.ondataavailable = (event) => {
+    if (event.data.size) rec.chunks.push(event.data);
+  };
+  recorder.onstart = () => {
+    rec.started = Date.now(); // time zero of every event
+    rec.timer = setTimeout(() => finishRecording("limit"), MAX_RECORDING_MS);
+    const start = { t: 0, type: "start", url: rec.url };
+    rec.events.push(start);
+    inTab(rec.tabId, () => ({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio, x: scrollX, y: scrollY }))
+      .then(({ w, h, dpr, x, y }) => Object.assign(start, { viewport: { w, h }, dpr, scroll: { x, y } }))
+      .catch(() => {}); // the page is loading
+  };
+  recorder.onstop = () => {
+    [...streams.mic.getTracks(), ...streams.tab.getTracks()].forEach((track) => track.stop());
+    audio.close();
+    if (rec.send) sendRecording(rec);
+  };
   recording = rec;
-  recorder.start();
-  render();
+  chrome.storage.local.set({ lostRecording: "recording" });
+  recorder.start(1000);
 }
 
-// send = false drops the recording.
-function finishRecording(send = true) {
+// send = false drops the recording (Discard, New chat).
+function finishRecording(reason, send = true) {
   const rec = recording;
   if (!rec) return;
   recording = null;
+  clearTimeout(rec.timer);
+  rec.ended = Date.now();
+  rec.reason = reason;
   rec.send = send;
-  clearInterval(rec.timer);
-  transcribing = send; // until onstop gives the audio to transcribe()
+  if (send) {
+    collectPageData(rec);
+    logEvent(rec, { type: "stop", reason });
+    sending = { started: Date.now() }; // the upload starts when the recorder gives the last chunk
+    chrome.storage.local.set({ lostRecording: "sending" });
+  } else {
+    chrome.storage.local.remove("lostRecording");
+  }
   rec.recorder.stop();
   render();
 }
 
-async function transcribe(audio) {
+// All events of a recording join its log here: the panel's and the page overlay's (NIM-49492).
+function logEvent(rec, event, time = Date.now()) {
+  rec.events.push({ t: Math.max(0, Math.round(time - rec.started)), ...event });
+}
+
+function short(text) {
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+}
+
+// The console errors and the failed or slow requests of the recorded tab since the start.
+// Called before resetPageData clears the lists, and at Stop.
+function collectPageData(rec) {
+  if (!rec || debugState !== "attached" || debugTabId !== rec.tabId) return;
+  for (const entry of pageData.console) {
+    if (entry.level !== "error" || entry.time < rec.started) continue;
+    logEvent(rec, { type: "console", level: "error", text: short(entry.text), url: short(entry.url), line: entry.line }, entry.time);
+  }
+  for (const request of pageData.requests) {
+    const time = request.wall * 1000;
+    if (time < rec.started || !(request.error || request.status >= 400 || request.ms >= 2000)) continue;
+    const { method, status, ms, error } = request;
+    logEvent(rec, { type: "request", method, url: short(request.url), status, ms, error }, time);
+  }
+}
+
+// From the debugger Page events: tabs.onUpdated gives "loading" for pushState too, so it cannot
+// tell a new document from a new URL of the same document.
+function navigated(url, kind) {
+  const rec = recording;
+  if (!rec || rec.tabId !== debugTabId) return;
+  rec.url = url;
+  logEvent(rec, { type: "navigate", url: short(url), kind });
+}
+
+async function sendRecording(rec) {
+  const tab = await chrome.tabs.get(rec.tabId).catch(() => null); // the tab was closed
+  const { speechLanguage: language = "" } = await chrome.storage.local.get("speechLanguage");
+  const duration = rec.ended - rec.started;
+  const log = {
+    version: 1,
+    started: new Date(rec.started).toISOString(),
+    duration_ms: duration,
+    stop_reason: rec.reason,
+    speech_language: language,
+    page: { url: tab?.url || rec.url, title: tab?.title || "", user_agent: navigator.userAgent, language: navigator.language },
+    events: rec.events.sort((a, b) => a.t - b.t),
+  };
+  unsent = null;
+  chat.items.push({ kind: "me", text: `Screen recording, ${clock(Date.now() - duration)}`, video: true });
+  if (STOP_NOTES[rec.reason]) chat.items.push({ kind: "note", text: STOP_NOTES[rec.reason] });
+  save();
+  upload({ video: new Blob(rec.chunks, { type: rec.recorder.mimeType }), events: JSON.stringify(log), language });
+}
+
+async function upload(recordingFiles) {
   const startChat = chat; // New chat makes a new object
-  transcribing = true;
+  sending = { started: Date.now() };
   render();
   const form = new FormData();
-  form.append("audio", audio, "speech.webm");
-  let text;
+  form.append("video", recordingFiles.video, "recording.webm");
+  form.append("events", new Blob([recordingFiles.events], { type: "application/json" }), "events.json");
+  form.append("link", link);
+  form.append("session_id", chat.sessionId);
+  form.append("language", recordingFiles.language);
+  let id;
   try {
-    ({ text } = await call("/transcribe", { method: "POST", body: form }));
+    ({ message_id: id } = await call("/recordings", { method: "POST", body: form }));
   } catch (error) {
-    transcribing = false;
+    sending = null;
+    chrome.storage.local.remove("lostRecording");
     if (chat !== startChat) return render();
-    const item = {
-      kind: "error", text: `Codee could not turn your speech into text. ${error.message}`, retryAudio: true,
-    };
-    failedAudio = { audio, item };
+    if (error.kind === "relink") error.message = "This browser was linked to another Codee user. Try again.";
+    const tooLarge = error.status === 413; // sending it again does not help
+    const item = { kind: "error", text: tooLarge ? error.message : `The recording was not sent. ${error.message}`, retryRecording: !tooLarge };
+    unsent = tooLarge ? null : { recordingFiles, item };
     chat.items.push(item);
     save();
     render();
     if (error.kind === "signin" || error.kind === "voiceoff") showProblem(error);
+    if (error.kind === "relink") connect();
     return;
   }
-  transcribing = false;
-  failedAudio = null;
-  if (chat !== startChat) return render();
-  if (text.trim()) send(text);
-  else failed(NOT_HEARD);
+  sending = null;
+  chrome.storage.local.remove("lostRecording");
+  if (chat !== startChat) {
+    post(`/messages/${encodeURIComponent(id)}/cancel`, {}).catch(() => {});
+    return render();
+  }
+  chat.pending = { id, status: "queued", started: Date.now() };
+  save();
+  render();
+  poll();
 }
+
+async function readShortcut() {
+  const commands = await chrome.commands.getAll();
+  shortcut = commands.find((command) => command.name === "record")?.shortcut || "";
+}
+
+// The record shortcut (background.js): start or stop the recording of that tab.
+function shortcutPressed(command) {
+  if (!command || command.at === lastCommand) return;
+  lastCommand = command.at;
+  chrome.storage.session.remove("recordCommand");
+  recordClick(command.tabId);
+}
+
+// --- Voice ------------------------------------------------------------------
 
 // The first part is short, so the first sound comes in about 4 seconds. Each next
 // part downloads while the current one plays (1500 characters take about 12 seconds).
@@ -547,6 +692,7 @@ function openDebugPort() {
 }
 
 function resetPageData() {
+  collectPageData(recording); // a reload of the recorded tab must not lose its events
   pageData = { requests: [], console: [], captureStart: new Date().toISOString() };
   requestById = new Map();
 }
@@ -579,6 +725,7 @@ async function attachTarget() {
     return;
   }
   if (debugState === "attached") {
+    collectPageData(recording); // the panel moves to another tab
     debugState = "off";
     await chrome.debugger.detach({ tabId: debugTabId }).catch(() => {});
   }
@@ -655,7 +802,7 @@ const DEBUGGER_EVENTS = {
       resetPageData(); // a new page in the tab
     }
     const request = {
-      id: params.requestId, start: params.timestamp, method: params.request.method, url: cut(params.request.url),
+      id: params.requestId, start: params.timestamp, wall: params.wallTime, method: params.request.method, url: cut(params.request.url),
       type: params.type || "", status: 0, mime: "", size: 0, ms: 0, error: "",
     };
     requestById.set(request.id, request);
@@ -684,7 +831,12 @@ const DEBUGGER_EVENTS = {
     ].filter(Boolean).join(", ");
   },
   "Page.frameNavigated"(params) {
-    if (!params.frame.parentId) mainFrameId = params.frame.id;
+    if (params.frame.parentId) return;
+    mainFrameId = params.frame.id;
+    navigated(params.frame.url, "load");
+  },
+  "Page.navigatedWithinDocument"(params) {
+    if (params.frameId === mainFrameId) navigated(params.url, "url");
   },
   "Runtime.consoleAPICalled"(params) {
     const frame = params.stackTrace?.callFrames?.[0];
@@ -776,7 +928,7 @@ async function info() {
     width: innerWidth,
     height: innerHeight,
   }));
-  const requests = pageData.requests.map(({ id, start, ...request }) => request);
+  const requests = pageData.requests.map(({ id, start, wall, ...request }) => request);
   return { url: tab.url, title: tab.title, ...page, captureStart: pageData.captureStart, requests };
 }
 
@@ -969,7 +1121,7 @@ function itemNode(item) {
     const text = document.createElement("span");
     text.textContent = item.text;
     node.append(text);
-    if (item.retry || (item.retryAudio && failedAudio?.item === item)) {
+    if (item.retry || (item.retryRecording && unsent?.item === item)) {
       node.append(smallButton("Try again", () => retry(item), !canTalk()));
     }
     return node;
@@ -981,7 +1133,7 @@ function itemNode(item) {
     icon.textContent = item.icon;
     node.append(icon);
   }
-  node.append(item.kind === "bot" ? linked(item.text) : item.text);
+  node.append(item.kind === "bot" ? linked(item.text) : item.video ? `▶ ${item.text}` : item.text);
   if (item.kind === "bot") {
     const tools = document.createElement("div");
     tools.className = "tools";
@@ -1033,18 +1185,27 @@ function highlightsBar() {
 function unreadableBar() {
   const node = document.createElement("div");
   node.className = "bar info";
-  node.textContent = `${CANNOT_READ} Open a website tab.`;
+  node.textContent = recordBar === "unreadable" ? CANNOT_RECORD : `${CANNOT_READ} Open a website tab.`;
+  return node;
+}
+
+function grantBar() {
+  const node = document.createElement("div");
+  node.className = "bar warn";
+  node.setAttribute("role", "alert");
+  const text = document.createElement("span");
+  text.textContent = `${NOT_GRANTED} ${shortcut ? `Press ${shortcut} to record this tab.` : "Codee has no shortcut yet."}`;
+  node.append(text);
+  if (!shortcut) node.append(smallButton("Set a shortcut", () => chrome.tabs.create({ url: "chrome://extensions/shortcuts" })));
   return node;
 }
 
 // The user can send a new message: by text or by voice.
 function canTalk() {
-  return connected && !chat.pending && !recording && !transcribing;
+  return connected && !chat.pending && !recording && !sending && !opening;
 }
 
 const ICONS = {
-  mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
-  send: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
   speakerOn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/></svg>',
   speakerOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 10l4 4M21 10l-4 4"/></svg>',
 };
@@ -1059,11 +1220,16 @@ function renderLive() {
   // The clock is not in the aria-live text: a screen reader hears only state changes.
   let text = "";
   let started = 0;
+  let limit = "";
   if (recording) {
-    text = "Listening. Sends after a short pause, or click to send.";
+    text = "Recording this tab";
     started = recording.started;
-  } else if (transcribing) {
-    text = "Turning your speech into text";
+    limit = ` / ${clock(Date.now() - MAX_RECORDING_MS)}`;
+  } else if (opening) {
+    text = "Starting the recording";
+  } else if (sending) {
+    text = "Sending the recording";
+    started = sending.started;
   } else if (pending && connected) {
     text = pending.status === "running" ? "Codee is working" : "Waiting for a free agent";
     started = pending.started;
@@ -1073,16 +1239,11 @@ function renderLive() {
     text = host ? `Codee sees ${host}` : "";
   }
   if ($("live").textContent !== text) $("live").textContent = text;
-  $("clock").textContent = started ? clock(started) : "";
-  $("meter").hidden = !recording;
-  if (recording) {
-    $("meter").replaceChildren(...recording.levels.map((level) => {
-      const bar = document.createElement("span");
-      bar.style.height = `${Math.min(16, 2 + level * 150)}px`;
-      return bar;
-    }));
-  }
-  $("stop").hidden = !(reading || (connected && pending?.id));
+  $("clock").textContent = started ? clock(started) + limit : "";
+  $("recDot").hidden = !recording;
+  $("discard").hidden = !recording;
+  $("stop").classList.toggle("solid", Boolean(recording));
+  $("stop").hidden = !(recording || reading || (connected && pending?.id));
   if (!pending) $("stop").disabled = false;
 }
 
@@ -1110,8 +1271,9 @@ function render() {
   log.hidden = !connected;
   log.replaceChildren(...chat.items.map(itemNode));
   if (needMic && connected) log.append(micBar());
+  if (connected && recordBar === "grant") log.append(grantBar());
   if (connected && debugState === "stopped") log.append(debugStoppedBar());
-  else if (connected && targetUnreadable) log.append(unreadableBar());
+  else if (connected && (targetUnreadable || recordBar === "unreadable")) log.append(unreadableBar());
   if (connected && highlights.count && highlights.tabId === targetId) log.append(highlightsBar());
   log.lastElementChild?.scrollIntoView({ block: "end" });
 
@@ -1120,15 +1282,13 @@ function render() {
   text.disabled = !ready;
   text.placeholder = !connected ? problem?.placeholder || "Connecting"
     : chat.pending ? "Wait for the answer"
-      : recording || transcribing ? "Listening" : "Type a message";
+      : recording ? "Recording" : sending ? "Wait for the answer" : "Type a message";
   $("send").disabled = !ready;
-  const mic = $("mic");
-  mic.disabled = !recording && !ready;
-  mic.classList.toggle("rec", Boolean(recording));
-  mic.setAttribute("aria-label", recording ? "Send now" : "Talk");
-  mic.title = recording ? "Send now" : "Click and speak";
-  const icon = recording ? ICONS.send : ICONS.mic;
-  if (mic.innerHTML !== icon) mic.innerHTML = icon;
+  const record = $("record");
+  record.disabled = !recording && !ready;
+  record.classList.toggle("on", Boolean(recording));
+  record.setAttribute("aria-label", recording ? "Stop and send" : "Record this tab");
+  record.title = recording ? "Stop and send the recording" : "Record this tab with your voice";
   renderLive();
 }
 
@@ -1162,14 +1322,16 @@ function bind() {
     stopReading(); // typing stops the speech
     grow();
   });
-  $("mic").addEventListener("click", micClick);
+  $("record").addEventListener("click", () => recordClick());
+  $("discard").addEventListener("click", () => finishRecording("user", false));
   $("speaker").addEventListener("click", toggleSpeaker);
-  // mic.html got the permission: record as if the user clicked the microphone again.
   chrome.runtime.onMessage.addListener((message) => {
+    // mic.html got the permission: record as if the user clicked Record again.
     if (message?.micAllowed && needMic) {
       needMic = false;
-      micClick();
+      recordClick();
     }
+    shortcutPressed(message?.recordCommand);
   });
   // After a sign-in in another tab, the panel connects when it gets focus.
   window.addEventListener("focus", () => connect());
@@ -1183,7 +1345,7 @@ async function start() {
   bind();
   const config = await (await fetch("config.json")).json();
   codeeUrl = config.codeeUrl.replace(/\/+$/, "");
-  const saved = await chrome.storage.local.get(["link", "chat", "speakerOn"]);
+  const saved = await chrome.storage.local.get(["link", "chat", "speakerOn", "lostRecording"]);
   speakerOn = saved.speakerOn !== false;
   if (saved.link) link = saved.link;
   else await newLink();
@@ -1194,10 +1356,19 @@ async function start() {
     chat.items.push({ kind: "error", text: "The last message was not sent.", retry: chat.items.at(-1)?.text });
     save();
   }
+  if (saved.lostRecording) {
+    chat.items.push({ kind: "note", text: LOST_NOTES[saved.lostRecording] });
+    chrome.storage.local.remove("lostRecording");
+    save();
+  }
   openDebugPort();
   watchTarget();
   render();
+  readShortcut();
   await connect();
+  // The shortcut opened this panel: start the recording now that Codee is connected.
+  const { recordCommand } = await chrome.storage.session.get("recordCommand");
+  if (recordCommand && Date.now() - recordCommand.at < 10000) shortcutPressed(recordCommand);
 }
 
 start();

@@ -23,21 +23,22 @@
       <button id="screenButton" class="primary" type="button"></button>
     </section>
     <section id="empty" class="center" hidden>
-      <div class="big">Ask about this page</div>
-      <p>Click the microphone and speak, or type below. Codee sees the active tab<span id="emptyHost"></span>.</p>
+      <div class="big">Show Codee the problem</div>
+      <p>Click Record, then talk, point and draw on the page. Codee gets the video when you click Stop. Or type below. Codee sees the active tab<span id="emptyHost"></span>.</p>
     </section>
     <div id="log" class="log"></div>
   </main>
 
   <footer class="foot">
     <div class="live">
-      <span id="meter" class="meter" aria-hidden="true" hidden></span>
+      <span id="recDot" class="recdot" aria-hidden="true" hidden></span>
       <span id="live" aria-live="polite"></span>
-      <span id="clock" aria-hidden="true"></span>
+      <span id="clock" class="clock" aria-hidden="true"></span>
       <button id="stop" class="stop" type="button" hidden>Stop</button>
+      <button id="discard" class="ghost" type="button" hidden>Discard</button>
     </div>
     <form id="form" class="inputs">
-      <button id="mic" class="mic" type="button" aria-label="Talk" disabled></button>
+      <button id="record" class="rec" type="button" aria-label="Record this tab" disabled><span></span></button>
       <textarea id="text" rows="1" aria-label="Message" placeholder="Type a message" disabled></textarea>
       <button id="send" class="send" type="submit" disabled>Send</button>
     </form>

@@ -42,14 +42,30 @@ admin turns the plugin on.
 
 ## Use it
 
-Click the microphone and speak. The panel sends your question after about 1.5 seconds of
-silence, or when you click the microphone again. The first time, the panel asks you to
-allow the microphone: click **Allow**, then allow it in the small tab that opens. The tab
-closes by itself and the panel starts to listen.
+Click **Record** (the red button) and show Codee the problem: talk, and use the page as
+usual. Codee records the active tab: its picture, its sound and your voice. You still hear
+the tab while it is recorded. Silence does not stop the recording. Click **Stop** (or the
+red square) to send it; **Discard** drops it and sends nothing. A recording stops and is
+sent by itself after 10 minutes. The first time, the panel asks you to allow the
+microphone: click **Allow**, then allow it in the small tab that opens. The tab closes by
+itself and the recording starts.
 
-Codee reads each answer aloud. **Stop**, a click on the microphone or typing in the box
-stops the reading; **Read again** under an answer plays it again. The speaker button in the
-header turns reading aloud off and on.
+Chrome lets Codee record a tab only after you click the Codee icon on that tab or press the
+Codee shortcut. The icon click that opens the panel covers the first tab. On another tab,
+press **Alt+Shift+V** (the panel shows the real shortcut): it opens the panel if it is
+closed and starts the recording; press it again to stop and send. To change the shortcut,
+open `chrome://extensions/shortcuts`.
+
+With the video, Codee gets a log of what happened, with times: page loads and URL changes,
+console errors, and failed or slow requests. Codee never logs what you type.
+
+The recording goes up to Codee when you stop it, and the answer comes in the same chat. If
+the upload fails, **Try again** sends the same recording again. Keep the panel open while
+you record: when it closes, the recording is lost.
+
+Codee reads each answer aloud. **Stop** or typing in the box stops the reading; **Read
+again** under an answer plays it again. The speaker button in the header turns reading
+aloud off and on.
 
 You can also type in the box and press Enter (Shift and Enter make a new line). While Codee works, the
 panel shows how long; **Stop** ends the turn. The conversation stays until you click **New
