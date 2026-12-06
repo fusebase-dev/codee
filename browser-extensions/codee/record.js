@@ -348,6 +348,15 @@ if (!globalThis.codeeRecord) {
         state.selection = key;
         return;
       }
+      if (field?.isContentEditable && field.getRootNode() !== document) {
+        // An editor inside a shadow root: the range below gives only the host, so log only where.
+        const length = getSelection().toString().length;
+        const { selector, text } = described(field);
+        const key = `editor:${selector}:${length}`;
+        if (length && key !== state.selection) log({ type: "selection", text: "", selector, field: text }, at);
+        state.selection = length ? key : "";
+        return;
+      }
       const selection = getSelection();
       const text = cut(clean(selection.toString()));
       if (!text || text === state.selection) {
