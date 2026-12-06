@@ -56,8 +56,19 @@ press **Alt+Shift+V** (the panel shows the real shortcut): it opens the panel if
 closed and starts the recording; press it again to stop and send. To change the shortcut,
 open `chrome://extensions/shortcuts`.
 
-With the video, Codee gets a log of what happened, with times: page loads and URL changes,
-console errors, and failed or slow requests. Codee never logs what you type.
+While you record, a toolbar at the bottom left of the page shows the time and has **Arrow**,
+**Rectangle**, **Clear** and **Stop**. Click Arrow or Rectangle, then drag on the page to
+point at a problem; the tool stays on until you click it again or press Escape, and while it
+is on, your clicks draw and do not reach the page. A dot shows where your pointer is (the tab
+video has no system pointer), a ring shows each click, and an element gets a light outline
+when the pointer rests on it. All of this is in the video, and it goes away when the
+recording stops.
+
+With the video, Codee gets a log of what happened, with times: where you pointed, clicked,
+rested the pointer and selected text, the arrows and rectangles you drew (with the elements
+they mark), scrolling, page loads and URL changes, console errors, and failed or slow
+requests. Codee never logs what you type or the values of fields: a field shows as its label,
+and only the Enter and Escape keys are logged.
 
 The recording goes up to Codee when you stop it, and the answer comes in the same chat. If
 the upload fails, **Try again** sends the same recording again. Keep the panel open while

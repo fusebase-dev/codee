@@ -171,6 +171,7 @@ function watchTarget() {
   chrome.tabs.onActivated.addListener(updateHost);
   chrome.tabs.onUpdated.addListener((tabId, change) => {
     if (change.status === "loading" && tabId === highlights.tabId) setHighlights(tabId, 0);
+    if (change.status === "complete" && tabId === recording?.tabId) addOverlay(recording); // a new document
     if (change.url) updateHost();
   });
   chrome.tabs.onRemoved.addListener((tabId) => {
@@ -398,7 +399,7 @@ function startRecording(tab, streams) {
     { mimeType: MIME_TYPES.find((type) => MediaRecorder.isTypeSupported(type)), videoBitsPerSecond: 1500000, audioBitsPerSecond: 96000 },
   );
   const rec = {
-    tabId: tab.id, url: tab.url, recorder, audio, chunks: [], events: [],
+    tabId: tab.id, url: tab.url, recorder, audio, chunks: [], events: [], ports: new Set(), overlaid: false,
     started: Date.now(), ended: 0, reason: "", send: false, timer: 0,
   };
   recorder.ondataavailable = (event) => {
@@ -407,11 +408,8 @@ function startRecording(tab, streams) {
   recorder.onstart = () => {
     rec.started = Date.now(); // time zero of every event
     rec.timer = setTimeout(() => finishRecording("limit"), MAX_RECORDING_MS);
-    const start = { t: 0, type: "start", url: rec.url };
-    rec.events.push(start);
-    inTab(rec.tabId, () => ({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio, x: scrollX, y: scrollY }))
-      .then(({ w, h, dpr, x, y }) => Object.assign(start, { viewport: { w, h }, dpr, scroll: { x, y } }))
-      .catch(() => {}); // the page is loading
+    rec.events.push({ t: 0, type: "start", url: rec.url }); // the overlay adds the viewport
+    addOverlay(rec);
   };
   recorder.onstop = () => {
     [...streams.mic.getTracks(), ...streams.tab.getTracks()].forEach((track) => track.stop());
@@ -432,6 +430,7 @@ function finishRecording(reason, send = true) {
   rec.ended = Date.now();
   rec.reason = reason;
   rec.send = send;
+  rec.ports.forEach((port) => port.disconnect()); // the overlay removes itself
   if (send) {
     collectPageData(rec);
     logEvent(rec, { type: "stop", reason });
@@ -447,6 +446,30 @@ function finishRecording(reason, send = true) {
 // All events of a recording join its log here: the panel's and the page overlay's (NIM-49492).
 function logEvent(rec, event, time = Date.now()) {
   rec.events.push({ t: Math.max(0, Math.round(time - rec.started)), ...event });
+}
+
+// The page overlay (record.js) of the recorded tab, on a "record" port. The panel opens the
+// port, so the panel is its only other end: a closed panel removes the overlay.
+async function addOverlay(rec) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId: rec.tabId }, files: ["page.js", "record.js"] });
+  } catch {
+    return; // the page is not readable or is loading: the next "complete" tries again
+  }
+  if (recording !== rec) return;
+  const port = chrome.tabs.connect(rec.tabId, { name: "record", frameId: 0 });
+  rec.ports.add(port);
+  port.postMessage({ started: rec.started });
+  port.onDisconnect.addListener(() => rec.ports.delete(port));
+  port.onMessage.addListener((message) => {
+    if (message.stop && recording === rec) finishRecording("user");
+    for (const { at, ...event } of message.events || []) {
+      // The first start of the overlay gives the viewport of the start at time zero.
+      if (event.type === "start" && !rec.overlaid) Object.assign(rec.events[0], event);
+      else logEvent(rec, event, at);
+      if (event.type === "start") rec.overlaid = true;
+    }
+  });
 }
 
 function short(text) {
