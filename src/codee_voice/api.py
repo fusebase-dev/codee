@@ -100,7 +100,7 @@ def recording_text(video: Path, events: Path, duration_ms,
         duration_ms = 0
     minutes, seconds = divmod(round(duration_ms / 1000), 60)
     size = video.stat().st_size / 1024 / 1024
-    lines = ["The user sent a recording of their Chrome tab with their voice. "
+    lines = ["The user sent a recording of their Chrome window with their voice. "
              "Their request is in what they say.",
              f"Video: {video} ({minutes}:{seconds:02d}, {size:.1f} MB)",
              f"Events: {events}"]
