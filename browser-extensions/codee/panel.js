@@ -295,6 +295,8 @@ function newChat() {
 // ?maxSeconds=N shortens the limit for tests.
 const MAX_RECORDING_MS = (Number(new URLSearchParams(location.search).get("maxSeconds")) || 600) * 1000;
 const PICKER_CANCELLED = "The recording did not start: you closed the Chrome window picker. Click Record again and select the Chrome window.";
+const PICKED_TAB = "The recording did not start: you selected one tab, and the video would not show your other tabs. Click Record again and select the Chrome window.";
+const SYSTEM_DENIED = "The recording did not start: the system does not let Chrome record the screen. Give Chrome the Screen Recording permission in the system settings, then click Record again.";
 const MIME_TYPES = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus"];
 // The note for each stop reason; "user" has none.
 const STOP_NOTES = {
@@ -361,17 +363,28 @@ async function capture() {
       video: { displaySurface: "window", width: { max: 1920 }, height: { max: 1080 }, frameRate: { max: 15 } },
       audio: false,
     });
+    // A tab ("browser") gives a video with no tab switches; a window or the entire screen shows them.
+    if (screen.getVideoTracks()[0]?.getSettings().displaySurface === "browser") {
+      screen.getTracks().forEach((track) => track.stop());
+      stopMic();
+      note(PICKED_TAB);
+      return null;
+    }
     return { mic, screen };
   } catch (error) {
     stopMic();
-    // Cancel in the picker
+    // Cancel in the picker, or macOS with no Screen Recording permission ("Permission denied by system").
     if (error.name === "NotAllowedError") {
-      chat.items.push({ kind: "note", text: PICKER_CANCELLED });
-      save();
+      note(/system/i.test(error.message) ? SYSTEM_DENIED : PICKER_CANCELLED);
       return null;
     }
     throw error;
   }
+}
+
+function note(text) {
+  chat.items.push({ kind: "note", text });
+  save();
 }
 
 function startRecording(tab, streams) {
@@ -512,7 +525,8 @@ function navigated(url, kind) {
   const rec = recording;
   if (!rec || rec.tabId !== debugTabId) return;
   rec.url = url;
-  rec.tabs.get(rec.tabId).url = url;
+  const tab = rec.tabs.get(rec.tabId); // followTab adds the entry after an await
+  if (tab) tab.url = url;
   logEvent(rec, { type: "navigate", url: short(url), kind });
 }
 
