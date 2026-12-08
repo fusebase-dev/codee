@@ -160,7 +160,6 @@ async function updateHost() {
   } catch {
     host = "";
   }
-  if (targetId !== (tab?.id ?? null)) recordBar = "";
   targetId = tab?.id ?? null;
   render();
   syncDebugger();
@@ -168,14 +167,14 @@ async function updateHost() {
 }
 
 function watchTarget() {
-  chrome.tabs.onActivated.addListener(updateHost);
+  chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+    if (recording?.windowId === windowId) followTab(recording, tabId);
+    updateHost();
+  });
   chrome.tabs.onUpdated.addListener((tabId, change) => {
     if (change.status === "loading" && tabId === highlights.tabId) setHighlights(tabId, 0);
     if (change.status === "complete" && tabId === recording?.tabId) addOverlay(recording); // a new document
     if (change.url) updateHost();
-  });
-  chrome.tabs.onRemoved.addListener((tabId) => {
-    if (tabId === recording?.tabId) finishRecording("tab_closed");
   });
   updateHost();
 }
@@ -295,13 +294,14 @@ function newChat() {
 
 // ?maxSeconds=N shortens the limit for tests.
 const MAX_RECORDING_MS = (Number(new URLSearchParams(location.search).get("maxSeconds")) || 600) * 1000;
-const NOT_GRANTED = "Chrome lets Codee record a tab only after you click the Codee icon on it or press its shortcut.";
-const CANNOT_RECORD = "Codee cannot record this kind of page (chrome:// pages, the Chrome Web Store and other extensions). Open a website tab.";
+const PICKER_CANCELLED = "The recording did not start: you closed the Chrome window picker. Click Record again and select the Chrome window.";
+const PICKED_TAB = "The recording did not start: you selected one tab, and the video would not show your other tabs. Click Record again and select the Chrome window.";
+const SYSTEM_DENIED = "The recording did not start: the system does not let Chrome record the screen. Give Chrome the Screen Recording permission in the system settings, then click Record again.";
 const MIME_TYPES = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus"];
 // The note for each stop reason; "user" has none.
 const STOP_NOTES = {
   limit: `The recording reached ${MAX_RECORDING_MS % 60000 ? `${MAX_RECORDING_MS / 1000} seconds` : `${MAX_RECORDING_MS / 60000} minutes`} and was sent.`,
-  tab_closed: "The recording stopped because the tab was closed. Codee got the part before that.",
+  capture_ended: "The recording stopped because Chrome stopped sharing the window. Codee got the part before that.",
 };
 // chrome.storage.local "lostRecording" is set while a recording runs or goes up: a closed panel loses it.
 const LOST_NOTES = {
@@ -316,7 +316,6 @@ let sending = null; // { started } while the upload runs
 let unsent = null; // { upload, item }: the recording that Try again sends again
 let reading = null;
 let needMic = false;
-let recordBar = ""; // grant or unreadable: why the last Record did not start
 let shortcut = ""; // the Chrome shortcut of the record command, empty when there is none
 let lastCommand = 0; // the last shortcut press this panel did
 
@@ -328,16 +327,14 @@ async function recordClick(tabId = null) {
   stopReading();
   if (!connected || chat.pending || sending || opening) return;
   opening = true;
-  recordBar = "";
   render();
   try {
-    const tab = tabId ? await chrome.tabs.get(tabId) : await targetTab();
-    if (cannotRead(tab?.url)) {
-      recordBar = "unreadable";
-      return;
-    }
-    const streams = await capture(tab.id);
-    if (streams) startRecording(tab, streams);
+    const streams = await capture();
+    if (!streams) return;
+    // The active tab after the picker: the user can switch tabs while it is open.
+    const start = tabId ? await chrome.tabs.get(tabId) : await targetTab();
+    const [tab] = await chrome.tabs.query({ active: true, windowId: start.windowId });
+    startRecording(tab, streams);
   } catch (error) {
     failed(`Codee could not start the recording. ${error.message}`);
   } finally {
@@ -346,8 +343,9 @@ async function recordClick(tabId = null) {
   }
 }
 
-// The microphone and the tab picture and sound. Null when Chrome refuses one: a bar says what to do.
-async function capture(tabId) {
+// The microphone and the picture of the Chrome window (NIM-49767): a window recording shows every
+// tab the user opens. Null when Chrome refuses one or the user closes the picker: a bar or a note says why.
+async function capture() {
   let mic;
   try {
     mic = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -359,48 +357,53 @@ async function capture(tabId) {
   }
   needMic = false;
   const stopMic = () => mic.getTracks().forEach((track) => track.stop());
-  let streamId;
   try {
-    streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
-  } catch (error) {
-    stopMic();
-    // "Extension has not been invoked for the current page": no icon click or shortcut on this tab.
-    if (!/invoked/i.test(error.message)) throw error;
-    await readShortcut();
-    recordBar = "grant";
-    return null;
-  }
-  const source = { chromeMediaSource: "tab", chromeMediaSourceId: streamId };
-  try {
-    const tab = await navigator.mediaDevices.getUserMedia({
-      audio: { mandatory: source },
-      // Min and max of different shapes: the video follows the page size (it changes, for example
-      // when a Chrome bar opens) up to 1920x1080, with no black bars.
-      video: { mandatory: { ...source, minWidth: 320, minHeight: 240, maxWidth: 1920, maxHeight: 1080, maxFrameRate: 15 } },
+    // ponytail: no window sound; Chrome gives sound only for a tab or a screen.
+    const screen = await navigator.mediaDevices.getDisplayMedia({
+      video: { displaySurface: "window", width: { max: 1920 }, height: { max: 1080 }, frameRate: { max: 15 } },
+      audio: false,
     });
-    return { mic, tab };
+    // A tab ("browser") gives a video with no tab switches; a window or the entire screen shows them.
+    if (screen.getVideoTracks()[0]?.getSettings().displaySurface === "browser") {
+      screen.getTracks().forEach((track) => track.stop());
+      stopMic();
+      note(PICKED_TAB);
+      return null;
+    }
+    return { mic, screen };
   } catch (error) {
     stopMic();
+    // Cancel in the picker, or macOS with no Screen Recording permission ("Permission denied by system").
+    if (error.name === "NotAllowedError") {
+      note(/system/i.test(error.message) ? SYSTEM_DENIED : PICKER_CANCELLED);
+      return null;
+    }
     throw error;
   }
+}
+
+function note(text) {
+  chat.items.push({ kind: "note", text });
+  save();
 }
 
 function startRecording(tab, streams) {
   const audio = new AudioContext();
   const mix = audio.createMediaStreamDestination();
-  if (streams.tab.getAudioTracks().length) {
-    const tabSound = audio.createMediaStreamSource(streams.tab);
-    tabSound.connect(mix);
-    tabSound.connect(audio.destination); // tab capture mutes the tab: the user still hears it
-  }
   audio.createMediaStreamSource(streams.mic).connect(mix);
+  const [video] = streams.screen.getVideoTracks();
   const recorder = new MediaRecorder(
-    new MediaStream([...streams.tab.getVideoTracks(), ...mix.stream.getAudioTracks()]),
+    new MediaStream([video, ...mix.stream.getAudioTracks()]),
     { mimeType: MIME_TYPES.find((type) => MediaRecorder.isTypeSupported(type)), videoBitsPerSecond: 1500000, audioBitsPerSecond: 96000 },
   );
   const rec = {
-    tabId: tab.id, url: tab.url, recorder, audio, chunks: [], events: [], ports: new Set(), overlaid: false,
+    tabId: tab.id, windowId: tab.windowId, url: tab.url, recorder, audio, chunks: [], events: [], ports: new Set(), overlaid: false,
+    tabs: new Map([[tab.id, { url: tab.url, title: tab.title }]]), collected: new Map(),
     started: Date.now(), ended: 0, reason: "", send: false, timer: 0,
+  };
+  // "Stop sharing" on the Chrome bar, or the window closed.
+  video.onended = () => {
+    if (recording === rec) finishRecording("capture_ended");
   };
   recorder.ondataavailable = (event) => {
     if (event.data.size) rec.chunks.push(event.data);
@@ -412,7 +415,7 @@ function startRecording(tab, streams) {
     addOverlay(rec);
   };
   recorder.onstop = () => {
-    [...streams.mic.getTracks(), ...streams.tab.getTracks()].forEach((track) => track.stop());
+    [...streams.mic.getTracks(), ...streams.screen.getTracks()].forEach((track) => track.stop());
     audio.close();
     if (rec.send) sendRecording(rec);
   };
@@ -443,6 +446,22 @@ function finishRecording(reason, send = true) {
   rec.recorder.stop();
   syncDebugger(); // back to the active tab
   render();
+}
+
+// The user opened another tab of the recorded window: the overlay, the events and the debugger
+// go to that tab. The overlay of the old tab removes itself when its port disconnects.
+async function followTab(rec, tabId) {
+  if (rec.tabId === tabId) return;
+  rec.ports.forEach((port) => port.disconnect());
+  rec.ports.clear();
+  rec.tabId = tabId;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || recording !== rec || rec.tabId !== tabId) return;
+  rec.url = tab.url;
+  rec.tabs.set(tabId, { url: tab.url, title: tab.title });
+  logEvent(rec, { type: "tab", url: short(tab.url || ""), title: short(tab.title || "") });
+  syncDebugger();
+  addOverlay(rec);
 }
 
 // All events of a recording join its log here: the panel's and the page overlay's (NIM-49492).
@@ -482,16 +501,19 @@ function short(text) {
 }
 
 // The console errors and the failed or slow requests of the recorded tab since the start.
-// Called before resetPageData clears the lists, and at Stop.
+// Called before resetPageData clears the lists, at a tab switch and at Stop. On a return to a tab,
+// the debugger replays its old console messages: "collected" keeps them out of the log twice.
 function collectPageData(rec) {
-  if (!rec || debugState !== "attached" || debugTabId !== rec.tabId) return;
+  if (!rec || debugState !== "attached") return;
+  const since = Math.max(rec.started, rec.collected.get(debugTabId) || 0);
+  rec.collected.set(debugTabId, Date.now());
   for (const entry of pageData.console) {
-    if (entry.level !== "error" || entry.time < rec.started) continue;
+    if (entry.level !== "error" || entry.time < since) continue;
     logEvent(rec, { type: "console", level: "error", text: short(entry.text), url: short(entry.url), line: entry.line }, entry.time);
   }
   for (const request of pageData.requests) {
     const time = request.wall * 1000;
-    if (time < rec.started || !(request.error || request.status >= 400 || request.ms >= 2000)) continue;
+    if (time < since || !(request.error || request.status >= 400 || request.ms >= 2000)) continue;
     const { method, status, ms, error } = request;
     logEvent(rec, { type: "request", method, url: short(request.url), status, ms, error }, time);
   }
@@ -503,6 +525,8 @@ function navigated(url, kind) {
   const rec = recording;
   if (!rec || rec.tabId !== debugTabId) return;
   rec.url = url;
+  const tab = rec.tabs.get(rec.tabId); // followTab adds the entry after an await
+  if (tab) tab.url = url;
   logEvent(rec, { type: "navigate", url: short(url), kind });
 }
 
@@ -517,6 +541,8 @@ async function sendRecording(rec) {
     stop_reason: rec.reason,
     speech_language: language,
     page: { url: tab?.url || rec.url, title: tab?.title || "", user_agent: navigator.userAgent, language: navigator.language },
+    // The tabs that were on the screen, in the order of the first switch to each.
+    tabs: [...rec.tabs.values()],
     events: rec.events.sort((a, b) => a.t - b.t),
   };
   unsent = null;
@@ -571,7 +597,7 @@ async function readShortcut() {
   shortcut = commands.find((command) => command.name === "record")?.shortcut || "";
 }
 
-// The record shortcut (background.js): start or stop the recording of that tab.
+// The record shortcut (background.js): start or stop the recording of the window of that tab.
 function shortcutPressed(command) {
   if (!command || command.at === lastCommand) return;
   lastCommand = command.at;
@@ -796,8 +822,8 @@ async function attachTarget() {
     // the fixed tab was closed
   }
   targetUnreadable = Boolean(tab) && cannotRead(tab.url);
-  // During a recording the debugger stays on the recorded tab, so the log agrees with the video
-  // and a return to the tab does not replay its old console messages.
+  // During a recording the debugger stays on the recorded tab (the active tab of the recorded
+  // window), so the log agrees with the video.
   if (recording) tab = await chrome.tabs.get(recording.tabId).catch(() => null);
   const tabId = tab?.id ?? null;
   const unreadable = Boolean(tab) && cannotRead(tab.url);
@@ -1266,18 +1292,7 @@ function highlightsBar() {
 function unreadableBar() {
   const node = document.createElement("div");
   node.className = "bar info";
-  node.textContent = recordBar === "unreadable" ? CANNOT_RECORD : `${CANNOT_READ} Open a website tab.`;
-  return node;
-}
-
-function grantBar() {
-  const node = document.createElement("div");
-  node.className = "bar warn";
-  node.setAttribute("role", "alert");
-  const text = document.createElement("span");
-  text.textContent = `${NOT_GRANTED} ${shortcut ? `Press ${shortcut} to record this tab.` : "Codee has no shortcut yet."}`;
-  node.append(text);
-  if (!shortcut) node.append(smallButton("Set a shortcut", () => chrome.tabs.create({ url: "chrome://extensions/shortcuts" })));
+  node.textContent = `${CANNOT_READ} Open a website tab.`;
   return node;
 }
 
@@ -1304,7 +1319,7 @@ function renderLive() {
   let started = 0;
   let limit = "";
   if (recording) {
-    text = "Recording this tab";
+    text = "Recording the window";
     started = recording.started;
     limit = ` / ${clock(Date.now() - MAX_RECORDING_MS)}`;
   } else if (opening) {
@@ -1353,9 +1368,8 @@ function render() {
   log.hidden = !connected;
   log.replaceChildren(...chat.items.map(itemNode));
   if (needMic && connected) log.append(micBar());
-  if (connected && recordBar === "grant") log.append(grantBar());
   if (connected && debugState === "stopped") log.append(debugStoppedBar());
-  else if (connected && (targetUnreadable || recordBar === "unreadable")) log.append(unreadableBar());
+  else if (connected && targetUnreadable) log.append(unreadableBar());
   if (connected && highlights.count && highlights.tabId === targetId) log.append(highlightsBar());
   log.lastElementChild?.scrollIntoView({ block: "end" });
 
@@ -1369,8 +1383,8 @@ function render() {
   const record = $("record");
   record.disabled = !recording && !ready;
   record.classList.toggle("on", Boolean(recording));
-  record.setAttribute("aria-label", recording ? "Stop and send" : "Record this tab");
-  record.title = recording ? "Stop and send the recording" : "Record this tab with your voice";
+  record.setAttribute("aria-label", recording ? "Stop and send" : "Record the window");
+  record.title = recording ? "Stop and send the recording" : "Record the Chrome window with your voice";
   renderLive();
 }
 
