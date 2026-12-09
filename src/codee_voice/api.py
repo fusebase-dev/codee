@@ -40,6 +40,10 @@ MAX_VIDEO = 300 * 1024 * 1024
 MAX_EVENTS = 5 * 1024 * 1024
 _LANGUAGE = re.compile(r"[a-z]{2}")
 TOO_LARGE = "The recording is larger than 300 MB. Record a shorter part."
+MAX_FILES = 5
+MAX_FILE = 20 * 1024 * 1024
+FILES_TOO_LARGE = (f"Attach up to {MAX_FILES} files of up to "
+                   f"{MAX_FILE // 1024 // 1024} MB each.")
 UPDATE = ("Update the Codee extension: download it again on the Voice card "
           "and reload it.")
 
@@ -100,7 +104,8 @@ def recording_text(video: Path, events: Path, duration_ms,
         duration_ms = 0
     minutes, seconds = divmod(round(duration_ms / 1000), 60)
     size = video.stat().st_size / 1024 / 1024
-    lines = ["The user sent a recording of their Chrome window with their voice. "
+    lines = ["The user sent a screen recording (a Chrome tab, window or "
+             "screen: see capture in events.json) with their voice. "
              "Their request is in what they say.",
              f"Video: {video} ({minutes}:{seconds:02d}, {size:.1f} MB)",
              f"Events: {events}"]
@@ -147,14 +152,32 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
         return JSONResponse({"user": user})
 
     async def send(request: Request, user: str):
-        try:
-            body = await request.json()
-        except ValueError:
-            body = None
-        if not isinstance(body, dict):
-            raise Refused(400, "Send the message as JSON.")
-        text, session_id = body.get("text"), body.get("session_id") or ""
-        if (not isinstance(text, str) or not text.strip()
+        # JSON, or a multipart form when the user attached files (NIM-49837).
+        files = []
+        if request.headers.get("content-type", "").startswith("multipart/"):
+            # No Content-Length = no size limit before the body is on disk.
+            if "content-length" not in request.headers:
+                raise Refused(411, "Send the files with a Content-Length.")
+            if int(request.headers["content-length"]) > \
+                    MAX_FILES * MAX_FILE + MAX_TEXT * 4 + 64 * 1024:
+                raise Refused(413, FILES_TOO_LARGE)
+            try:
+                body = await request.form(max_files=MAX_FILES, max_fields=5)
+            except Exception:
+                raise Refused(400, FILES_TOO_LARGE) from None
+            files = body.getlist("files")
+            if (not all(hasattr(file, "read") for file in files)
+                    or any(file.size > MAX_FILE for file in files)):
+                raise Refused(413, FILES_TOO_LARGE)
+        else:
+            try:
+                body = await request.json()
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                raise Refused(400, "Send the message as JSON.")
+        text, session_id = body.get("text") or "", body.get("session_id") or ""
+        if (not isinstance(text, str) or not (text.strip() or files)
                 or len(text) > MAX_TEXT or "\0" in text):
             raise Refused(400, f"The message must be 1 to {MAX_TEXT} "
                                "characters.")
@@ -162,8 +185,33 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
             raise Refused(400, "session_id must be text.")
         link = await run_in_threadpool(check_link, body.get("link"), user)
         check_paused()
-        message_id = await submit(user, link, session_id, text)
+        folder = None
+        if files:
+            folder, lines = await run_in_threadpool(save_files, files)
+            text = "\n".join([text, *lines]).strip()
+        try:
+            message_id = await submit(user, link, session_id, text)
+        except Refused:
+            if folder:
+                shutil.rmtree(folder, ignore_errors=True)
+            raise
         return JSONResponse({"message_id": message_id})
+
+    def save_files(files) -> tuple[Path, list[str]]:
+        """Save the attached files in a new folder; the lines for the agent."""
+        folder = store.new_recording()
+        lines = ["The user attached files to this message. Read them:"]
+        for number, file in enumerate(files, 1):
+            # Only the last part of the name: it cannot leave the folder.
+            name = re.sub(r"[^\w. -]", "_", Path(file.filename or "").name)
+            name = name.strip(". ") or "file"
+            path = folder / f"{number}-{name}"
+            with path.open("wb") as out:
+                file.file.seek(0)
+                shutil.copyfileobj(file.file, out, 1024 * 1024)
+            lines.append(f"- {path} ({file.content_type or 'unknown type'}, "
+                         f"{file.size / 1024:.0f} KB)")
+        return folder, lines
 
     async def recording(request: Request, user: str):
         if "content-length" not in request.headers:

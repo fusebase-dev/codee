@@ -43,14 +43,22 @@ The user sees a grey line in the panel for each command; no confirmation.
 - A long output ends with "(N more not shown)". Use a narrower selector to see more.
 - Password values are never read.
 
+## Attached files
+
+The user can attach files (for example a screenshot) to a panel message. The
+message then ends with `The user attached files to this message. Read them:`
+and one line per file: its absolute path, type and size. Open each file
+(view images) before you answer. The files stay on this host for 1 day.
+
 ## Recordings
 
-The panel can record the Chrome window with the user's voice: the video shows
-every tab the user opens during the recording. Then the message has no
+The panel can record one tab, or the window or screen the user selects in
+the Chrome picker, with the user's voice. A window or screen video shows every
+tab the user opens during the recording. Then the message has no
 typed request; it looks like this:
 
 ```
-The user sent a recording of their Chrome window with their voice. Their request is in what they say.
+The user sent a screen recording (a Chrome tab, window or screen: see capture in events.json) with their voice. Their request is in what they say.
 Video: /abs/path/recording.webm (1:23, 18.4 MB)
 Events: /abs/path/events.json
 Speech language: en. Transcribe with this language set (language parameter), do not detect it.
@@ -65,7 +73,8 @@ files stay on this host for 1 day.
    With a `Speech language` line, set that language in the transcription
    request (for OpenAI: the `language` parameter); otherwise let it detect.
 2. Read events.json. `duration_ms` is the length, `page` has the URL, title
-   and browser at Stop, `tabs` lists the tabs that were on the screen ({url,
+   and browser at Stop, `capture` is `tab` (one tab, no tab switches; an
+   older panel sends no `capture`) or `choose` (a window or a screen), `tabs` lists the tabs that were on the screen ({url,
    title}, first one = the start tab), `stop_reason` is `user`, `limit` or
    `capture_ended` (the user stopped sharing the window in Chrome; an older
    panel can send `tab_closed`).
@@ -93,8 +102,8 @@ files stay on this host for 1 day.
    Coordinates are viewport CSS pixels of the page. Typed text and field values are never recorded. Events come from
    the top frame of the tab on the screen only: after a `tab` event they are
    from that tab (a new `start` event gives its viewport). The video is the
-   whole window, so its frame also has the Chrome tab strip and address bar
-   above the viewport.
+   whole window (capture `choose`), so its frame also has the Chrome tab strip
+   and address bar above the viewport; a `tab` video is the viewport only.
 3. Match what the user says with the events near the same time ("this
    button" = the click, hover, arrow or rect at that moment). Take a frame
    where you need to see the page:
