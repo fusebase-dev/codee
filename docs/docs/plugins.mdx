@@ -109,7 +109,7 @@ class AcmePlugin(AbstractCodeePlugin):
 
 ### Built-in plugins
 
-Three plugins ship inside `codee-agent`, so there is nothing to install. They are still
+Four plugins ship inside `codee-agent`, so there is nothing to install. They are still
 plugins: each has its card on the Plugins page, its settings and its on/off switch.
 
 - **Microsoft Teams** (`teams`, in `src/codee_teams`): the [Teams trigger](triggers/teams).
@@ -124,6 +124,10 @@ plugins: each has its card on the Plugins page, its settings and its on/off swit
   the `session_id` to continue with. Runs are on the **Runs** page under `mcp`, and the
   client closing the call stops the agent. Off until you turn it on: an approved client
   can run agents, which have every permission on the host.
+- **Knowledge base** (`knowledge`, in `src/codee_knowledge`): connects the coding agents to
+  the FuseBase knowledge-base MCP. Save the site password on its card. Off until you turn
+  it on. It writes an HTTP server named `knowledge` into `.mcp.json` and ships the
+  `knowledge-base` skill.
 
 If an older separately installed copy (`codee-teams`) is still in your project, the
 built-in one is used and the copy is ignored; `uv remove codee-teams` when convenient.

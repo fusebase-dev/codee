@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from fuserun_knowledge.plugin import (
+from codee_knowledge.plugin import (
     DEFAULT_URL, KnowledgePlugin, _rpc_payload, probe)
 
 
@@ -28,12 +28,12 @@ class ProbeTest(unittest.TestCase):
             "id": 1,
             "result": {"serverInfo": {"name": "knowledge-base"}},
         }))
-        with patch("fuserun_knowledge.plugin.requests.post", return_value=response):
+        with patch("codee_knowledge.plugin.requests.post", return_value=response):
             self.assertEqual(probe(DEFAULT_URL, "t"), "Connected to knowledge-base.")
 
     def test_a_refused_token_is_reported(self) -> None:
         response = _response(401, "")
-        with patch("fuserun_knowledge.plugin.requests.post", return_value=response):
+        with patch("codee_knowledge.plugin.requests.post", return_value=response):
             with self.assertRaises(RuntimeError) as raised:
                 probe(DEFAULT_URL, "t")
         self.assertIn("refused", str(raised.exception))

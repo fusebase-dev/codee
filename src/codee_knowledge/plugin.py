@@ -82,7 +82,7 @@ def probe(url: str, token: str) -> str:
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "fuserun-knowledge", "version": "0.1.0"},
+                "clientInfo": {"name": "codee-knowledge", "version": "0.1.0"},
             },
         },
         timeout=TIMEOUT_SECONDS,
