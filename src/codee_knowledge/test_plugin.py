@@ -2,13 +2,14 @@ import json
 import unittest
 from unittest.mock import patch
 
-from codee_knowledge.plugin import (
-    DEFAULT_URL, KnowledgePlugin, _rpc_payload, probe)
+from codee_knowledge.plugin import KnowledgePlugin, _rpc_payload, probe
+
+URL = "https://kb.example/mcp"
 
 
 class ServersTest(unittest.TestCase):
     def test_no_token_means_no_server(self) -> None:
-        self.assertEqual(KnowledgePlugin().mcp_servers({"url": DEFAULT_URL}), [])
+        self.assertEqual(KnowledgePlugin().mcp_servers({"url": URL}), [])
 
     def test_a_token_registers_the_knowledge_server(self) -> None:
         servers = KnowledgePlugin().mcp_servers({
@@ -29,13 +30,13 @@ class ProbeTest(unittest.TestCase):
             "result": {"serverInfo": {"name": "knowledge-base"}},
         }))
         with patch("codee_knowledge.plugin.requests.post", return_value=response):
-            self.assertEqual(probe(DEFAULT_URL, "t"), "Connected to knowledge-base.")
+            self.assertEqual(probe(URL, "t"), "Connected to knowledge-base.")
 
     def test_a_refused_token_is_reported(self) -> None:
         response = _response(401, "")
         with patch("codee_knowledge.plugin.requests.post", return_value=response):
             with self.assertRaises(RuntimeError) as raised:
-                probe(DEFAULT_URL, "t")
+                probe(URL, "t")
         self.assertIn("refused", str(raised.exception))
 
     def test_an_sse_payload_counts_as_connected(self) -> None:

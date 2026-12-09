@@ -7,7 +7,6 @@ import requests
 from codee_plugin_abstract.plugin import (
     AbstractCodeePlugin, HttpMcpServer, PluginAction, PluginField)
 
-DEFAULT_URL = "https://knowledge-base.dev-thefusebase.com/mcp"
 SERVER_NAME = "knowledge"
 TIMEOUT_SECONDS = 20
 
@@ -20,9 +19,9 @@ class KnowledgePlugin(AbstractCodeePlugin):
     SETTINGS_FIELDS = [
         PluginField(
             "url", "MCP URL",
-            hint="The knowledge base MCP endpoint.",
-            placeholder=DEFAULT_URL,
-            default=DEFAULT_URL),
+            hint="The knowledge base MCP endpoint. There is no default: "
+                 "type the address of the base you use.",
+            placeholder="https://example.com/mcp"),
         PluginField(
             "token", "Bearer token",
             hint="The site password. The knowledge base has no "
@@ -42,7 +41,7 @@ plugin secrets and sent as a bearer header.
 
     def mcp_servers(self, settings):
         token = (settings.get("token") or "").strip()
-        url = (settings.get("url") or DEFAULT_URL).strip()
+        url = (settings.get("url") or "").strip()
         if not token or not url:
             return []
         return [HttpMcpServer(
@@ -58,7 +57,7 @@ plugin secrets and sent as a bearer header.
         if key != "test":
             return super().run_action(key, settings)
         token = (settings.get("token") or "").strip()
-        url = (settings.get("url") or DEFAULT_URL).strip()
+        url = (settings.get("url") or "").strip()
         if not token:
             raise RuntimeError("Save a bearer token first.")
         if not url:
