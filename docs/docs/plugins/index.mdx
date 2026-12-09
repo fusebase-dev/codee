@@ -9,7 +9,7 @@ Plugins add to Codee without changing it. Some come with Codee; you can also ins
 
 ## Built-in plugins
 
-Four plugins ship inside `codee-agent`, so there is nothing to install. They are still
+Five plugins ship inside `codee-agent`, so there is nothing to install. They are still
 plugins: each has its card on the Plugins page, its settings and its on/off switch.
 
 - **[Microsoft Teams](./teams.mdx)** (`teams`, in `src/codee_teams`): runs a skill when a
@@ -33,6 +33,10 @@ plugins: each has its card on the Plugins page, its settings and its on/off swit
 
 - **[Voice](./voice.mdx)** (`voice`, in `src/codee_voice`): talk to Codee from a Chrome
   side panel about the open page. Off until you turn it on.
+- **Knowledge base** (`knowledge`, in `src/codee_knowledge`): connects the coding agents to
+  a knowledge-base MCP. Type the MCP address and the bearer token on its card. Off
+  until you turn it on. It writes an HTTP server named `knowledge` into `.mcp.json`
+  and ships the `knowledge-base` skill.
 
 If an older separately installed copy (`codee-teams`, `codee-voice`) is still in your
 project, the built-in one is used and the copy is ignored; `uv remove` it when convenient.

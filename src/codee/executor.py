@@ -24,7 +24,7 @@ from codee.coding_agents import resolve_agent_code
 from codee.lib import agent_requests, claude_key_rotation, runs_db
 from codee.lib.plugins import (
     PluginScheduler, active_plugins, disabled_plugin_names, load_plugins,
-    poll_seconds, sync_plugin_skills)
+    poll_seconds, sync_plugin_mcp, sync_plugin_skills)
 from codee.lib.runtime_control import is_paused
 from codee.lib.trigger_aws_sqs_skills import trigger_aws_sqs_skills
 from codee.lib.trigger_cron_skills import trigger_cron_skills
@@ -466,6 +466,11 @@ def run_once() -> None:
         skills_dir(REPO_ROOT),
         active_plugins(plugins, disabled_plugin_names(plugins, context.settings)))
     for error in plugin_errors:
+        log.error("%s", error)
+    for error in sync_plugin_mcp(
+            REPO_ROOT, active_plugins(
+                plugins, disabled_plugin_names(plugins, context.settings)),
+            context.settings.plugin_settings, data_dir() / "managed-mcp.json"):
         log.error("%s", error)
 
     if is_paused(context):

@@ -374,13 +374,18 @@ def _environment(root: Path) -> dict[str, str]:
             raise RuntimeError(
                 "OPENCODE_CONFIG_CONTENT.mcp must hold a JSON object")
         for name, server in servers.items():
-            entry = {
-                "type": "local",
-                "command": [server["command"], *server["args"]],
-                "enabled": True,
-            }
-            if server["env"]:
-                entry["environment"] = server["env"]
+            if server.get("url"):
+                entry = {"type": "remote", "url": server["url"], "enabled": True}
+                if server.get("headers"):
+                    entry["headers"] = dict(server["headers"])
+            else:
+                entry = {
+                    "type": "local",
+                    "command": [server["command"], *server["args"]],
+                    "enabled": True,
+                }
+                if server["env"]:
+                    entry["environment"] = server["env"]
             mcp[name] = entry
         config["mcp"] = mcp
     environment["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)

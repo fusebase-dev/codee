@@ -102,6 +102,7 @@ module-name = [
     "codee_files",
     "codee_mcp",
     "codee_voice",
+    "codee_knowledge",
 ]
 
 [build-system]

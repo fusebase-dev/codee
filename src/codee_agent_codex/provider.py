@@ -299,9 +299,14 @@ def _mcp_overrides(root: Path) -> list[str]:
     """
     overrides = []
     for name, server in read_mcp_servers(root).items():
-        entry = {"command": server["command"], "args": list(server["args"])}
-        if server["env"]:
-            entry["env"] = dict(server["env"])
+        if server.get("url"):
+            entry = {"url": server["url"]}
+            if server.get("headers"):
+                entry["http_headers"] = dict(server["headers"])
+        else:
+            entry = {"command": server["command"], "args": list(server["args"])}
+            if server["env"]:
+                entry["env"] = dict(server["env"])
         overrides += ["-c", f"mcp_servers.{name}={_toml(entry)}"]
     return overrides
 
