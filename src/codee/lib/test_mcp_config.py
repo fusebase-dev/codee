@@ -197,6 +197,19 @@ class SyncHttpMcpServersTest(unittest.TestCase):
             self.assertNotIn("knowledge", config["servers"])
             self.assertIn("playwright", config["mcpServers"])
 
+    def test_an_unchanged_sync_does_not_rewrite_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            servers = {"knowledge": ("https://kb.example/mcp",
+                                     {"Authorization": "Bearer t"})}
+            managed = sync_http_mcp_servers(root, servers, set())
+            written = mcp_file(root).stat().st_mtime_ns
+
+            sync_http_mcp_servers(root, servers, managed)
+
+            self.assertEqual(mcp_file(root).stat().st_mtime_ns, written)
+            self.assertFalse(list(root.glob(".mcp.json.*.tmp")))
+
     def test_a_missing_or_broken_file_reads_as_no_servers(self) -> None:
         # This is asked on the way into an agent run, which a file nobody has
         # fixed yet should not fail.

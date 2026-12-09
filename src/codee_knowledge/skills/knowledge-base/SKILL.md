@@ -53,11 +53,10 @@ notes, reports, or `feed`.
 ## show_graph
 
 Call `show_graph` only when the user asks to see the map. In a chat that does
-not render MCP apps, give the page instead:
-
-`https://knowledge-base.dev-thefusebase.com/#knowledge/<focus>`
-
-Percent-encode `focus` as one path segment. The page asks for the site password.
+not render MCP apps, give the page on the same host as the `knowledge` MCP URL:
+drop the `/mcp` path and add `#knowledge/<focus>`. Percent-encode `focus` as
+one path segment. With no focus, stop at `#knowledge`. The page asks for the
+site password.
 
 ## feed
 

@@ -158,11 +158,7 @@ def write_mcp_server(root: Path, server: McpServer) -> Path:
         section[server.name] = entry
         config[key] = section
 
-    # Renamed into place: a coding agent may be starting up and reading this
-    # file right now, and a half-written one reads as "no servers configured".
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(config, indent=2) + "\n")
-    os.replace(temp, path)
+    _store(path, config)
     return path
 
 
@@ -198,7 +194,24 @@ def sync_http_mcp_servers(
         for name, (url, headers) in servers.items():
             section[name] = _http_entry(url, headers)
         config[key] = section
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(config, indent=2) + "\n")
-    os.replace(temp, path)
+    _store(path, config)
     return wanted
+
+
+def _store(path: Path, config: dict) -> None:
+    """Replace ``path`` with ``config`` when the bytes would change.
+
+    The executor and the admin UI both rewrite this file. Skipping an identical
+    write means a tick does not race a save that changed nothing. The temporary
+    name includes the process id, so the two processes never share one temp file.
+    """
+    text = json.dumps(config, indent=2) + "\n"
+    try:
+        current = path.read_text()
+    except OSError:
+        current = None
+    if current == text:
+        return
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temp.write_text(text)
+    os.replace(temp, path)
