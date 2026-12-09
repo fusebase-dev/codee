@@ -25,7 +25,7 @@
     </section>
     <section id="empty" class="center" hidden>
       <div class="big">Show Codee the problem</div>
-      <p>Click Record, then talk, point and draw on the page. Codee gets the video when you click Stop. Or type below. Codee sees the active tab<span id="emptyHost"></span>.</p>
+      <p>Click Record, then talk, point and draw on the page. Codee gets the video when you click Stop. Or type below and attach a screenshot. Codee sees the active tab<span id="emptyHost"></span>.</p>
     </section>
     <div id="log" class="log"></div>
   </main>
@@ -38,8 +38,18 @@
       <button id="stop" class="stop" type="button" hidden>Stop</button>
       <button id="discard" class="ghost" type="button" hidden>Discard</button>
     </div>
+    <div id="attachments" class="attachments" aria-label="Attached files" hidden></div>
     <form id="form" class="inputs">
-      <button id="record" class="rec" type="button" aria-label="Record the window" disabled><span></span></button>
+      <div class="recsplit">
+        <button id="record" class="rec" type="button" aria-label="Record this tab" disabled><span></span></button>
+        <button id="recordMenu" class="chev" type="button" aria-label="What to record" aria-haspopup="menu" aria-expanded="false" title="What to record" popovertarget="recordModes" disabled>&#9662;</button>
+      </div>
+      <div id="recordModes" class="menu" role="menu" aria-label="What to record" popover>
+        <button type="button" role="menuitemradio" data-mode="tab">Tab<small>Record this tab at once</small></button>
+        <button type="button" role="menuitemradio" data-mode="choose">Choose what to record<small>Chrome asks: a tab, a window or the screen</small></button>
+      </div>
+      <button id="attach" class="clip" type="button" aria-label="Attach files" title="Attach files, for example a screenshot" disabled></button>
+      <input id="fileInput" type="file" multiple hidden>
       <textarea id="text" rows="1" aria-label="Message" placeholder="Type a message" disabled></textarea>
       <button id="send" class="send" type="submit" disabled>Send</button>
     </form>
@@ -70,7 +80,7 @@
       </div>
       <div class="label">Recording shortcut</div>
       <div class="keys"><kbd id="shortcutKey"></kbd><button id="shortcutChange" class="link" type="button">Change</button></div>
-      <p class="hint">Starts and stops a recording of the Chrome window.</p>
+      <p class="hint">Starts and stops a recording. It records what you selected in the menu of the record button.</p>
     </div>
   </section>
   <script src="panel.js"></script>

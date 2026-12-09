@@ -64,6 +64,28 @@ textarea { flex: 1; min-height: 36px; max-height: 140px; resize: none; border: 1
 .rec.on span { width: 14px; height: 14px; border-radius: 3px; background: #fff; }
 .rec:disabled { border-color: var(--grey); opacity: 1; }
 .rec:disabled span { background: var(--grey); }
+.recsplit { display: flex; align-items: center; flex: none; }
+.chev { width: 20px; height: 44px; border: none; background: none; padding: 0; color: var(--muted); font-size: 12px; border-radius: 6px; }
+.chev:hover:not(:disabled), .chev[aria-expanded="true"] { background: var(--line); color: var(--text); }
+.chev:disabled { color: var(--grey); }
+.menu { position: fixed; inset: auto; margin: 0; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .18); min-width: 220px; }
+.menu button { display: flex; flex-direction: column; align-items: flex-start; width: 100%; border: none; background: none; border-radius: 6px;
+  padding: 7px 10px 7px 28px; text-align: left; font-weight: 600; position: relative; }
+.menu button small { font-weight: 400; font-size: 12px; color: var(--muted); }
+.menu button:hover, .menu button:focus-visible { background: var(--accent-soft); outline: none; }
+.menu button[aria-checked="true"]::before { content: "\2713"; position: absolute; left: 10px; top: 7px; color: var(--accent); }
+.clip { width: 36px; height: 36px; flex: none; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--muted); display: grid; place-items: center; padding: 0; }
+.clip svg { width: 18px; height: 18px; }
+.clip:disabled { color: var(--grey); }
+.attachments { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { position: relative; display: flex; align-items: center; gap: 6px; max-width: 100%; height: 48px; padding: 0 30px 0 4px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel); font-size: 12px; }
+.chip img { width: 40px; height: 40px; object-fit: cover; border-radius: 5px; }
+.chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }
+.chip button { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 22px; height: 22px; border: none; border-radius: 50%; padding: 0;
+  background: var(--line); color: var(--text); line-height: 22px; }
+.files { display: block; margin-top: 4px; font-size: 12px; opacity: .9; }
 .recdot { width: 9px; height: 9px; border-radius: 50%; background: var(--red); flex: none; }
 .clock { font-variant-numeric: tabular-nums; }
 .stop.solid { background: var(--red); color: #fff; }

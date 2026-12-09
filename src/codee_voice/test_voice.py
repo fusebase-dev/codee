@@ -204,6 +204,37 @@ class VoiceTest(Case):
         self.assertEqual(cancel.json(), {"cancelled": True})
         self.assertEqual(self.wait(message_id)["status"], "cancelled")
 
+    def test_attached_files_go_with_the_message(self) -> None:
+        self.http.get("/voice/api/status", params={"link": LINK}, headers=ANN)
+        png = b"\x89PNG" + b"p" * 2048
+        response = self.http.post(
+            "/voice/api/messages", headers=ANN, data={"text": "look", "link": LINK},
+            files=[("files", ("../shot 1.png", png, "image/png")),
+                   ("files", ("notes.txt", b"n", "text/plain"))])
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.wait(response.json()["message_id"])["status"],
+                         "succeeded")
+        [folder] = self.plugin.store().recordings_dir.glob("*/")
+        self.assertEqual((folder / "1-shot 1.png").read_bytes(), png)
+        self.assertEqual((folder / "2-notes.txt").read_bytes(), b"n")
+        message = self.calls[0][0]
+        self.assertIn("\n\nlook\nThe user attached files", message)
+        self.assertIn(f"- {folder / '1-shot 1.png'} (image/png, 2 KB)", message)
+        # A file with no text is a message too; too many files are refused.
+        only = self.http.post("/voice/api/messages", headers=ANN,
+                              data={"link": LINK},
+                              files=[("files", ("a.png", png, "image/png"))])
+        self.assertEqual(only.status_code, 200, only.text)
+        many = self.http.post("/voice/api/messages", headers=ANN,
+                              data={"text": "x", "link": LINK},
+                              files=[("files", ("a.png", png, "image/png"))] * 6)
+        self.assertEqual(many.status_code, 400)
+        with mock.patch.object(api, "MAX_FILE", 100):
+            big = self.http.post("/voice/api/messages", headers=ANN,
+                                 data={"text": "x", "link": LINK},
+                                 files=[("files", ("a.png", png, "image/png"))])
+        self.assertEqual(big.status_code, 413)
+
     def test_bad_text_and_pause(self) -> None:
         self.assertEqual(self.send("  ").status_code, 400)
         self.assertEqual(self.send("x" * 8001).status_code, 400)
@@ -272,7 +303,7 @@ class RecordingTest(Case):
         self.assertEqual(json.loads((folder / "events.json").read_text()),
                          EVENTS)
         message = self.calls[0][0]
-        self.assertIn("\n\nBe short.\n\nThe user sent a recording", message)
+        self.assertIn("\n\nBe short.\n\nThe user sent a screen recording", message)
         self.assertIn(f"Video: {folder / 'recording.webm'} (1:23, 0.0 MB)",
                       message)
         self.assertIn(f"Events: {folder / 'events.json'}", message)
