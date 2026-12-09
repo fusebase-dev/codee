@@ -155,7 +155,10 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
         # JSON, or a multipart form when the user attached files (NIM-49837).
         files = []
         if request.headers.get("content-type", "").startswith("multipart/"):
-            if int(request.headers.get("content-length") or 0) > \
+            # No Content-Length = no size limit before the body is on disk.
+            if "content-length" not in request.headers:
+                raise Refused(411, "Send the files with a Content-Length.")
+            if int(request.headers["content-length"]) > \
                     MAX_FILES * MAX_FILE + MAX_TEXT * 4 + 64 * 1024:
                 raise Refused(413, FILES_TOO_LARGE)
             try:

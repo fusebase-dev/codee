@@ -234,6 +234,11 @@ class VoiceTest(Case):
                                  data={"text": "x", "link": LINK},
                                  files=[("files", ("a.png", png, "image/png"))])
         self.assertEqual(big.status_code, 413)
+        # A chunked body (no Content-Length) is refused before it is read.
+        chunked = self.http.post(
+            "/voice/api/messages", content=iter([b"--b\r\n"]),
+            headers={**ANN, "Content-Type": "multipart/form-data; boundary=b"})
+        self.assertEqual(chunked.status_code, 411)
 
     def test_bad_text_and_pause(self) -> None:
         self.assertEqual(self.send("  ").status_code, 400)
