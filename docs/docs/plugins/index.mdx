@@ -1,0 +1,55 @@
+---
+sidebar_position: 1
+---
+
+# Plugins
+
+Plugins add to Codee without changing it. Some come with Codee; you can also install others or
+[write your own](./custom-plugins.mdx).
+
+## Built-in plugins
+
+Five plugins ship inside `codee-agent`, so there is nothing to install. They are still
+plugins: each has its card on the Plugins page, its settings and its on/off switch.
+
+- **[Microsoft Teams](./teams.mdx)** (`teams`, in `src/codee_teams`): runs a skill when a
+  message is posted in a Teams channel. On by default, but it does nothing until you set it
+  up and sign in.
+- **[Files](./files.mdx)** (`files`, in `src/codee_files`): serves a folder of this host at
+  `/p/files/<path>` on the admin UI. Off until you turn it on, because being on shows the
+  folder to everyone who can open the admin UI.
+- **MCP server** (`mcp`, in `src/codee_mcp`): lets other agents talk to Codee over MCP at
+  `<admin UI>/mcp`, authenticated with OAuth on the same host. Its card shows the URL and
+  the paths a sign-in proxy has to let through. It has three tools:
+  `send_message` (`message`, optional `provider`, `model` and `session_id`) returns
+  `response` and the `session_id` to continue with, or, when the agent needs longer than
+  45 seconds, a `message_id`; `get_reply` (`message_id`) returns the reply, or the agent's
+  latest steps while it works, and is called until the reply is there; `cancel_message`
+  (`message_id`) stops the agent. Closing `send_message` before it returns stops the agent
+  too, closing `get_reply` doesn't. A message waits at most 10 minutes for a free agent and
+  3 hours for its answer, and replies are kept for a day. Runs are on the **Runs** page
+  under `mcp`. Off until you turn it on: an approved client
+  can run agents, which have every permission on the host.
+
+- **[Voice](./voice.mdx)** (`voice`, in `src/codee_voice`): talk to Codee from a Chrome
+  side panel about the open page. Off until you turn it on.
+- **Knowledge base** (`knowledge`, in `src/codee_knowledge`): connects the coding agents to
+  a knowledge-base MCP. Type the MCP address and the bearer token on its card. Off
+  until you turn it on. It writes an HTTP server named `knowledge` into `.mcp.json`
+  and ships the `knowledge-base` skill.
+
+If an older separately installed copy (`codee-teams`, `codee-voice`) is still in your
+project, the built-in one is used and the copy is ignored; `uv remove` it when convenient.
+
+## The Plugins page
+
+**Plugins** in the sidebar lists every installed plugin with its package and version,
+the triggers and skills it adds, and its settings. Each one has an on/off switch:
+
+- **Off** removes its skills from `.claude/skills` straight away, and the executor stops
+  ticking its triggers from its next tick on. No restart is needed. Its settings are
+  kept, and so are your skills that use its triggers; they just don't run while it is off.
+- **On** brings both back.
+
+The switch is stored as `disabled_plugins` and `enabled_plugins` in `.codee/settings.json`. A plugin that failed
+to load is listed at the top of the page with the reason.

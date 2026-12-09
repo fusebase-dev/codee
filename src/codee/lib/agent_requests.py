@@ -2,8 +2,9 @@
 
 The admin process answers MCP calls but must not run agents itself: account
 rotation, the dashboard's Kill and the run log all live in the executor. So a
-call is a row here. The caller inserts it and waits; the executor claims it,
-runs the agent and writes the outcome back.
+call is a row here. The caller inserts it and looks at it until it is done; the
+executor claims it, runs the agent and writes the outcome back. Nobody has to
+stay connected meanwhile, so ``expire`` enforces the time limits.
 
 A conversation belongs to whoever started it. ``agent_conversations`` is the
 record of that, and the only sessions a caller may continue: every other
@@ -30,6 +31,9 @@ QUEUED, RUNNING = "queued", "running"
 SUCCEEDED, FAILED, CANCELLED = "succeeded", "failed", "cancelled"
 KEEP_FINISHED = timedelta(days=1)
 WORKER_POLL_SECONDS = 0.5
+# How long a message may wait for a free agent, and for its answer at all.
+QUEUE_LIMIT = timedelta(minutes=10)
+ANSWER_LIMIT = timedelta(hours=3)
 
 
 class RequestError(Exception):
@@ -49,6 +53,9 @@ class AgentRequest:
     response: str
     error: str
     job_id: int | None
+    created_at: str = ""
+    # What sent it; the run is recorded under this trigger type.
+    source: str = "mcp"
 
 
 _COLUMNS = ", ".join(AgentRequest.__dataclass_fields__)
@@ -69,8 +76,14 @@ def init(context: CodeeMainContext) -> None:
                 response TEXT NOT NULL DEFAULT '',
                 error TEXT NOT NULL DEFAULT '',
                 job_id INTEGER,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'mcp'
             )""")
+        columns = [row[1] for row in conn.execute(
+            "PRAGMA table_info(agent_requests)")]
+        if "source" not in columns:
+            conn.execute("ALTER TABLE agent_requests"
+                         " ADD COLUMN source TEXT NOT NULL DEFAULT 'mcp'")
         # One turn at a time per conversation, whoever else is asking.
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_requests_open"
@@ -86,7 +99,8 @@ def init(context: CodeeMainContext) -> None:
 
 
 def submit(context: CodeeMainContext, owner: str, message: str,
-           provider: str = "", model: str = "", session_id: str = "") -> str:
+           provider: str = "", model: str = "", session_id: str = "",
+           source: str = "mcp") -> str:
     """Queue a message for the executor; returns the request's id.
 
     With ``session_id`` the provider and model are the conversation's own; a
@@ -117,14 +131,21 @@ def submit(context: CodeeMainContext, owner: str, message: str,
         try:
             conn.execute(
                 "INSERT INTO agent_requests (id, owner, message, provider,"
-                " model, session_id, resume, status, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " model, session_id, resume, status, created_at, source)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (request_id, owner, message, provider, model,
                  session_id or str(uuid.uuid4()), bool(session_id), QUEUED,
-                 now.isoformat()))
+                 now.isoformat(), source))
         except sqlite3.IntegrityError:
+            # Named so a caller that lost the id can pick the answer up. The
+            # session was checked to be this owner's above.
+            row = conn.execute(
+                "SELECT id FROM agent_requests WHERE session_id = ?"
+                " AND owner = ? AND status IN ('queued', 'running')",
+                (session_id, owner)).fetchone()
+            named = f" (message_id {row[0]})" if row else ""
             raise RequestError(f"Session {session_id} is still working on the "
-                               "previous message.") from None
+                               f"previous message{named}.") from None
     return request_id
 
 
@@ -137,22 +158,44 @@ def get(context: CodeeMainContext, request_id: str) -> AgentRequest | None:
 
 
 def cancel(context: CodeeMainContext, request_id: str,
-           only_queued: bool = False) -> bool:
+           error: str = "Cancelled") -> bool:
     """Drop a queued request, or stop a running one's agent.
 
     False when there was nothing left to cancel.
     """
     with closing(get_db_connection(context)) as conn, conn:
-        states = (QUEUED, QUEUED if only_queued else RUNNING)
         done = conn.execute(
-            "UPDATE agent_requests SET status = ?, error = 'Cancelled'"
+            "UPDATE agent_requests SET status = ?, error = ?"
             " WHERE id = ? AND status IN (?, ?)",
-            (CANCELLED, request_id, *states)).rowcount
+            (CANCELLED, error, request_id, QUEUED, RUNNING)).rowcount
         job = conn.execute("SELECT job_id FROM agent_requests WHERE id = ?",
                            (request_id,)).fetchone()
     if done and job[0] is not None:
         runs_db.kill_job(job[0], main_context=context)
     return bool(done)
+
+
+def expire(context: CodeeMainContext) -> None:
+    """End requests that waited or ran too long.
+
+    Called by the worker, and by whoever asks for an answer so that a request
+    doesn't stay queued forever when no executor is running.
+    """
+    now = datetime.now(timezone.utc)
+    with closing(get_db_connection(context)) as conn, conn:
+        conn.execute(
+            "UPDATE agent_requests SET status = ?, error = ?"
+            " WHERE status = ? AND created_at < ?",
+            (FAILED, "No agent became free. Codee is busy, paused or not "
+                     "running; try again later.",
+             QUEUED, (now - QUEUE_LIMIT).isoformat()))
+        overdue = conn.execute(
+            "SELECT id FROM agent_requests WHERE status = ?"
+            " AND created_at < ?",
+            (RUNNING, (now - ANSWER_LIMIT).isoformat())).fetchall()
+    for (request_id,) in overdue:
+        cancel(context, request_id,
+               error="The agent took too long and was stopped.")
 
 
 def _request(row: tuple) -> AgentRequest:
@@ -197,6 +240,7 @@ class RequestWorker:
             time.sleep(WORKER_POLL_SECONDS)
 
     def tick(self) -> None:
+        expire(self.context)
         while not self.paused():
             with self._lock:
                 if len(self._running) >= self.limit():
@@ -236,7 +280,7 @@ class RequestWorker:
 
         def record(status: str, **outcome) -> None:
             runs_db.record_run(
-                "send_message", "mcp", request.session_id, status,
+                "send_message", request.source, request.session_id, status,
                 started_at=started_at, message=request.message,
                 user_message=request.message, main_context=self.context,
                 **outcome)

@@ -298,7 +298,7 @@ class BuiltInPluginsTest(unittest.TestCase):
     def test_built_ins_load_with_nothing_installed(self) -> None:
         loaded, data_dirs, root = self._load([])
         self.assertEqual([p.NAME for p in loaded.plugins],
-                         ["teams", "files", "mcp", "knowledge"])
+                         ["teams", "files", "mcp", "voice", "knowledge"])
         self.assertEqual(loaded.packages["teams"][0], "codee-agent")
         self.assertIn("teams-message", loaded.triggers)
         # Same folder as when teams was its own package: tokens stay.
@@ -311,5 +311,5 @@ class BuiltInPluginsTest(unittest.TestCase):
         old.load.side_effect = AssertionError("must not be imported")
         loaded, _, _ = self._load([old])
         self.assertEqual([p.NAME for p in loaded.plugins],
-                         ["teams", "files", "mcp", "knowledge"])
+                         ["teams", "files", "mcp", "voice", "knowledge"])
         self.assertEqual(loaded.errors, [])

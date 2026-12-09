@@ -101,6 +101,7 @@ module-name = [
     "codee_teams",
     "codee_files",
     "codee_mcp",
+    "codee_voice",
     "codee_knowledge",
 ]
 

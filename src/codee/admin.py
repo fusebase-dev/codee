@@ -2623,8 +2623,6 @@ def nav_link(label: str, icon: str, href: str,
         color=rx.cond(is_active, ACCENT, TEXT),
         background=rx.cond(is_active, ACTIVE, "transparent"),
         font_weight=rx.cond(is_active, "600", "500"),
-        box_shadow=rx.cond(
-            is_active, f"inset 3px 0 0 0 {ACCENT}", "inset 0 0 0 0 transparent"),
         padding="0.6rem 0.75rem",
         border_radius="6px",
         _hover={"background": rx.cond(is_active, ACTIVE, HOVER),
@@ -2748,20 +2746,20 @@ def shell(content: rx.Component) -> rx.Component:
         color=TEXT,
         font_family="IBM Plex Sans, sans-serif",
         style={
-            "--codee-accent": rx.color_mode_cond("#2f6fd6", "#7aa9f0"),
-            # The darker half of the two-blue brand pairing, for filled marks
+            "--codee-accent": rx.color_mode_cond("#2f6fd6", "#8b6cf0"),
+            # The darker half of the accent pairing, for filled marks
             # that should recede behind the interactive blue (step markers).
-            "--codee-accent-deep": rx.color_mode_cond("#232c9b", "#5866de"),
-            "--codee-border": rx.color_mode_cond("#dbe1ec", "#2b3350"),
-            "--codee-muted": rx.color_mode_cond("#5d687f", "#a3adc4"),
-            "--codee-surface": rx.color_mode_cond("#ffffff", "#171d33"),
-            "--codee-page-background": rx.color_mode_cond("#f2f5fb", "#0e1224"),
-            "--codee-nav-background": rx.color_mode_cond("#f7f9fd", "#121729"),
-            "--codee-text": rx.color_mode_cond("#1b2440", "#e9edf7"),
-            "--codee-hover": rx.color_mode_cond("#edf3fc", "#1e2742"),
-            "--codee-active": rx.color_mode_cond("#e0eafb", "#24304f"),
-            "--codee-grid": rx.color_mode_cond("#e2e7f1", "#2a3350"),
-            "--codee-subtle-icon": rx.color_mode_cond("#8e99b0", "#6e7a94"),
+            "--codee-accent-deep": rx.color_mode_cond("#232c9b", "#6e56cf"),
+            "--codee-border": rx.color_mode_cond("#dbe1ec", "#262724"),
+            "--codee-muted": rx.color_mode_cond("#5d687f", "#9c9d96"),
+            "--codee-surface": rx.color_mode_cond("#ffffff", "#1b1c19"),
+            "--codee-page-background": rx.color_mode_cond("#f2f5fb", "#151613"),
+            "--codee-nav-background": rx.color_mode_cond("#f7f9fd", "#181915"),
+            "--codee-text": rx.color_mode_cond("#1b2440", "#ecece9"),
+            "--codee-hover": rx.color_mode_cond("#edf3fc", "#20211e"),
+            "--codee-active": rx.color_mode_cond("#e0eafb", "#272824"),
+            "--codee-grid": rx.color_mode_cond("#e2e7f1", "#262724"),
+            "--codee-subtle-icon": rx.color_mode_cond("#8e99b0", "#6c6e67"),
             "--codee-warning-background": rx.color_mode_cond("#fff5ed", "#33200f"),
             "--codee-warning-border": rx.color_mode_cond("#e26128", "#f5854a"),
             # Yellow marks the statuses waiting on a person rather than on
@@ -2770,9 +2768,9 @@ def shell(content: rx.Component) -> rx.Component:
             "--codee-human-background": rx.color_mode_cond("#fdf4c8", "#3a3211"),
             "--codee-human-border": rx.color_mode_cond("#d1a207", "#e8c33c"),
             # Tint reserved for in-flight work, so a live run reads at a glance.
-            "--codee-running-background": rx.color_mode_cond("#eff4fd", "#14203a"),
+            "--codee-running-background": rx.color_mode_cond("#eff4fd", "#1c1a26"),
             "--codee-running-glow": rx.color_mode_cond(
-                "rgba(47, 111, 214, 0.16)", "rgba(122, 169, 240, 0.18)"),
+                "rgba(47, 111, 214, 0.16)", "rgba(139, 108, 240, 0.18)"),
             "color_scheme": "light dark",
         },
     )
@@ -5468,8 +5466,27 @@ def _workflow_edge_hover_styles() -> dict[str, dict[str, str]]:
     return styles
 
 
+def _radix_scale(role: str, color: str) -> dict[str, str]:
+    """Point one of Radix's semantic scales (gray, accent) at another palette."""
+    steps = [str(step) for step in range(1, 13)]
+    names = [*steps, *(f"a{step}" for step in steps),
+             "contrast", "surface", "indicator", "track"]
+    return {f"--{role}-{name}": f"var(--{color}-{name})" for name in names}
+
+
+# Dark mode only: a warm near-black with a violet accent. Light mode keeps the
+# slate grays and indigo accent set in rxconfig. Applied on the theme root, where
+# it outranks Radix's [data-gray-color] / [data-accent-color] rules; components
+# given their own color_scheme still redeclare theirs.
+DARK_RADIX_PALETTE = {**_radix_scale("gray", "olive"),
+                      **_radix_scale("accent", "violet")}
+
+
 app = rx.App(
     style={
+        # App styles are scoped under the theme root's own class, so "&"
+        # is that root (the .radix-themes element that carries "dark").
+        "&.dark": DARK_RADIX_PALETTE,
         ".markdown-panel-summary": {"list_style": "none"},
         ".markdown-panel-summary::-webkit-details-marker": {"display": "none"},
         ".details-chevron": {"transition": "transform 0.15s ease"},

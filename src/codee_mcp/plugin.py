@@ -40,7 +40,7 @@ claude mcp add --transport http codee {ADMIN_URL}/mcp
 ```
 
 The client opens a browser: sign in as you do for this page and press **Allow**.
-It gets one tool, `send_message`:
+It gets three tools. `send_message` starts the agent:
 
 | Argument | | |
 | --- | --- | --- |
@@ -49,8 +49,13 @@ It gets one tool, `send_message`:
 | `model` | optional | A model id of that provider. |
 | `session_id` | optional | Continues the conversation an earlier call returned. |
 
-It returns `response` and `session_id`. A conversation can be continued only by
-the user who started it. Agents run **with every permission on this host**, so
+A quick answer comes back as `response` and `session_id`. Otherwise the call
+returns a `message_id` within a minute, so it can't run into the client's
+timeout, and the client calls `get_reply` with it until the answer is there.
+Until then `get_reply` returns the agent's latest steps: what it said, and the
+commands and files it worked on. `cancel_message` stops the agent; a client that
+just goes away doesn't. Messages and conversations can be used only by the user
+who started them. Agents run **with every permission on this host**, so
 approve a client as you would hand out a shell.
 
 **Behind a sign-in proxy**, let only these paths through without sign-in; they
