@@ -94,12 +94,32 @@ def find_mcp_server(root: Path, name: str) -> dict | None:
     return entry if isinstance(entry, dict) else None
 
 
+def _stdio_server(entry: dict) -> dict:
+    args = entry.get("args")
+    env = entry.get("env")
+    return {
+        "command": str(entry["command"]),
+        "args": [str(arg) for arg in args] if isinstance(args, list) else [],
+        "env": ({str(key): str(value) for key, value in env.items()}
+                if isinstance(env, dict) else {}),
+    }
+
+
+def _http_server(entry: dict) -> dict:
+    headers = entry.get("headers")
+    return {
+        "url": str(entry["url"]),
+        "headers": ({str(key): str(value) for key, value in headers.items()}
+                    if isinstance(headers, dict) else {}),
+    }
+
+
 def read_mcp_servers(root: Path) -> dict[str, dict]:
     """Every server the project has configured, keyed by name.
 
-    Each entry is normalized to ``command``/``args``/``env``, which is all a
-    stdio server is; an agent that wants another shape translates from there.
-    Only the Claude Code section is read, for the same reason
+    A stdio server is ``command``/``args``/``env``. An HTTP server is
+    ``url``/``headers``. An agent that wants another shape translates from
+    there. Only the Claude Code section is read, for the same reason
     :func:`find_mcp_server` reads it: the two are written together.
 
     A missing or broken file counts as "nothing configured" rather than raising.
@@ -114,18 +134,12 @@ def read_mcp_servers(root: Path) -> dict[str, dict]:
 
     servers = {}
     for name, entry in section.items():
-        # Anything without a command is not a stdio server — an HTTP one, or a
-        # half-written entry — and there is nothing to launch either way.
-        if not isinstance(entry, dict) or not entry.get("command"):
+        if not isinstance(entry, dict):
             continue
-        args = entry.get("args")
-        env = entry.get("env")
-        servers[str(name)] = {
-            "command": str(entry["command"]),
-            "args": [str(arg) for arg in args] if isinstance(args, list) else [],
-            "env": ({str(key): str(value) for key, value in env.items()}
-                    if isinstance(env, dict) else {}),
-        }
+        if entry.get("command"):
+            servers[str(name)] = _stdio_server(entry)
+        elif entry.get("url"):
+            servers[str(name)] = _http_server(entry)
     return servers
 
 
@@ -150,3 +164,41 @@ def write_mcp_server(root: Path, server: McpServer) -> Path:
     temp.write_text(json.dumps(config, indent=2) + "\n")
     os.replace(temp, path)
     return path
+
+
+def _http_entry(url: str, headers: dict[str, str]) -> dict:
+    entry = {"type": "http", "url": url}
+    if headers:
+        entry["headers"] = dict(headers)
+    return entry
+
+
+def sync_http_mcp_servers(
+    root: Path,
+    servers: dict[str, tuple[str, dict[str, str]]],
+    managed: set[str],
+) -> set[str]:
+    """Write the HTTP servers Codee owns and drop the ones it no longer does.
+
+    ``servers`` is name -> (url, headers). ``managed`` is the names a previous
+    sync wrote. Only those names are removed; a server somebody else put in
+    the file stays. Returns the names now managed.
+
+    A missing file with nothing to write is left missing.
+    """
+    path = mcp_file(root)
+    if not servers and not managed and not path.exists():
+        return set()
+    config = _load(path)
+    wanted = set(servers)
+    for key in (CLAUDE_CODE_KEY, COPILOT_KEY):
+        section = _section(config, key, path)
+        for name in managed - wanted:
+            section.pop(name, None)
+        for name, (url, headers) in servers.items():
+            section[name] = _http_entry(url, headers)
+        config[key] = section
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(config, indent=2) + "\n")
+    os.replace(temp, path)
+    return wanted

@@ -1,4 +1,5 @@
 """Loading Codee plugins, installing their skills, and running their triggers."""
+import json
 import os
 import threading
 import time
@@ -20,6 +21,7 @@ from codee_plugin_abstract.plugin import (
     parse_field_options)
 
 from codee.lib import runs_db
+from codee.lib.mcp_config import sync_http_mcp_servers
 
 log = get_logger(__name__)
 
@@ -280,6 +282,57 @@ def _write_managed_slugs(skills_dir: Path, slugs: list[str]) -> None:
 def _gitignore(skills_dir: Path) -> str:
     path = skills_dir / ".gitignore"
     return path.read_text() if path.exists() else ""
+
+
+def sync_plugin_mcp(root: Path, plugins: LoadedPlugins,
+                    plugin_settings: dict[str, dict[str, str]],
+                    managed_path: Path) -> list[str]:
+    """Write each enabled plugin's HTTP MCP servers into ``.mcp.json``.
+
+    ``managed_path`` lists the server names the last sync wrote, so a server
+    the plugin no longer wants is removed and a server someone else added is
+    left alone. Returns why any server was skipped.
+    """
+    wanted: dict[str, tuple[str, dict[str, str]]] = {}
+    errors: list[str] = []
+    for plugin in plugins.plugins:
+        try:
+            servers = plugin.mcp_servers(
+                dict(plugin_settings.get(plugin.NAME, {})))
+        except Exception as exc:
+            errors.append(f"{plugin.NAME}: mcp_servers() failed: {exc}")
+            continue
+        for server in servers:
+            name = server.name.strip()
+            url = server.url.strip()
+            if not name or not url:
+                errors.append(f"{plugin.NAME}: MCP server name or URL is empty")
+                continue
+            if name in wanted:
+                errors.append(
+                    f"{plugin.NAME}: MCP server {name} is already taken")
+                continue
+            wanted[name] = (url, {str(key): str(value)
+                                  for key, value in server.headers.items()})
+    previous: set[str] = set()
+    try:
+        if managed_path.exists():
+            stored = json.loads(managed_path.read_text())
+            if isinstance(stored, list):
+                previous = {str(item) for item in stored}
+    except (OSError, json.JSONDecodeError):
+        previous = set()
+    try:
+        managed = sync_http_mcp_servers(root, wanted, previous)
+    except (OSError, ValueError) as exc:
+        errors.append(f"Could not write .mcp.json: {exc}")
+        return errors
+    text = json.dumps(sorted(managed)) + "\n"
+    if managed or managed_path.exists():
+        managed_path.parent.mkdir(parents=True, exist_ok=True)
+        if not managed_path.exists() or managed_path.read_text() != text:
+            managed_path.write_text(text)
+    return errors
 
 
 def find_plugin_triggered_skills(

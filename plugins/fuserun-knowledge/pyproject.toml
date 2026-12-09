@@ -1,0 +1,22 @@
+[project]
+name = "fuserun-knowledge"
+version = "0.1.0"
+description = "Codee plugin that connects coding agents to the FuseBase knowledge base."
+requires-python = ">=3.12"
+dependencies = [
+    "codee-agent",
+    "requests >= 2.31,<3",
+]
+
+[tool.uv.sources]
+codee-agent = { workspace = true }
+
+[project.entry-points."codee.plugins"]
+knowledge = "fuserun_knowledge.plugin:KnowledgePlugin"
+
+[build-system]
+requires = ["uv_build >= 0.11.29,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = ["fuserun_knowledge"]

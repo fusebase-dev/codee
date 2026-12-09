@@ -163,6 +163,21 @@ class LogEntry:
 
 
 @dataclass(frozen=True)
+class HttpMcpServer:
+    """An HTTP MCP server the plugin wants the coding agents to call.
+
+    ``name`` is the server name in ``.mcp.json`` (``knowledge``). ``headers``
+    are sent on every request; a bearer token goes there. Codee writes the
+    entry while the plugin is on and removes it when the plugin is off or
+    returns no servers.
+    """
+
+    name: str
+    url: str
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class PluginHost:
     """What Codee gives a plugin that serves HTTP routes of its own.
 
@@ -298,6 +313,16 @@ class AbstractCodeePlugin(ABC):
         Asked for once, at startup; while the plugin is off they answer 404.
         Each is as open as the proxy in front of the admin UI leaves it, so a
         route the proxy lets through must do its own authentication.
+        """
+        return []
+
+    def mcp_servers(self, settings: dict[str, str]) -> list[HttpMcpServer]:
+        """HTTP MCP servers to put in the project's ``.mcp.json``.
+
+        ``settings`` is this plugin's section of the Settings page. Return
+        nothing while a token or URL is missing: Codee then removes a server
+        it wrote earlier. A server the project configured by hand under the
+        same name is replaced while this plugin is on.
         """
         return []
 

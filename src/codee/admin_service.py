@@ -41,7 +41,7 @@ from codee.lib.cron_describe import describe_cron
 from codee.lib.mcp_config import find_mcp_server, write_mcp_server
 from codee.lib.plugins import (
     LoadedPlugins, active_plugins, disabled_plugin_names, load_plugins,
-    plugin_skill_sources, sync_plugin_skills)
+    plugin_skill_sources, sync_plugin_mcp as write_plugin_mcp, sync_plugin_skills)
 from codee.lib.runtime_control import is_paused, set_paused
 from codee.lib.trigger_cron_skills import request_force_run
 from codee.lib.trigger_issue_skills import (
@@ -2763,6 +2763,7 @@ class AdminService:
             current, disabled_plugins=disabled, enabled_plugins=on)
         save_settings(self.data_dir, self.context.settings)
         self.plugin_skills()
+        self.refresh_plugin_mcp()
         return f"{name} turned {'on' if enabled else 'off'}"
 
     def save_plugin_settings(self, name: str, values: dict[str, str]) -> None:
@@ -2771,10 +2772,19 @@ class AdminService:
             **current.plugin_settings,
             name: {key: value.strip() for key, value in values.items()}})
         save_settings(self.data_dir, self.context.settings)
+        self.refresh_plugin_mcp()
+
+    def refresh_plugin_mcp(self) -> list[str]:
+        """Write enabled plugins' HTTP MCP servers into the project file."""
+        return write_plugin_mcp(
+            self.root, self._active_plugins(),
+            self.context.settings.plugin_settings,
+            self.data_dir / "managed-mcp.json")
 
     def plugin_errors(self) -> list[str]:
         """Why a plugin, trigger or skill is missing, for the Plugins page."""
-        return [*self.plugins.errors, *self.plugin_skills()[1]]
+        return [*self.plugins.errors, *self.plugin_skills()[1],
+                *self.refresh_plugin_mcp()]
 
     def plugin_skill_fields(self) -> list[dict[str, str]]:
         """Every plugin trigger's per-skill fields, tagged with its skill type."""

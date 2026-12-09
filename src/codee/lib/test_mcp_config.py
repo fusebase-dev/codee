@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 
 from codee.lib.mcp_config import (
-    find_mcp_server, mcp_file, read_mcp_servers, write_mcp_server)
+    find_mcp_server, mcp_file, read_mcp_servers, sync_http_mcp_servers,
+    write_mcp_server)
 from codee_tasks_abstract.provider import McpServer
 
 
@@ -154,16 +155,47 @@ class ReadMcpServersTest(unittest.TestCase):
             self.assertEqual(read_mcp_servers(root), {
                 "playwright": {"command": "npx", "args": [], "env": {}}})
 
-    def test_an_entry_with_nothing_to_launch_is_left_out(self) -> None:
-        # An HTTP server, or one somebody started writing and never finished.
+    def test_an_http_server_is_returned_and_a_broken_entry_is_left_out(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             mcp_file(root).write_text(json.dumps({"mcpServers": {
-                "remote": {"url": "https://acme.example/mcp"},
+                "remote": {"type": "http", "url": "https://acme.example/mcp",
+                           "headers": {"Authorization": "Bearer t"}},
                 "broken": "npx",
             }}))
 
-            self.assertEqual(read_mcp_servers(root), {})
+            self.assertEqual(read_mcp_servers(root), {"remote": {
+                "url": "https://acme.example/mcp",
+                "headers": {"Authorization": "Bearer t"},
+            }})
+
+
+class SyncHttpMcpServersTest(unittest.TestCase):
+    def test_it_writes_both_sections_and_removes_only_what_it_owns(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mcp_file(root).write_text(json.dumps({
+                "mcpServers": {"playwright": {"command": "npx"}},
+                "servers": {"playwright": {"type": "stdio", "command": "npx"}},
+            }))
+
+            managed = sync_http_mcp_servers(root, {
+                "knowledge": ("https://kb.example/mcp",
+                              {"Authorization": "Bearer t"}),
+            }, set())
+            config = json.loads(mcp_file(root).read_text())
+
+            self.assertEqual(managed, {"knowledge"})
+            self.assertEqual(config["mcpServers"]["knowledge"]["type"], "http")
+            self.assertEqual(config["servers"]["knowledge"]["url"],
+                             "https://kb.example/mcp")
+            self.assertEqual(config["mcpServers"]["playwright"]["command"], "npx")
+
+            sync_http_mcp_servers(root, {}, managed)
+            config = json.loads(mcp_file(root).read_text())
+            self.assertNotIn("knowledge", config["mcpServers"])
+            self.assertNotIn("knowledge", config["servers"])
+            self.assertIn("playwright", config["mcpServers"])
 
     def test_a_missing_or_broken_file_reads_as_no_servers(self) -> None:
         # This is asked on the way into an agent run, which a file nobody has
