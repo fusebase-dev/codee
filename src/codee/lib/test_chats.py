@@ -212,8 +212,10 @@ class ConversationTest(ChatCase):
         self.ask("second", chat_id)
         text, session_id, resumed = self.calls[1]
         self.assertEqual(text, (
-            "Earlier messages of the user in this chat. You did not get them:"
-            "\n> first\n> line two\n\nThe message now:\nsecond"))
+            "Earlier messages of the user in this chat. They were stopped or"
+            " they failed, so the user does not want them now. Do not do them,"
+            " unless the message now asks for it:\n> first\n> line two"
+            "\n\nThe message now:\nsecond"))
         self.assertFalse(resumed)
         self.assertNotEqual(session_id, self.calls[0][1])
         # The agent has it now.
@@ -297,6 +299,33 @@ class PromptTest(ChatCase):
         self.ask("Only read it", chat_id)
         self.assertTrue(self.calls[0][0].startswith("Earlier messages"))
         self.assertIn("\n> /planner NIM-1\n", self.calls[0][0])
+
+    def test_a_failed_skill_command_does_not_start_again(self) -> None:
+        # Claude Code writes the API error into the session as a text.
+        self.error = RuntimeError("Claude CLI exited 1: API Error: 529")
+
+        refused = []
+
+        def refuse(message, session_id, *args, **kwargs):
+            refused.append(session_id)
+            self.log(session_id, "text", "API Error: 529")
+            raise self.error
+        with patch.object(self.worker, "run_agent", refuse):
+            chat_id = self.ask("/planner NIM-1")
+        self.error = None
+        self.ask("Only read it", chat_id)
+        text, session_id, resumed = self.calls[0]
+        self.assertIn("\n> /planner NIM-1\n", text)
+        # The old session has only the command, and the agent would do it.
+        self.assertFalse(resumed)
+        self.assertNotIn(session_id, refused)
+
+    def test_an_answer_without_steps_is_not_quoted(self) -> None:
+        # OpenCode 1.19.6: Codee cannot read the steps.
+        with patch.object(FakeAgent, "peep", return_value=[]):
+            chat_id = self.ask("first")
+            self.ask("second", chat_id)
+        self.assertEqual(self.calls[1], ("second", self.calls[0][1], True))
 
     def test_a_skill_command_has_no_quote(self) -> None:
         chat_id = self.stop_early("hi")
@@ -563,6 +592,19 @@ class EndTest(ChatCase):
         self.assertEqual(len(self.calls), 2)
         self.assertTrue(self.calls[1][0].startswith("here it is\n\nThe user"))
 
+    def test_send_the_second_message_again(self) -> None:
+        chat_id = self.ask("first")
+        self.error = RuntimeError("boom")
+        self.ask("second", chat_id)
+        self.error = None
+        chats.send_again(self.context, ANN, chat_id)
+        self.worker.tick()
+        self.finish()
+        self.assertEqual([part["status"] for part
+                          in self.chat(chat_id)["messages"][1::2]],
+                         ["done", "done"])
+        self.assertEqual(self.calls[2], ("second", self.calls[0][1], True))
+
 
 class ListTest(ChatCase):
     def test_own_chats_newest_first(self) -> None:
@@ -633,13 +675,21 @@ class StepsTest(ChatCase):
         self.assertEqual(len(steps), 100)
         self.assertEqual(steps[-1]["text"], "Read: 149")
 
-    def test_only_the_answer_is_removed(self) -> None:
+    def test_only_the_result_is_removed(self) -> None:
         note, tool = PeepEntry("text", "I look."), PeepEntry("tool", "Bash: x")
         answer = "It is slow. " * 50
         shown = PeepEntry("text", answer[:300].rstrip() + " …")
-        self.assertEqual(
-            chats._without_answer([note, tool, shown], answer), [note, tool])
-        self.assertEqual(chats._without_answer([tool, note], ""), [tool, note])
+        refused = PeepEntry("text", "API Error: 529")
+        for steps, values, expected in (
+                ([note, tool, shown], {"response": answer}, [note, tool]),
+                ([tool, note], {}, [tool, note]),
+                ([tool, refused], {"error": "CLI exited 1: API Error: 529"},
+                 [tool])):
+            message = agent_requests.AgentRequest(**{
+                "id": "", "owner": "", "message": "", "provider": "",
+                "model": "", "session_id": "", "resume": False, "status": "",
+                "response": "", "error": "", "job_id": None, **values})
+            self.assertEqual(chats._without_result(steps, message), expected)
 
 
 class DatabaseTest(ChatCase):

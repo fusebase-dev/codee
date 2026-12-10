@@ -209,7 +209,8 @@ def prepare(context: CodeeMainContext,
     known = [request.session_id,
              *(message.session_id for message in earlier[-1:])]
     session_id = next((session for session in known
-                       if _has_session(request.provider, session)), "")
+                       if _has_session(request.provider, session)
+                       and not _is_refused(earlier, session)), "")
     if not session_id and _has_answer(earlier):
         raise ChatError(NO_SESSION)
     if len(_kept_files(request)) < len(json.loads(request.files)):
@@ -240,8 +241,12 @@ def _prompt(context: CodeeMainContext, request: AgentRequest,
     quotes = [quote for message in _not_received(earlier)
               if (quote := _quote(message))]
     while quotes:
-        prompt = ("Earlier messages of the user in this chat. You did not get "
-                  "them:\n" + "\n\n".join(quotes)
+        # Claude Code does a failed skill command again when the session
+        # continues, if the text does not say that the user does not want it.
+        prompt = ("Earlier messages of the user in this chat. They were "
+                  "stopped or they failed, so the user does not want them now."
+                  " Do not do them, unless the message now asks for it:\n"
+                  + "\n\n".join(quotes)
                   + f"\n\nThe message now:\n{text}")
         if len(prompt.encode()) < MAX_PROMPT_BYTES:
             return prompt
@@ -255,12 +260,32 @@ def _not_received(earlier: list[AgentRequest]) -> list[AgentRequest]:
     for message in reversed(earlier):
         if message.status == SUCCEEDED:
             break
-        if message.started_at and agent_requests.steps(
-                message, _time(message.started_at),
-                _time(message.finished_at)):
+        if _without_result(_ended_steps(message), message):
             break
         found.insert(0, message)
     return found
+
+
+def _is_refused(earlier: list[AgentRequest], session_id: str) -> bool:
+    """Whether the session has only messages that ended with an API error.
+
+    The agent would do them all when it continues, also an old skill command.
+    """
+    messages = [message for message in earlier
+                if message.session_id == session_id]
+    for message in messages:
+        steps = _ended_steps(message)
+        if message.status != FAILED or not steps or _without_result(
+                steps, message):
+            return False
+    return bool(messages)
+
+
+def _ended_steps(message: AgentRequest) -> list[PeepEntry]:
+    if not message.started_at:
+        return []
+    return agent_requests.steps(message, _time(message.started_at),
+                                _time(message.finished_at))
 
 
 def _quote(message: AgentRequest) -> str:
@@ -412,7 +437,7 @@ def _steps(messages: list[AgentRequest]) -> dict[str, list[PeepEntry]]:
     found = {}
     for message, steps in zip(ended, read(last.provider, last.session_id,
                                           times)):
-        found[message.id] = _without_answer(steps, message.response)
+        found[message.id] = _without_result(steps, message)
     if last.status == RUNNING:
         found[last.id] = agent_requests.steps(last, _time(last.started_at))
     return {key: steps[-MAX_STEPS:] for key, steps in found.items()}
@@ -432,11 +457,16 @@ def _read_steps(provider: str, session_id: str,
 _settled_steps = lru_cache(maxsize=100)(_read_steps)
 
 
-def _without_answer(steps: list[PeepEntry], answer: str) -> list[PeepEntry]:
-    """``steps`` without the texts at the end that are the answer itself."""
+def _without_result(steps: list[PeepEntry],
+                    message: AgentRequest) -> list[PeepEntry]:
+    """``steps`` without the texts at the end that are the answer itself.
+
+    Or the error: Claude Code writes an API error as a text of the agent.
+    """
+    result = message.response or message.error
     count = len(steps)
     while count and steps[count - 1].kind == "text" and (
-            steps[count - 1].text.removesuffix(" …") in answer):
+            steps[count - 1].text.removesuffix(" …") in result):
         count -= 1
     return steps[:count]
 
