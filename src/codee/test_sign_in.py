@@ -18,6 +18,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from codee import admin_api, admin_service, sign_in
 from codee.admin_service import AdminService
+from codee.lib import plugins
 from codee.lib.plugins import build_plugins
 from codee_database import ui_sessions
 from codee_files.plugin import FilesPlugin
@@ -216,9 +217,16 @@ class ClosedTest(Case):
                     self.assertEqual(answer.text, sign_in.CLOSED)
 
     def test_the_plugin_is_on_but_did_not_load(self) -> None:
-        self.service.plugins = build_plugins([lambda: McpPlugin])
-        self.assertEqual(self.http.get("/").text, sign_in.NOT_LOADED)
-        self.assertEqual(self.http.get("/").status_code, 503)
+        self.sign_in()
+        # None: Python raises ImportError for this module.
+        with patch.dict("sys.modules", {"codee_microsoft.plugin": None}):
+            self.service.plugins = build_plugins(plugins._built_in_sources())
+        self.assertIn("codee_microsoft", self.service.plugins.errors[0])
+        for path in [*CLOSED, *McpPlugin.PUBLIC_PATHS, "/sign-in", CALLBACK]:
+            with self.subTest(path=path):
+                answer = self.http.get(path, headers=PAGE)
+                self.assertEqual(answer.status_code, 503)
+                self.assertEqual(answer.text, sign_in.NOT_LOADED)
         self.turn("mcp")
         self.assertEqual(self.http.get("/").status_code, 200)
 

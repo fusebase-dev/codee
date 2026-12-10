@@ -63,7 +63,7 @@ class LoadedPlugins:
 # still plugins (a card on the Plugins page, settings, on/off). An old copy
 # installed on its own (codee-teams, codee-voice before they moved here) is
 # left out.
-BUILT_IN_PLUGINS = ("teams", "files", "mcp", "voice", "knowledge")
+BUILT_IN_PLUGINS = ("microsoft", "teams", "files", "mcp", "voice", "knowledge")
 
 
 def _built_in_sources() -> list[PluginSource]:
@@ -73,6 +73,10 @@ def _built_in_sources() -> list[PluginSource]:
         version = metadata.version("codee-agent")
     except metadata.PackageNotFoundError:
         version = ""
+
+    def microsoft():
+        from codee_microsoft.plugin import MicrosoftPlugin
+        return MicrosoftPlugin
 
     def teams():
         from codee_teams.plugin import TeamsPlugin
@@ -95,7 +99,7 @@ def _built_in_sources() -> list[PluginSource]:
         return KnowledgePlugin
 
     return [PluginSource(load, "codee-agent", version)
-            for load in (teams, files, mcp, voice, knowledge)]
+            for load in (microsoft, teams, files, mcp, voice, knowledge)]
 
 
 @lru_cache(maxsize=1)

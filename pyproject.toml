@@ -98,6 +98,7 @@ module-name = [
     "codee_plugin_abstract",
     "codee_tasks_jira",
     "codee_tasks_azure_devops",
+    "codee_microsoft",
     "codee_teams",
     "codee_files",
     "codee_mcp",
