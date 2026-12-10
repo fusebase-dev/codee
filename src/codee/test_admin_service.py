@@ -4542,6 +4542,8 @@ class AdminServicePluginLogTest(unittest.TestCase):
         class Service(AbstractCodeePlugin):
             NAME = "svc"
             LOG_LABEL = "Decision log"
+            DOWNLOAD_LABEL = "Get it"
+            DOWNLOAD_URL = "{ADMIN_URL}/p/svc/it.zip"
 
             def read_log(self, limit):
                 return [LogEntry("2026-11-01T13:30:04+00:00", "skip",
@@ -4562,3 +4564,6 @@ class AdminServicePluginLogTest(unittest.TestCase):
             "2026-11-01 13:30:04 UTC · "))
         self.assertEqual(entries[0]["title"], "a title")
         self.assertEqual(section["log_label"], "Decision log")
+        self.assertEqual(section["download_label"], "Get it")
+        self.assertEqual(section["download_url"],
+                         service.admin_base_url() + "/p/svc/it.zip")

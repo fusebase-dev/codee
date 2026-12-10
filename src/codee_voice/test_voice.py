@@ -99,7 +99,9 @@ class VoiceTest(Case):
     def test_the_card(self) -> None:
         self.assertFalse(self.plugin.ENABLED_BY_DEFAULT)
         self.assertEqual(len(self.plugin.SETTINGS_FIELDS), 5)
-        self.assertIn("{ADMIN_URL}/p/voice/codee-extension.zip",
+        self.assertEqual(self.plugin.DOWNLOAD_LABEL, "Download extension")
+        # The button and the setup steps give the same file.
+        self.assertIn(f"[Download extension]({self.plugin.DOWNLOAD_URL})",
                       self.plugin.describe({}))
 
     def test_no_sign_in_header_is_401_on_every_route(self) -> None:
