@@ -197,6 +197,40 @@ class SettingsFileTest(unittest.TestCase):
             self.assertFalse(settings.claude_code_rotate_keys)
 
 
+class HistoryDaysSettingTest(unittest.TestCase):
+    """How long the executor keeps runs and the saved task history."""
+
+    def _load(self, data: dict) -> Settings:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            (directory / "settings.json").write_text(json.dumps(
+                {"tasks_provider": "jira", **data}))
+            return load_settings(directory)
+
+    def test_a_file_without_the_setting_gives_365(self) -> None:
+        self.assertEqual(self._load({}).history_days, 365)
+
+    def test_a_wrong_value_gives_365_and_a_log_line(self) -> None:
+        for value in (0, 3651, "30", 7.5, True, None):
+            with self.assertLogs("codee_main_context.context", "WARNING"):
+                self.assertEqual(
+                    self._load({"history_days": value}).history_days, 365)
+        # The other settings stay.
+        self.assertEqual(self._load({"history_days": 0,
+                                     "max_parallel_agents": 5}
+                                    ).max_parallel_agents, 5)
+
+    def test_the_setting_survives_a_save_and_load(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            save_settings(directory, Settings(history_days=30,
+                                              max_parallel_agents=5))
+            settings = load_settings(directory)
+
+            self.assertEqual((settings.history_days,
+                              settings.max_parallel_agents), (30, 5))
+
+
 class ClaudeCodeRotationSettingTest(unittest.TestCase):
     """The switch that decides whether Codee writes the credentials file at all."""
 

@@ -1,6 +1,7 @@
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -264,3 +265,141 @@ def test_a_database_of_the_version_before_gets_the_tables(ctx):
     assert [run.id for run in task_history.task_runs(ctx, "DEMO-1")] == [1]
     _run(ctx, minute=3)  # runs_db knows nothing of the new index
     assert [run.id for run in task_history.task_runs(ctx, "DEMO-1")] == [1, 2]
+
+
+# ------------------------------------------------- deletion of old history
+
+
+def _days_ago(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+
+def _old_run(ctx, key="DEMO-1", days=400, trigger_type="issue"):
+    runs_db.record_run("developer", trigger_type, "s", "succeeded",
+                       started_at=_days_ago(days), message=f"/developer {key}",
+                       main_context=ctx)
+
+
+def _run_keys(ctx) -> list[str]:
+    with closing(get_db_connection(ctx)) as conn:
+        return sorted(f"{trigger} {message.split()[1]}" for trigger, message
+                      in conn.execute("SELECT trigger_type, message FROM runs"))
+
+
+def _saved_keys(ctx) -> list[str]:
+    with closing(get_db_connection(ctx)) as conn:
+        return sorted(key for (key,) in conn.execute(
+            "SELECT key FROM task_history"))
+
+
+def _delete_all(ctx, days=365) -> None:
+    while task_history.delete_old(ctx, days):
+        pass
+
+
+def test_an_old_story_goes_with_its_subtasks_and_all_runs(ctx):
+    _save(ctx, _task("DEMO-1", updated=_days_ago(400)),
+          _task("DEMO-2", "DEMO-1", updated=_days_ago(500)))
+    _old_run(ctx, "DEMO-1", 400)
+    _old_run(ctx, "DEMO-2", 600)
+    _save(ctx, _task("DEMO-3", updated=_days_ago(1)))
+    # An old run of a task that stays, and old runs of no task.
+    _old_run(ctx, "DEMO-3", 400)
+    _old_run(ctx, "cron", 400, trigger_type="cron")
+    _old_run(ctx, "cron", 1, trigger_type="cron")
+    _old_run(ctx, "DEMO-4", 400)
+
+    # The question gives the numbers of the rows that go.
+    assert task_history.old_history(ctx, 365) == (4, 2)
+    _delete_all(ctx)
+
+    assert _saved_keys(ctx) == ["DEMO-3"]
+    assert _rows(ctx)["task_moves"][0][0] == "DEMO-3"
+    assert _run_keys(ctx) == ["cron cron", "issue DEMO-3"]
+    # Nothing comes back by itself.
+    assert task_history.unsaved_tasks(ctx) == []
+    assert task_history.old_history(ctx, 365) == (0, 0)
+    assert runs_db.counts(ctx)["total"] == 6
+
+
+def test_an_old_story_with_one_new_comment_stays_complete(ctx):
+    _save(ctx, _task("DEMO-1", updated=_days_ago(400)),
+          _task("DEMO-2", "DEMO-1", updated=_days_ago(2)))
+    _old_run(ctx, "DEMO-1", 400)
+
+    assert task_history.old_history(ctx, 365) == (0, 0)
+    _delete_all(ctx)
+
+    assert _saved_keys(ctx) == ["DEMO-1", "DEMO-2"]
+    assert _run_keys(ctx) == ["issue DEMO-1"]
+
+
+def test_a_new_run_keeps_an_old_history(ctx):
+    _save(ctx, _task("DEMO-1", updated=_days_ago(400)))
+    _old_run(ctx, "DEMO-1", 400)
+    _old_run(ctx, "DEMO-1", 3)
+
+    _delete_all(ctx)
+
+    assert _saved_keys(ctx) == ["DEMO-1"]
+    assert _run_keys(ctx) == ["issue DEMO-1", "issue DEMO-1"]
+
+
+def test_a_run_in_progress_keeps_an_old_history(ctx):
+    _save(ctx, _task("DEMO-1", updated=_days_ago(400)),
+          _task("DEMO-2", "DEMO-1", updated=_days_ago(400)))
+    runs_db.start_job("s", "/developer DEMO-2", main_context=ctx)
+
+    assert task_history.old_history(ctx, 365) == (0, 0)
+
+
+def test_a_subtask_keeps_the_runs_of_its_unsaved_parent(ctx):
+    # Codee works on a subtask in the runs of its story.
+    _save(ctx, _task("DEMO-2", "DEMO-1", updated=_days_ago(2)))
+    _old_run(ctx, "DEMO-1", 400)
+
+    _delete_all(ctx)
+
+    assert _run_keys(ctx) == ["issue DEMO-1"]
+
+
+def test_a_task_that_the_provider_does_not_have_goes_with_its_runs(ctx):
+    task_history.save(ctx, "DEMO-1", [], [])
+    _old_run(ctx, "DEMO-1", 400)
+
+    _delete_all(ctx)
+
+    assert _saved_keys(ctx) == []
+    assert _run_keys(ctx) == []
+
+
+def test_each_group_goes_in_one_transaction(ctx, monkeypatch):
+    monkeypatch.setattr(task_history, "DELETE_BATCH", 3)
+    for n in range(1, 6):
+        _save(ctx, _task(f"DEMO-{n}", updated=_days_ago(400 + n)))
+        _old_run(ctx, f"DEMO-{n}", 400 + n)
+        _old_run(ctx, f"DEMO-{n}", 400 + n)
+
+    assert task_history.delete_old(ctx, 365)
+
+    # The oldest first, and only complete groups: here one in each step.
+    assert _saved_keys(ctx) == ["DEMO-1", "DEMO-2", "DEMO-3", "DEMO-4"]
+    assert _run_keys(ctx) == [f"issue DEMO-{n}" for n in (1, 1, 2, 2, 3, 3, 4, 4)]
+    monkeypatch.setattr(task_history, "DELETE_BATCH", 4)
+    assert task_history.delete_old(ctx, 365)
+    assert _saved_keys(ctx) == ["DEMO-1", "DEMO-2"]
+    _delete_all(ctx)
+    assert _saved_keys(ctx) == []
+    assert _run_keys(ctx) == []
+
+
+def test_runs_of_no_task_go_in_groups(ctx, monkeypatch):
+    monkeypatch.setattr(task_history, "DELETE_BATCH", 2)
+    for _ in range(3):
+        _old_run(ctx, "cron", 400, trigger_type="cron")
+
+    assert task_history.delete_old(ctx, 365)
+    assert len(_run_keys(ctx)) == 1
+    assert task_history.delete_old(ctx, 365)
+    assert not task_history.delete_old(ctx, 365)
+    assert _run_keys(ctx) == []

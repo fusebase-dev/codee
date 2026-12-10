@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import reflex as rx
@@ -17,7 +18,7 @@ from codee.task_history_ui import (
     runs_url, task_history_view)
 from codee.workflow_graph import workflow_graph
 from codee_main_context.context import (
-    DEFAULT_ISSUE_TYPES, TasksProvider, credential_field)
+    DEFAULT_ISSUE_TYPES, HISTORY_DAYS_MAX, TasksProvider, credential_field)
 from codee_plugin_abstract.plugin import (
     FieldOption, format_field_options, parse_field_options)
 
@@ -724,6 +725,9 @@ class AdminState(rx.State):
     coding_agent: str = "claude_code"
     github_copilot_prompt_prefix: str = ""
     max_parallel_agents: str = "3"
+    history_days: str = "365"
+    # The question before a shorter period deletes something, empty if closed.
+    history_question: str = ""
     agent_test_open: bool = False
     agent_test_input: str = ""
     agent_test_session_id: str = ""
@@ -1819,6 +1823,7 @@ class AdminState(rx.State):
         self.coding_agent = settings.coding_agent.value
         self.github_copilot_prompt_prefix = settings.github_copilot_prompt_prefix
         self.max_parallel_agents = str(settings.max_parallel_agents)
+        self.history_days = str(settings.history_days)
         self.claude_code_rotate_keys = settings.claude_code_rotate_keys
         self._cancel_claude_code_sign_in()
         self.load_claude_code_accounts()
@@ -2156,6 +2161,13 @@ class AdminState(rx.State):
     def set_max_parallel_agents(self, value: str) -> None:
         self.max_parallel_agents = value
 
+    def set_history_days(self, value: str) -> None:
+        self.history_days = value
+
+    def set_history_question_open(self, open_: bool) -> None:
+        if not open_:
+            self.history_question = ""
+
     def set_claude_code_rotate_keys(self, value: bool) -> None:
         self.claude_code_rotate_keys = value
 
@@ -2466,8 +2478,11 @@ class AdminState(rx.State):
             return self.jira_task_filter
         return self.azure_task_filter
 
-    def _persist_settings(self) -> str:
-        """Write the settings to disk. Returns an error message, or '' when saved."""
+    def _persist_settings(self, history_days: int | None = None) -> str:
+        """Write the settings to disk. Returns an error message, or '' when saved.
+
+        ``history_days`` is ``None`` to keep the saved period.
+        """
         try:
             parallel_agents = int(self.max_parallel_agents)
         except ValueError:
@@ -2496,6 +2511,7 @@ class AdminState(rx.State):
             self._task_filter(),
             self.claude_code_rotate_keys,
             self.github_copilot_prompt_prefix,
+            history_days,
         )
         # Saving is what picks the first account when rotation has just been
         # switched on, so the badge has to be redrawn from what that decided.
@@ -2503,8 +2519,33 @@ class AdminState(rx.State):
         return ""
 
     def save_settings(self) -> Any:
-        error = self._persist_settings()
+        days = self._history_days()
+        if days is None:
+            return rx.toast.error(
+                f"Enter a whole number from 1 to {HISTORY_DAYS_MAX}.")
+        if days < SERVICE.load_settings().history_days:
+            runs, tasks = SERVICE.old_history(days)
+            if runs or tasks:
+                cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+                self.history_question = (
+                    f"Codee will delete {_count(runs, 'run')} and the history "
+                    f"of {_count(tasks, 'task')} that are older than "
+                    f"{cutoff.day} {cutoff:%b %Y}.")
+                return None
+        return self.save_settings_and_delete()
+
+    def save_settings_and_delete(self) -> Any:
+        """Save, also a shorter period. The executor then deletes the older rows."""
+        self.history_question = ""
+        error = self._persist_settings(self._history_days())
         return rx.toast.error(error) if error else rx.toast.success("Settings saved")
+
+    def _history_days(self) -> int | None:
+        try:
+            days = int(self.history_days.strip())
+        except ValueError:
+            return None
+        return days if 1 <= days <= HISTORY_DAYS_MAX else None
 
     def open_agent_test(self) -> Any:
         self.agent_test_input = ""
@@ -2942,6 +2983,46 @@ def active_job_row(job: ActiveJob) -> rx.Component:
         border_radius="4px",
         width="100%",
     )
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number:,} {noun}" + ("" if number == 1 else "s")
+
+
+def history_settings() -> rx.Component:
+    """Settings, Advanced: how long the history stays, and its question."""
+    provider = AdminState.mcp_provider_label
+    return rx.box(
+        rx.heading("Advanced", size="4", margin_bottom="1rem"),
+        field("Keep history for",
+              rx.hstack(
+                  rx.input(value=AdminState.history_days,
+                           on_change=AdminState.set_history_days,
+                           type="number", min=1, max=HISTORY_DAYS_MAX,
+                           step=1, width="7rem"),
+                  rx.text("days"),
+                  align="center", spacing="2"),
+              rx.text("Once a day Codee deletes older runs and the history of "
+                      "tasks with no moves in this time. ", provider,
+                      " is not changed.", color=MUTED, font_size="0.82rem")),
+        rx.alert_dialog.root(
+            rx.alert_dialog.content(
+                rx.alert_dialog.title("Delete older history?"),
+                rx.alert_dialog.description(AdminState.history_question),
+                rx.text("You cannot undo this. ", provider, " is not changed.",
+                        color=MUTED, font_size="0.85rem", margin_top="0.75rem"),
+                rx.hstack(
+                    rx.alert_dialog.cancel(rx.button(
+                        "Cancel", variant="soft", color_scheme="gray")),
+                    rx.alert_dialog.action(rx.button(
+                        "Save and delete", color_scheme="red",
+                        on_click=AdminState.save_settings_and_delete)),
+                    spacing="3", justify="end", margin_top="1.25rem",
+                    width="100%"),
+                max_width="27rem"),
+            open=AdminState.history_question != "",
+            on_open_change=AdminState.set_history_question_open),
+        padding="1.25rem", background=SURFACE, border=BORDER, width="100%")
 
 
 def kill_job_dialog() -> rx.Component:
@@ -5465,6 +5546,7 @@ def settings_page() -> rx.Component:
             rx.box(tasks_mcp_setup(), margin_top="1.25rem"),
             rx.box(tasks_verification(), margin_top="1.25rem"),
             padding="1.25rem", background=SURFACE, border=BORDER, width="100%"),
+        history_settings(),
         rx.button(rx.icon("save", size=16), "Save settings",
                   on_click=AdminState.save_settings),
         agent_test_dialog(),

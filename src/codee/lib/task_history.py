@@ -11,6 +11,7 @@ import sqlite3
 from collections.abc import Collection, Iterable
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 from codee_database.database import get_db_connection
 from codee_main_context.context import CodeeMainContext
@@ -292,6 +293,102 @@ def read_step(context: CodeeMainContext, key: str, comment_ids: Collection[str],
             " ORDER BY started_at, id", (*run_ids,)).fetchall()
     return StepDetails(comments=[_comment(*c) for c in comments],
                        runs=[dict(run) for run in runs])
+
+
+# About so many rows in one transaction of the deletion.
+DELETE_BATCH = 1000
+
+
+def old_history(context: CodeeMainContext, days: int) -> tuple[int, int]:
+    """How many runs and saved tasks ``delete_old`` deletes for this period."""
+    init(context)
+    with closing(get_db_connection(context)) as conn:
+        groups, cutoff = _old_groups(conn, days)
+        other_runs = conn.execute(
+            "SELECT COUNT(*) FROM runs WHERE trigger_type <> 'issue'"
+            " AND started_at < ?", (cutoff,)).fetchone()[0]
+    return (sum(group.runs for group in groups) + other_runs,
+            sum(len(group.tasks) for group in groups))
+
+
+def delete_old(context: CodeeMainContext, days: int) -> bool:
+    """Delete one group of old rows. False when nothing older is left.
+
+    The history of a story goes with its subtasks and with all their runs, in
+    one transaction. So a path is complete or gone, and a task with no saved
+    history has no runs that could save it again. A run that belongs to no
+    task goes when it is older than the period.
+    """
+    init(context)
+    with closing(get_db_connection(context)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        groups, cutoff = _old_groups(conn, days)
+        tasks: list[str] = []
+        run_keys: list[str] = []
+        rows = 0
+        for group in groups:
+            if rows >= DELETE_BATCH:
+                break
+            tasks += group.tasks
+            run_keys += group.run_keys
+            rows += group.runs + len(group.tasks)
+        for key in tasks:
+            _delete(conn, key)
+        conn.execute(
+            "DELETE FROM runs WHERE trigger_type = 'issue'"
+            f" AND {_RUN_TASK} IN ({_marks(run_keys)})", run_keys)
+        if groups:
+            return True
+        return conn.execute(
+            "DELETE FROM runs WHERE id IN (SELECT id FROM runs"
+            " WHERE trigger_type <> 'issue' AND started_at < ? LIMIT ?)",
+            (cutoff, DELETE_BATCH)).rowcount > 0
+
+
+@dataclass
+class _Group:
+    """A saved task with its saved subtasks, or the key of runs with no history."""
+
+    tasks: list[str]
+    run_keys: list[str]
+    runs: int
+
+
+def _old_groups(conn: sqlite3.Connection,
+                days: int) -> tuple[list[_Group], str]:
+    """Groups with no change and no run in the period, oldest first."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    saved = {key: (parent_key, updated) for key, parent_key, updated
+             in conn.execute("SELECT key, parent_key, updated FROM task_history")}
+    runs = {key: (count, last) for key, count, last in conn.execute(
+        f"SELECT {_RUN_TASK}, COUNT(*), MAX(started_at) FROM runs"
+        " WHERE trigger_type = 'issue' GROUP BY 1")}
+
+    def group_of(key: str) -> str:
+        parent_key = saved[key][0] if key in saved else ""
+        return parent_key if parent_key in saved else key
+
+    groups: dict[str, _Group] = {}
+    newest: dict[str, str] = {}
+    for key in saved.keys() | runs.keys():
+        root = group_of(key)
+        group = groups.setdefault(root, _Group([], [], 0))
+        count, last = runs.get(key, (0, ""))
+        if key in saved:
+            group.tasks.append(key)
+        if count:
+            group.run_keys.append(key)
+            group.runs += count
+        newest[root] = max(newest.get(root, ""), saved.get(key, ("", ""))[1],
+                           last)
+    stay = {root for root, time in newest.items() if time >= cutoff}
+    stay |= {group_of(key) for (key,) in conn.execute(
+        f"SELECT {_RUN_TASK} FROM active_jobs WHERE message LIKE '/% %'")}
+    # A subtask with no saved parent shows the runs of the parent too.
+    stay |= {parent_key for key, (parent_key, _) in saved.items()
+             if group_of(key) in stay}
+    old = sorted((newest[root], root) for root in groups if root not in stay)
+    return [groups[root] for _, root in old], cutoff
 
 
 def _marks(values: Collection) -> str:

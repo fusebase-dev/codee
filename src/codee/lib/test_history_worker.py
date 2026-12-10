@@ -2,6 +2,7 @@ import logging
 import sqlite3
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -414,3 +415,41 @@ def test_the_thread_saves_at_once_and_goes_on_after_an_error(
     assert time.monotonic() - started < 10
     assert "next try in 60s: no answer" in caplog.text
     assert "Task history failed: not known" in caplog.text
+
+
+def _old_run(ctx, key: str, days: int = 400) -> None:
+    started = datetime.now(timezone.utc) - timedelta(days=days)
+    runs_db.record_run("developer", "issue", "s", "succeeded",
+                       started_at=started.isoformat(),
+                       message=f"/developer {key}", main_context=ctx)
+
+
+def test_old_runs_go_before_the_search_for_older_tasks(ctx, provider, worker):
+    provider.tasks = {"DEMO-1": ("", _at(1)), "DEMO-2": ("", _at(2))}
+    _old_run(ctx, "DEMO-1")
+    _old_run(ctx, "DEMO-2", days=3)
+
+    _work(worker)
+
+    # DEMO-1 is older than the period, so Codee does not ask for it.
+    assert provider.calls == ["check", "DEMO-2"]
+    assert task_history.unsaved_tasks(ctx) == []
+
+
+def test_the_deletion_is_once_a_day_or_after_a_new_period(
+        ctx, provider, worker, monkeypatch):
+    calls = []
+    monkeypatch.setattr(task_history, "delete_old",
+                        lambda context, days: calls.append(days) and False)
+    _work(worker)
+    _work(worker)
+    assert calls == [365]
+
+    # A new period works with no restart.
+    ctx.settings.history_days = 30
+    _work(worker)
+    assert calls == [365, 30]
+
+    worker._next_cleanup = 0.0
+    _work(worker)
+    assert calls == [365, 30, 30]

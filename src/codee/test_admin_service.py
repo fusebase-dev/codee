@@ -287,6 +287,18 @@ class AdminServiceWorkItemsTest(unittest.TestCase):
             self.assertEqual(stored["azure_devops"],
                              {"story": ["User Story"], "task": ["Task", "Bug"]})
 
+    def test_saving_without_a_period_keeps_the_saved_one(self) -> None:
+        # The setup wizard and the Azure DevOps sign-in do not ask for it.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            service = self._service(directory)
+
+            service.save_settings("jira", "claude_code", 3, {},
+                                  history_days=30)
+            service.save_settings("jira", "claude_code", 3, {})
+
+            self.assertEqual(load_settings(directory).history_days, 30)
+
     def test_saving_keeps_the_other_provider_s_task_filter(self) -> None:
         # A JQL clause means nothing to Azure DevOps, so each provider keeps
         # its own and switching between them loses neither.

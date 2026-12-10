@@ -177,7 +177,10 @@ def counts(main_context: CodeeMainContext) -> dict:
         init(main_context)
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
         with get_db_connection(main_context) as conn:
-            total = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+            # All runs since the start, also those that the cleanup deleted.
+            row = conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'runs'").fetchone()
+            total = row[0] if row else 0
             last_24h = conn.execute(
                 "SELECT COUNT(*) FROM runs WHERE started_at > ?", (cutoff,)
             ).fetchone()[0]

@@ -6,7 +6,8 @@ saves one task at a time and sends one request at a time. The order:
 1. tasks from runs: an agent took the task, or it stopped
 2. each minute, the tasks that changed in the provider since the last check
 3. tasks from runs that the provider could not give before
-4. older tasks that have runs but no saved history, one by one
+4. at the start, once a day and after a new period: delete old history and runs
+5. older tasks that have runs but no saved history, one by one
 """
 import sqlite3
 import threading
@@ -25,6 +26,9 @@ from codee.lib import task_history
 log = get_logger(__name__)
 
 CHECK_SECONDS = 60
+CLEANUP_SECONDS = 24 * 60 * 60
+# Between two groups of the deletion, so that agents and the page can write.
+CLEANUP_PAUSE = 0.2
 # After so many provider errors for one task, the error belongs to the task.
 # Without a limit, one task that the provider never gives stops all others.
 MAX_TRIES = 10
@@ -53,6 +57,9 @@ class HistoryWorker:
         # The changes of failed tasks that the last check already tried. The
         # provider gives a change more than once, because checks overlap.
         self._tried_changes: set[ChangedTask] = set()
+        # The period of the last complete deletion, and when the next one is.
+        self._cleanup_days = 0
+        self._next_cleanup = 0.0
 
     def start(self) -> None:
         threading.Thread(target=self._run_forever, name="task-history",
@@ -96,10 +103,25 @@ class HistoryWorker:
             return True
         if self._save_from_runs(provider, again=True):
             return True
+        if self._cleanup():
+            return True
         for key in task_history.unsaved_tasks(self.context):
             if key not in self._failed:
                 self._save(provider, key)
                 return True
+        return False
+
+    def _cleanup(self) -> bool:
+        """Delete one group of old rows. False when nothing is to delete now."""
+        days = self.context.settings.history_days
+        if (days == self._cleanup_days
+                and time.monotonic() < self._next_cleanup):
+            return False
+        if task_history.delete_old(self.context, days):
+            time.sleep(CLEANUP_PAUSE)
+            return True
+        self._cleanup_days = days
+        self._next_cleanup = time.monotonic() + CLEANUP_SECONDS
         return False
 
     def _save_from_runs(self, provider: AbstractTasksProvider,

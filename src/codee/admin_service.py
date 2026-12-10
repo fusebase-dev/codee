@@ -2474,6 +2474,10 @@ class AdminService:
         self.context.settings = load_settings(self.data_dir)
         return self.context.settings
 
+    def old_history(self, days: int) -> tuple[int, int]:
+        """How many runs and saved tasks a period of ``days`` deletes."""
+        return task_history.old_history(self.context, days)
+
     def issue_types(self) -> tuple[str, ...]:
         """The Codee work items skills may trigger on, per the saved settings.
 
@@ -2532,6 +2536,7 @@ class AdminService:
         task_filter: str = "",
         claude_code_rotate_keys: bool = False,
         github_copilot_prompt_prefix: str | None = None,
+        history_days: int | None = None,
     ) -> None:
         current = self.context.settings
         all_credentials = dict(current.credentials)
@@ -2571,6 +2576,8 @@ class AdminService:
             enabled_plugins=current.enabled_plugins,
             # Edited on the Workflow page, likewise.
             workflow_models=current.workflow_models,
+            history_days=(current.history_days if history_days is None
+                          else history_days),
         )
         save_settings(self.data_dir, self.context.settings)
         self._reconcile_claude_code_account()

@@ -305,7 +305,8 @@ def test_the_subtasks_of_a_story(service) -> None:
 def test_a_task_that_is_not_saved(service) -> None:
     def found(key: str) -> str:
         view = _read(key)
-        assert view == {"key": key, "found": view["found"], "provider": "Jira"}
+        assert view == {"key": key, "found": view["found"], "provider": "Jira",
+                        "history_days": 365}
         return view["found"]
 
     assert found("<b>") == found("DEMO-1") == "nothing"

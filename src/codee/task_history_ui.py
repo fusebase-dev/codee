@@ -41,7 +41,6 @@ ROWS_ON_SCREEN = 8
 MANY_RUNS = 10
 # The executor checks each minute. After this time, the check does not work.
 CHECK_IS_OLD = timedelta(minutes=5)
-HISTORY_DAYS = 365
 
 SCRIPT = rx.asset("codee_task_history.js", shared=True)
 STYLES = rx.asset("codee_task_history.css", shared=True)
@@ -206,6 +205,8 @@ class TaskHistoryState(rx.State):
     # tasks provider does not have the task, and there is no copy.
     found: Literal["path", "not_saved", "not_in_provider", "nothing"] = "nothing"
     provider: str = ""
+    # The period of the settings, for the text of a deleted history.
+    history_days: int = 365
     url: str = ""
     # When the executor last looked for changes, empty if it never did.
     checked_at: str = ""
@@ -324,7 +325,8 @@ class _Reader:
                 found = "not_saved"
             else:
                 found = "nothing"
-            return view | {"found": found, "provider": _provider()}
+            return view | {"found": found, "provider": _provider(),
+                           "history_days": _service.load_settings().history_days}
         view |= {"found": "path", **_check(now)}
         # The times on the page are in minutes.
         if (saved == self._saved
@@ -1018,7 +1020,8 @@ def _no_history() -> rx.Component:
                 rx.fragment(
                     rx.cond(key != "", rx.el.p(
                         "Codee did not work on this task, or the history is "
-                        f"older than {HISTORY_DAYS} days and Codee deleted it.")),
+                        f"older than {TaskHistoryState.history_days} days and "
+                        "Codee deleted it.")),
                     rx.el.p("Check the task key, or find the task in the list "
                             "of runs."))),
             rx.link(rx.icon("search", size=15), "Find it in Runs",
