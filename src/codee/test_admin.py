@@ -3,9 +3,12 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
 from codee.admin import (EFFORT_DEFAULT, AdminState, ModelOption, PeepStep,
                          _context_summary, _highlight_parts, _run_preview,
-                         running_panel)
+                         app, running_panel)
 
 
 def test_pause_with_running_agents_explains_they_will_finish() -> None:
@@ -422,3 +425,26 @@ def test_the_workflow_model_is_shown_by_name_when_the_catalog_has_it() -> None:
     assert label("") == "Best available"
     assert label("claude-haiku-4-5") == "Claude Haiku 4.5"
     assert label("claude-next") == "claude-next"
+
+
+def test_only_own_pages_open_a_live_connection() -> None:
+    """Through the real app: a new Reflex version can ignore the setting."""
+    client = TestClient(app._api)
+
+    def connects(origin: str) -> bool:
+        try:
+            with client.websocket_connect(
+                    "/_event/?EIO=4&transport=websocket",
+                    headers={"Origin": origin,
+                             "Upgrade": "websocket"}) as connection:
+                return connection.receive_text().startswith("0{")
+        except WebSocketDisconnect:
+            return False
+
+    with patch.dict("os.environ",
+                    CODEE_ADMIN_BASE_URL="https://codee.example.com"):
+        assert connects("http://testserver")
+        assert connects("https://codee.example.com")
+        assert not connects("https://evil.example")
+        assert not connects("http://testserver:3000")
+        assert not connects("null")

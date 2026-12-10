@@ -50,6 +50,7 @@ from codee.lib.trigger_issue_skills import (
     issue_skill_conflicts,
     issue_statuses,
 )
+from codee.lib.web_access import public_base_url
 from codee.tasks_providers import TASKS_PROVIDERS, build_tasks_provider
 from codee_main_context.context import (
     CodeeMainContext,
@@ -249,16 +250,6 @@ MCP_CHECK_SUMMARY = "Codee MCP connection check"
 # The OAuth redirect URI is built from it, and Entra ID matches redirect URIs
 # exactly — including the port — so both have to agree on one value.
 DEFAULT_ADMIN_PORT = 8501
-
-
-def public_base_url() -> str:
-    """Public origin the admin UI is reached on, or "" when it is localhost.
-
-    Set ``CODEE_ADMIN_BASE_URL`` when the UI sits behind a reverse proxy on a
-    custom domain. Both the launcher and the OAuth redirect URI read it from
-    here, so a single value covers the whole deployment.
-    """
-    return os.environ.get("CODEE_ADMIN_BASE_URL", "").strip().rstrip("/")
 
 
 def _check(name: str, ok: bool, message: str) -> dict[str, Any]:

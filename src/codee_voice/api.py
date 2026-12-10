@@ -17,7 +17,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
-from codee.lib import agent_requests
+from codee.lib import agent_requests, web_access
 from codee.lib.runtime_control import is_paused
 from codee_main_context.context import load_settings, skills_dir
 from codee_plugin_abstract.plugin import PluginHost
@@ -28,9 +28,7 @@ from codee_voice.store import Store
 
 PREFIX = "/voice/api"
 SOURCE = "voice"
-USER_HEADER = "X-Forwarded-Email"
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
-LOCAL_USER = "local"
 MAX_TEXT = 8000
 _LINK = re.compile(r"[A-Za-z0-9_-]{16,64}")
 # The long poll answers before oauth2-proxy stops a request (30 seconds).
@@ -70,10 +68,10 @@ def _error(status: int, message: str) -> JSONResponse:
 
 def signed_in_user(request: Request, host: PluginHost) -> str:
     """The sign-in proxy's user, as the MCP plugin finds it."""
-    if name := request.headers.get(USER_HEADER, "").strip().lower():
+    if name := web_access.signed_in_user(request.headers):
         return name
     if urlsplit(host.base_url()).hostname in LOOPBACK:
-        return LOCAL_USER
+        return web_access.LOCAL_USER
     raise Refused(401, "Sign in to Codee")
 
 

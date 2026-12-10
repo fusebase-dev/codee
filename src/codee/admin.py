@@ -12,6 +12,7 @@ from codee.admin_api import api_app
 from codee.admin_service import (
     AGENTS_FILE, TASKS_CHECKS, WORKFLOW_HIGHLIGHT_GROUPS, AdminService,
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
+from codee.lib.web_access import is_own_origin
 from codee.workflow_graph import workflow_graph
 from codee_main_context.context import (
     DEFAULT_ISSUE_TYPES, TasksProvider, credential_field)
@@ -5688,6 +5689,9 @@ app = rx.App(
     # mounts itself underneath, so every other path still reaches the pages.
     api_transformer=api_app,
 )
+# By default, Reflex accepts a live connection from each web site.
+app.sio.eio.cors_allowed_origins = (
+    lambda origin, environ: is_own_origin(origin, environ.get("HTTP_HOST", "")))
 app.add_page(dashboard_page, route="/", title="Dashboard | Codee",
              on_load=[AdminState.load_dashboard_page,
                       AdminState.load_skill_conflicts])

@@ -28,7 +28,9 @@ class AdminCliTest(unittest.TestCase):
                     patch("codee.admin_cli.data_dir",
                           return_value=root / ".codee"),
                     patch("reflex.reflex.cli") as reflex_cli,
-                    patch.dict(os.environ, {"CODEE_ADMIN_BASE_URL": ""}),
+                    patch.dict(os.environ, {
+                        "CODEE_ADMIN_BASE_URL": "",
+                        "REFLEX_CORS_ALLOWED_ORIGINS": ""}),
                     patch.object(
                         sys, "argv", ["codee-admin", "--port", "8502"]),
                 ):
@@ -36,6 +38,7 @@ class AdminCliTest(unittest.TestCase):
                     launched_argv = sys.argv.copy()
                     project_root_value = os.environ["CODEE_PROJECT_ROOT"]
                     api_url = os.environ["REFLEX_API_URL"]
+                    readers = os.environ["REFLEX_CORS_ALLOWED_ORIGINS"]
 
                 reflex_cli.assert_called_once_with()
                 self.assertEqual(
@@ -55,6 +58,7 @@ class AdminCliTest(unittest.TestCase):
                 self.assertEqual(
                     Path(project_root_value).resolve(), root.resolve())
                 self.assertEqual(api_url, "http://localhost:8502")
+                self.assertEqual(readers, "http://localhost:8502")
             finally:
                 os.chdir(original_directory)
 
@@ -71,15 +75,18 @@ class AdminCliTest(unittest.TestCase):
                     patch("reflex.reflex.cli"),
                     patch.dict(
                         os.environ,
-                        {"CODEE_ADMIN_BASE_URL": "https://codee.example.com/"}),
+                        {"CODEE_ADMIN_BASE_URL": "https://codee.example.com/",
+                         "REFLEX_CORS_ALLOWED_ORIGINS": ""}),
                     patch.object(
                         sys, "argv", ["codee-admin", "--port", "8502"]),
                 ):
                     self.assertEqual(main(), 0)
                     launched_argv = sys.argv.copy()
                     api_url = os.environ["REFLEX_API_URL"]
+                    readers = os.environ["REFLEX_CORS_ALLOWED_ORIGINS"]
 
                 self.assertEqual(api_url, "https://codee.example.com")
+                self.assertEqual(readers, "https://codee.example.com")
                 # The bind port stays local; only the advertised origin moves.
                 self.assertEqual(launched_argv[-2:], ["--frontend-port", "8502"])
             finally:
