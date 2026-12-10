@@ -1,4 +1,4 @@
-"""Connect Codee's coding agents to the FuseBase knowledge-base MCP."""
+"""Connect Codee's coding agents to the team knowledge-base MCP."""
 import json
 from pathlib import Path
 
@@ -30,7 +30,7 @@ class KnowledgePlugin(AbstractCodeePlugin):
     ]
     ACTIONS = [PluginAction("test", "Test connection")]
     DESCRIPTION = """\
-Distilled FuseBase team knowledge: short reviewed rules (atoms) and procedures
+Distilled team knowledge: short reviewed rules (atoms) and procedures
 (skills). While this plugin is on and a token is saved, Codee writes an HTTP
 MCP server named `knowledge` into `.mcp.json`. The skill **knowledge-base**
 tells the agent to search it before investigating from scratch.
