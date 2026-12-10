@@ -12,6 +12,7 @@ from codee.admin_api import api_app
 from codee.admin_service import (
     AGENTS_FILE, TASKS_CHECKS, WORKFLOW_HIGHLIGHT_GROUPS, AdminService,
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
+from codee.chat_ui import CHAT_ROUTE, ChatState, chat_view
 from codee.lib.web_access import is_own_origin
 from codee.workflow_graph import workflow_graph
 from codee_main_context.context import (
@@ -2659,7 +2660,22 @@ def footer() -> rx.Component:
     )
 
 
-def shell(content: rx.Component) -> rx.Component:
+def shell(content: rx.Component, full_height: bool = False) -> rx.Component:
+    """The menu and the page next to it.
+
+    ``full_height`` is for a page that scrolls inside itself: it has the height
+    of the window and no footer.
+    """
+    if full_height:
+        # On a small screen the menu is the first row. In a very low window the
+        # page keeps a usable height, and the window scrolls.
+        size = {"height": "100dvh", "rows": rx.breakpoints(
+            initial="auto minmax(20rem, 1fr)", lg="minmax(20rem, 1fr)")}
+        body = [rx.box(content, flex="1", width="100%", min_height="0",
+                       display="flex")]
+    else:
+        size = {"min_height": "100vh"}
+        body = [rx.box(content, flex="1", width="100%"), footer()]
     return rx.box(
         rx.grid(
             rx.box(
@@ -2738,13 +2754,13 @@ def shell(content: rx.Component) -> rx.Component:
                 background=NAV_BACKGROUND,
                 min_height=rx.breakpoints(initial="auto", lg="100vh"),
             ),
-            rx.box(rx.box(content, flex="1", width="100%"), footer(),
+            rx.box(*body,
                    padding=rx.breakpoints(
                        initial="1.25rem", md="2rem", xl="3rem"),
                    display="flex", flex_direction="column", gap="3rem",
                    min_width="0", max_width="1440px", width="100%"),
             columns=rx.breakpoints(initial="1fr", lg="230px minmax(0, 1fr)"),
-            min_height="100vh",
+            **size,
         ),
         background=PAGE_BACKGROUND,
         color=TEXT,
@@ -2764,6 +2780,7 @@ def shell(content: rx.Component) -> rx.Component:
             "--codee-active": rx.color_mode_cond("#e0eafb", "#272824"),
             "--codee-grid": rx.color_mode_cond("#e2e7f1", "#262724"),
             "--codee-subtle-icon": rx.color_mode_cond("#8e99b0", "#6c6e67"),
+            "--codee-error": rx.color_mode_cond("#b42318", "#ff9592"),
             "--codee-warning-background": rx.color_mode_cond("#fff5ed", "#33200f"),
             "--codee-warning-border": rx.color_mode_cond("#e26128", "#f5854a"),
             # Yellow marks the statuses waiting on a person rather than on
@@ -3338,6 +3355,10 @@ def dashboard_page() -> rx.Component:
             padding="1.25rem", background=SURFACE, border=BORDER, width="100%"),
         spacing="5", align="start", width="100%",
     ))
+
+
+def chat_page() -> rx.Component:
+    return shell(chat_view(), full_height=True)
 
 
 def skill_card(skill: SkillSummary) -> rx.Component:
@@ -5695,6 +5716,8 @@ app.sio.eio.cors_allowed_origins = (
 app.add_page(dashboard_page, route="/", title="Dashboard | Codee",
              on_load=[AdminState.load_dashboard_page,
                       AdminState.load_skill_conflicts])
+app.add_page(chat_page, route=CHAT_ROUTE, title="Chat | Codee",
+             on_load=[ChatState.follow, AdminState.load_skill_conflicts])
 app.add_page(skills_page, route="/skills", title="Skills | Codee",
              on_load=[AdminState.load_skills, AdminState.load_agent_models])
 app.add_page(plugins_page, route="/plugins", title="Plugins | Codee",

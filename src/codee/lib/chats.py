@@ -43,6 +43,7 @@ PAUSED = ("Codee is paused, so it does not answer now. Unpause also starts "
 STILL_OPEN = "Codee still answers the previous message."
 TOO_LONG = "The message is too long. Attach the text as a file."
 NO_SESSION = "Codee does not remember this chat any more."
+FORGOTTEN = f"{NO_SESSION} You can still read it."
 
 _SKILL_COMMAND = re.compile(r"/([\w-][\w.-]*)(?:\s+(.*))?", re.DOTALL)
 
@@ -135,18 +136,27 @@ def get_chat(context: CodeeMainContext, user: str,
     if not messages:
         return None
     first, last = messages[0], messages[-1]
+    has_session = _has_session(last.provider, last.session_id)
     read_only = ""
     if user != first.owner:
         read_only = "other_owner"
-    elif _is_forgotten(messages):
+    elif _has_answer(messages) and not has_session:
         read_only = "no_session"
     steps = _steps(messages)
     return {
         "id": chat_id, "title": _title(first.message, first.files),
         "owner": first.owner, "agent": last.provider, "model": last.model,
-        "session_id": last.session_id, "read_only": read_only,
+        "session_id": last.session_id if has_session else "",
+        "read_only": read_only,
         "messages": [part for message in messages
                      for part in _parts(message, steps.get(message.id, []))]}
+
+
+def read_only_note(chat: dict) -> str:
+    """Why this user can only read ``chat``, see ``get_chat``."""
+    if chat["read_only"] == "other_owner":
+        return _not_owner_note(chat["owner"])
+    return FORGOTTEN
 
 
 def list_chats(context: CodeeMainContext, user: str, limit: int = 50,
@@ -269,9 +279,13 @@ def _own_messages(context: CodeeMainContext, user: str,
         raise ChatError("This chat does not exist", 400)
     owner = messages[0].owner
     if owner != user:
-        raise ChatError(f"This is a chat of {owner}. You can read it, but "
-                        "only the owner can write here.", 403)
+        raise ChatError(_not_owner_note(owner), 403)
     return messages
+
+
+def _not_owner_note(owner: str) -> str:
+    return (f"This is a chat of {owner}. You can read it, but only the owner "
+            "can write here.")
 
 
 def _last_if_ready(context: CodeeMainContext, user: str,
@@ -281,7 +295,7 @@ def _last_if_ready(context: CodeeMainContext, user: str,
     if messages[-1].status in (QUEUED, RUNNING):
         raise ChatError(STILL_OPEN)
     if _is_forgotten(messages):
-        raise ChatError(f"{NO_SESSION} You can still read it.")
+        raise ChatError(FORGOTTEN)
     return messages[-1]
 
 

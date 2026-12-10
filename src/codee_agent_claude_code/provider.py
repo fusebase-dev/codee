@@ -302,7 +302,10 @@ def _transcript(session_id: str, cwd: Path) -> Path | None:
     expected = projects / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)) / name
     if expected.is_file():
         return expected
-    return next(projects.glob(f"*/{name}"), None)
+    # Not one glob for "*/name": with hundreds of folders it takes 4 times as
+    # long, and an open chat page asks each second.
+    paths = (folder / name for folder in projects.glob("*"))
+    return next((path for path in paths if path.is_file()), None)
 
 
 # Quotes inside a message are escaped, so only a record's own type matches.

@@ -1,0 +1,179 @@
+"""The state of the chat page, with the real chat store and a fake agent."""
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from codee import chat_ui
+from codee.admin import app
+from codee.chat_ui import ChatState
+from codee.lib.runtime_control import is_paused, set_paused
+from codee.lib.test_chats import ANN, BOB, ChatCase, FakeAgent
+
+VIEWER = "https://viewer.example/{session_id}"
+
+
+class FakeState(SimpleNamespace):
+    """What ``ChatState.follow`` uses of a Reflex state."""
+
+    def __init__(self, path: str = "/chat/", chat_id: str = "") -> None:
+        super().__init__(
+            _watch=0, _user=lambda: ANN, assigned=[],
+            router=SimpleNamespace(
+                url=SimpleNamespace(path=path,
+                                    query_parameters={"id": chat_id}),
+                session=SimpleNamespace(client_token="tab")))
+        for name, field in ChatState.get_fields().items():
+            if name in chat_ui._view(ANN, ""):
+                self.__dict__[name] = field.default_value()
+        self.assigned.clear()
+
+    def __setattr__(self, name, value) -> None:
+        super().__setattr__(name, value)
+        self.assigned.append(name)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return None
+
+
+class ChatPageTest(ChatCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for patcher in (
+                patch.object(chat_ui._service, "context", self.context),
+                patch.object(chat_ui._service, "session_viewer", VIEWER),
+                patch.object(FakeAgent, "DISPLAY_NAME", "Claude Code")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def view(self, chat_id: str, user: str = ANN) -> dict:
+        return chat_ui._view(user, chat_id)
+
+    def follow(self, state: FakeState, ticks: int = 3,
+               tabs: tuple[str, ...] = ("tab",), between=None) -> int:
+        """Run the loop for some ticks. Returns how many it did."""
+        done = 0
+
+        async def sleep(_seconds) -> None:
+            nonlocal done
+            done += 1
+            if between:
+                between(done)
+            if done == ticks:
+                raise asyncio.CancelledError
+
+        namespace = SimpleNamespace(token_to_sid=dict.fromkeys(tabs, "sid"))
+        with patch.object(app, "_event_namespace", namespace), \
+                patch("codee.chat_ui.asyncio.sleep", sleep):
+            try:
+                asyncio.run(ChatState.follow.fn(state))
+            except asyncio.CancelledError:
+                pass
+        return done
+
+    def test_an_answered_chat(self) -> None:
+        chat_id = self.ask("hello")
+        view = self.view(chat_id)
+        self.assertEqual(view["title"], "hello")
+        self.assertEqual(view["details"], "Claude Code")
+        self.assertEqual(view["viewer_url"],
+                         f"https://viewer.example/{self.calls[0][1]}")
+        self.assertEqual(view["messages"][-1]["steps"],
+                         [{"kind": "tool", "text": "Bash: 1"}])
+        self.assertEqual((view["steps"], view["note"], view["missing"]),
+                         ([], "", False))
+
+    def test_the_steps_of_an_open_message_are_separate(self) -> None:
+        chat_id = self.start("hello")
+        before = self.view(chat_id)
+        self.log(self.calls[0][1], "tool", "Bash: next")
+        after = self.view(chat_id)
+        self.assertEqual(before["messages"], after["messages"])
+        self.assertEqual([step["text"] for step in after["steps"]],
+                         ["Bash: 1", "Bash: next"])
+
+    def test_no_viewer_link_without_a_session(self) -> None:
+        self.assertEqual(self.view(self.send("hello"))["viewer_url"], "")
+
+    def test_the_chat_of_a_colleague_is_read_only(self) -> None:
+        chat_id = self.start("hello")
+        set_paused(self.context, True)
+        view = self.view(chat_id, BOB)
+        self.assertEqual(view["details"], f"{ANN} · Claude Code")
+        self.assertEqual(
+            (view["note"], view["note_action"]),
+            (f"This is a chat of {ANN}. You can read it, but only the owner "
+             "can write here.", "Start a new chat"))
+
+    def test_a_forgotten_chat_is_read_only(self) -> None:
+        chat_id = self.ask("hello")
+        FakeAgent.sessions.clear()
+        view = self.view(chat_id)
+        self.assertEqual(view["note"], "Codee does not remember this chat any "
+                                       "more. You can still read it.")
+        self.assertEqual(view["viewer_url"], "")
+
+    def test_pause_keeps_stop_during_an_answer(self) -> None:
+        chat_id = self.start("hello")
+        set_paused(self.context, True)
+        self.assertEqual(self.view(chat_id)["note"], "")
+        self.finish()
+        self.assertEqual(self.view(chat_id)["note_action"], "Unpause")
+        self.assertEqual(self.view("")["note_action"], "Unpause")
+
+    def test_an_unknown_chat(self) -> None:
+        self.assertTrue(self.view("no-such-chat")["missing"])
+        self.assertFalse(self.view("")["missing"])
+
+    def test_unpause_does_not_pause_again(self) -> None:
+        # A colleague unpaused Codee one moment before.
+        ChatState.run_note_action.fn(SimpleNamespace(read_only=False))
+        self.assertFalse(is_paused(self.context))
+
+    def test_a_refused_action_shows_its_reason(self) -> None:
+        chat_id = self.ask("hello")
+        state = SimpleNamespace(chat_id=chat_id, _user=lambda: BOB)
+        with patch("codee.chat_ui.rx.toast.error") as toast:
+            ChatState._act(state, chat_ui.chats.stop)
+        self.assertIn(f"This is a chat of {ANN}", toast.call_args[0][0])
+
+    def test_the_loop_assigns_only_changes(self) -> None:
+        state = FakeState(chat_id=self.ask("hello"))
+        self.assertEqual(
+            self.follow(state, between=lambda _: state.assigned.append("|")),
+            3)
+        first = state.assigned.index("|")
+        self.assertIn("messages", state.assigned[:first])
+        self.assertEqual(state.assigned[first:], ["|"] * 3)
+
+    def test_the_loop_ends_with_the_page(self) -> None:
+        closed = FakeState()
+        self.assertEqual(self.follow(closed, tabs=()), 0)
+        # A cut connection looks the same, and the page must not go empty.
+        self.assertNotIn("loaded", closed.assigned)
+
+        left = FakeState()
+
+        def leave(_tick: int) -> None:
+            left.router.url.path = "/skills/"
+
+        self.assertEqual(self.follow(left, between=leave), 1)
+        self.assertFalse(left.loaded)
+
+    def test_a_new_loop_ends_the_earlier_one(self) -> None:
+        state = FakeState()
+
+        def start_again(_tick: int) -> None:
+            state._watch += 1
+
+        self.assertEqual(self.follow(state, between=start_again), 1)
+        self.assertTrue(state.loaded)
+
+    def test_the_loop_continues_after_a_failed_read(self) -> None:
+        state = FakeState()
+        with patch("codee.chat_ui._view",
+                   side_effect=[OSError("locked"), {"title": "ok"}]):
+            self.follow(state, ticks=2)
+        self.assertEqual(state.title, "ok")
