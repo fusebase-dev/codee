@@ -2357,7 +2357,7 @@ class AdminService:
             raise RuntimeError(f"{message}: {detail}")
 
     def dashboard(self) -> dict[str, Any]:
-        task_url = self._task_url()
+        task_url = self.task_url()
         active = []
         for job in runs_db.active_jobs(main_context=self.context):
             task = issue_prompt_task(job.get("message"))
@@ -2419,7 +2419,7 @@ class AdminService:
         set_paused(self.context, paused)
         return is_paused(self.context)
 
-    def _task_url(self) -> Callable[[str], str]:
+    def task_url(self) -> Callable[[str], str]:
         """How to link a work item key, per the configured tasks provider.
 
         Built once per refresh rather than once per row, because the dashboard
@@ -2448,7 +2448,7 @@ class AdminService:
         rows = runs_db.recent_runs(
             limit, offset, search=search, main_context=self.context)
         now = datetime.now(timezone.utc)
-        task_url = self._task_url()
+        task_url = self.task_url()
         for row in rows:
             # Linked the way the live list links a running session's item.
             row["task_key"] = issue_prompt_task(row.get("message"))

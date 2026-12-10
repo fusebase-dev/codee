@@ -12,6 +12,8 @@ from codee.admin_api import api_app
 from codee.admin_service import (
     AGENTS_FILE, TASKS_CHECKS, WORKFLOW_HIGHLIGHT_GROUPS, AdminService,
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
+from codee.task_history_ui import (
+    TASK_HISTORY_ROUTE, TaskHistoryState, task_history_view)
 from codee.workflow_graph import workflow_graph
 from codee_main_context.context import (
     DEFAULT_ISSUE_TYPES, TasksProvider, credential_field)
@@ -4199,6 +4201,10 @@ def runs_page() -> rx.Component:
                            align="start", width="100%"))
 
 
+def task_history_page() -> rx.Component:
+    return shell(task_history_view())
+
+
 def workflow_warning(message: rx.Var) -> rx.Component:
     return rx.callout(
         message,
@@ -5709,6 +5715,10 @@ app.add_page(repositories_page, route="/repositories",
                       AdminState.load_skill_conflicts])
 app.add_page(runs_page, route="/runs", title="Runs | Codee",
              on_load=[AdminState.poll_runs,
+                      AdminState.load_skill_conflicts])
+app.add_page(task_history_page, route=TASK_HISTORY_ROUTE,
+             title="Task history | Codee",
+             on_load=[TaskHistoryState.follow,
                       AdminState.load_skill_conflicts])
 app.add_page(sessions_page, route="/sessions",
              title="Sessions | Codee",

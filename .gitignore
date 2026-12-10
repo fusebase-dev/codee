@@ -14,6 +14,7 @@ listener/jira_sessions.json
 listener/cron_skill_runs.json
 listener/cron_skill_force.json
 /*.png
+/assets
 .playwright-cli
 test-screenshots
 .npm
