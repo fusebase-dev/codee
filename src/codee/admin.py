@@ -12,7 +12,7 @@ from codee.admin_api import api_app
 from codee.admin_service import (
     AGENTS_FILE, TASKS_CHECKS, WORKFLOW_HIGHLIGHT_GROUPS, AdminService,
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
-from codee.chat_ui import CHAT_ROUTE, ChatState, chat_view
+from codee.chat_ui import CHAT_ROUTE, ChatState, chat_view, dashboard_chat
 from codee.lib.web_access import is_own_origin
 from codee.workflow_graph import workflow_graph
 from codee_main_context.context import (
@@ -2697,7 +2697,7 @@ def shell(content: rx.Component, full_height: bool = False) -> rx.Component:
                             rx.tooltip(
                                 rx.link(
                                     rx.icon_button(
-                                        rx.icon("message-square", size=18),
+                                        rx.icon("square-terminal", size=18),
                                         variant="ghost",
                                         color=TEXT,
                                         # Ghost buttons carry negative margins
@@ -2726,6 +2726,7 @@ def shell(content: rx.Component, full_height: bool = False) -> rx.Component:
                     ),
                     rx.flex(
                         nav_link("Dashboard", "layout-dashboard", "/"),
+                        nav_link("Chat", "message-square", CHAT_ROUTE),
                         nav_link("Skills", "blocks", "/skills", rx.cond(
                             AdminState.skill_conflict_count > 0,
                             rx.badge(AdminState.skill_conflict_count,
@@ -3324,8 +3325,9 @@ def dashboard_page() -> rx.Component:
     return shell(rx.vstack(
         page_header(
             "Dashboard", "Run activity and live agent sessions."),
-        # First, because it is the only part of this page that answers "what is
-        # happening right now"; the counts and the chart are history.
+        dashboard_chat(),
+        # Before the rest, because it is the only part of this page that answers
+        # "what is happening right now"; the counts and the chart are history.
         running_panel(),
         rx.cond(AdminState.claude_code_rotate_keys,
                 claude_accounts_panel(), rx.fragment()),
@@ -5714,7 +5716,7 @@ app = rx.App(
 app.sio.eio.cors_allowed_origins = (
     lambda origin, environ: is_own_origin(origin, environ.get("HTTP_HOST", "")))
 app.add_page(dashboard_page, route="/", title="Dashboard | Codee",
-             on_load=[AdminState.load_dashboard_page,
+             on_load=[AdminState.load_dashboard_page, ChatState.follow,
                       AdminState.load_skill_conflicts])
 app.add_page(chat_page, route=CHAT_ROUTE, title="Chat | Codee",
              on_load=[ChatState.follow, AdminState.load_skill_conflicts])

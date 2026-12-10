@@ -1,4 +1,4 @@
-"""The state of the chat page, with the real chat store and a fake agent."""
+"""The state of the chat page and the Dashboard block, with the real chat store and a fake agent."""
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,13 +17,14 @@ class FakeState(SimpleNamespace):
 
     def __init__(self, path: str = "/chat/", chat_id: str = "") -> None:
         super().__init__(
-            _watch=0, _user=lambda: ANN, assigned=[],
+            _watch=0, _list_size=chat_ui.LIST_SIZE, _user=lambda: ANN,
+            _route=lambda: ChatState._route(self), assigned=[],
             router=SimpleNamespace(
                 url=SimpleNamespace(path=path,
                                     query_parameters={"id": chat_id}),
                 session=SimpleNamespace(client_token="tab")))
         for name, field in ChatState.get_fields().items():
-            if name in chat_ui._view(ANN, ""):
+            if name in chat_ui._view(ANN, "/chat", "", 1):
                 self.__dict__[name] = field.default_value()
         self.assigned.clear()
 
@@ -48,8 +49,8 @@ class ChatPageTest(ChatCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def view(self, chat_id: str, user: str = ANN) -> dict:
-        return chat_ui._view(user, chat_id)
+    def view(self, chat_id: str, user: str = ANN, size: int = 50) -> dict:
+        return chat_ui._view(user, "/chat", chat_id, size)
 
     def follow(self, state: FakeState, ticks: int = 3,
                tabs: tuple[str, ...] = ("tab",), between=None) -> int:
@@ -152,7 +153,7 @@ class ChatPageTest(ChatCase):
         closed = FakeState()
         self.assertEqual(self.follow(closed, tabs=()), 0)
         # A cut connection looks the same, and the page must not go empty.
-        self.assertNotIn("loaded", closed.assigned)
+        self.assertNotIn("page", closed.assigned)
 
         left = FakeState()
 
@@ -160,7 +161,7 @@ class ChatPageTest(ChatCase):
             left.router.url.path = "/skills/"
 
         self.assertEqual(self.follow(left, between=leave), 1)
-        self.assertFalse(left.loaded)
+        self.assertEqual(left.page, "")
 
     def test_a_new_loop_ends_the_earlier_one(self) -> None:
         state = FakeState()
@@ -169,7 +170,7 @@ class ChatPageTest(ChatCase):
             state._watch += 1
 
         self.assertEqual(self.follow(state, between=start_again), 1)
-        self.assertTrue(state.loaded)
+        self.assertEqual(state.page, "/chat")
 
     def test_the_loop_continues_after_a_failed_read(self) -> None:
         state = FakeState()
@@ -177,3 +178,42 @@ class ChatPageTest(ChatCase):
                    side_effect=[OSError("locked"), {"title": "ok"}]):
             self.follow(state, ticks=2)
         self.assertEqual(state.title, "ok")
+
+    def test_the_list_has_the_state_or_the_age(self) -> None:
+        done = self.ask("first line\nsecond line")
+        running = self.start("hello")
+        rows = self.view(done)["chats"]
+        self.assertEqual(rows, [
+            {"id": running, "title": "hello", "state": "Codee is working",
+             "age": "1 minute ago"},
+            {"id": done, "title": "first line", "state": "",
+             "age": "1 minute ago"}])
+        self.finish()
+        self.send("next", done)
+        self.assertEqual([row["state"] for row in self.view("")["chats"]],
+                         ["Waiting for a free agent", ""])
+
+    def test_the_chat_of_a_colleague_is_not_in_the_list(self) -> None:
+        view = self.view(self.ask("hello"), BOB)
+        self.assertEqual((view["title"], view["chats"]), ("hello", []))
+
+    def test_show_more(self) -> None:
+        for text in "abc":
+            self.ask(text)
+        view = self.view("", size=2)
+        self.assertEqual([row["title"] for row in view["chats"]], ["c", "b"])
+        self.assertTrue(view["has_more"])
+        self.assertFalse(self.view("", size=3)["has_more"])
+
+        state = FakeState()
+        self.assertIs(ChatState.show_more.fn(state), ChatState.follow)
+        self.assertEqual(state._list_size, 100)
+
+    def test_the_dashboard_has_the_last_chats(self) -> None:
+        chat_ids = [self.ask(text) for text in "abcd"]
+        # The address of the Dashboard has no chat, also with an id in it.
+        state = FakeState(path="/", chat_id=chat_ids[0])
+        self.follow(state, ticks=1)
+        self.assertEqual((state.page, state.chat_id), ("/", ""))
+        self.assertEqual([row["title"] for row in state.chats],
+                         ["d", "c", "b"])
