@@ -1,3 +1,5 @@
+import math
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 import requests
@@ -6,6 +8,9 @@ from codee_main_context.context import (
     Settings, TasksProvider, WorkItemMapping, codee_work_items, task_filter,
     work_item_mappings)
 from codee_main_context.logging import get_logger
+from codee_tasks_abstract.comment_html import convert_comment
+from codee_tasks_abstract.history import (
+    ChangedTask, TaskComment, TaskHistory, TaskMove)
 from codee_tasks_abstract.provider import (
     AbstractTasksProvider, McpServer, Task, TasksProviderError,
     merge_work_item_tasks)
@@ -17,6 +22,11 @@ log = get_logger(__name__)
 # thing that has to exist on the machine is uv — no install step to keep in sync
 # with the credentials below.
 MCP_SERVER_PACKAGE = "mcp-atlassian"
+
+HISTORY_FIELDS = ["summary", "issuetype", "status", "parent", "created",
+                  "creator", "updated", "comment"]
+# How many issues one request reads in full, and how many comments.
+HISTORY_PAGE = 100
 
 
 def _describe_task(task: Task) -> str:
@@ -52,11 +62,24 @@ def _describe_error(exc: requests.RequestException) -> str:
         f": {detail[:300]}" if detail else "")
 
 
+def _utc(value: str | int) -> str:
+    """A time of JIRA as ISO 8601 in UTC.
+
+    An issue has its times as text. The bulk changelog has milliseconds.
+    """
+    if isinstance(value, int):
+        return datetime.fromtimestamp(value / 1000, timezone.utc).isoformat()
+    return datetime.fromisoformat(value).astimezone(timezone.utc).isoformat()
+
+
 class JiraTasksProvider(AbstractTasksProvider):
     """Fetches AI-owned issues from JIRA and maps them to provider-agnostic Tasks."""
 
     DISPLAY_NAME = "Jira"
     MCP_SERVER_NAME = "mcp-atlassian"
+
+    # The account of the API token, read once when a history needs it.
+    _account_id = ""
 
     def __init__(self, settings: Settings):
         creds = settings.credentials.get(TasksProvider.JIRA.value, {})
@@ -405,3 +428,179 @@ class JiraTasksProvider(AbstractTasksProvider):
             priority=(fields.get("priority") or {}).get("name", "Unknown"),
             labels=fields.get("labels") or [],
         )
+
+    def changed_tasks(self, since: str) -> list[ChangedTask]:
+        """Issues of the project that changed after this time.
+
+        The time goes to JIRA as "minutes ago": JQL reads a date in the time
+        zone of the account. Two more minutes cover the seconds that the search
+        needs to see a change, and a small difference between the clocks.
+        """
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(since)
+        minutes = max(0, math.ceil(age.total_seconds() / 60)) + 2
+        issues = self._search(
+            f'project = {_quote_jql(self._project or "")}'
+            f' AND updated >= "-{minutes}m" ORDER BY key',
+            ["updated", "parent"])
+        if not issues:
+            self._read_account()
+        return [ChangedTask(
+            key=issue["key"],
+            parent_key=(issue["fields"].get("parent") or {}).get("key", ""),
+            updated=_utc(issue["fields"]["updated"])) for issue in issues]
+
+    def read_history(self, key: str, saved: dict[str, str],
+                     ) -> tuple[list[str], list[TaskHistory]]:
+        """The issue with its subtasks. Only the changed ones are read in full."""
+        quoted = _quote_jql(key)
+        family = self._search(
+            f"key = {quoted} OR parent = {quoted} ORDER BY key", ["updated"])
+        if not family:
+            self._read_account()
+        keys = [issue["key"] for issue in family]
+        # JIRA can answer with a different issue: the old key of a moved issue
+        # gives the new one, and a number gives the issue with this internal id.
+        if key not in keys:
+            return [], []
+        changed = [issue["key"] for issue in family
+                   if saved.get(issue["key"]) != _utc(issue["fields"]["updated"])]
+        if changed and not self._account_id:
+            self._read_account()
+        histories: list[TaskHistory] = []
+        for start in range(0, len(changed), HISTORY_PAGE):
+            histories += self._read_histories(
+                changed[start:start + HISTORY_PAGE])
+        return keys, histories
+
+    def _read_histories(self, keys: list[str]) -> list[TaskHistory]:
+        quoted = ", ".join(_quote_jql(key) for key in keys)
+        issues = self._search(f"key in ({quoted}) ORDER BY key",
+                              HISTORY_FIELDS, expand="renderedFields")
+        if not issues:
+            return []
+        changes = self._status_changes([issue["id"] for issue in issues])
+        return [self._to_history(issue, changes[issue["id"]])
+                for issue in issues]
+
+    def _status_changes(self, issue_ids: list[str]) -> dict[str, list[dict]]:
+        """The changelog entries with a new status, oldest first, by issue id."""
+        changes: dict[str, list[dict]] = {
+            issue_id: [] for issue_id in issue_ids}
+        payload = {"issueIdsOrKeys": issue_ids, "fieldIds": ["status"],
+                   "maxResults": 1000}
+        while True:
+            data = self._request("POST", "changelog/bulkfetch", json=payload)
+            # The entries of one issue can be on more than one page.
+            for log_ in data.get("issueChangeLogs", []):
+                changes[log_["issueId"]] += log_["changeHistories"]
+            if not data.get("nextPageToken"):
+                break
+            payload["nextPageToken"] = data["nextPageToken"]
+        for entries in changes.values():
+            entries.sort(key=lambda entry: (entry["created"], int(entry["id"])))
+        return changes
+
+    def _to_history(self, issue: dict, changes: list[dict]) -> TaskHistory:
+        fields = issue["fields"]
+        parent = fields.get("parent") or {}
+        status = fields["status"]["name"]
+        # JIRA keeps no entry for the creation. The first status is the one
+        # that the first change left.
+        steps = [(entry, item) for entry in changes for item in entry["items"]
+                 if item["fieldId"] == "status"]
+        first_status = steps[0][1]["fromString"] if steps else status
+        moves = [TaskMove(_utc(fields["created"]), first_status,
+                          *self._author(fields.get("creator")))]
+        moves += [TaskMove(_utc(entry["created"]), item["toString"],
+                           *self._author(entry.get("author")))
+                  for entry, item in steps]
+        return TaskHistory(
+            key=issue["key"],
+            parent_key=parent.get("key", ""),
+            parent_title=parent.get("fields", {}).get("summary", ""),
+            title=fields["summary"],
+            type=fields["issuetype"]["name"],
+            status=status,
+            updated=_utc(fields["updated"]),
+            moves=moves,
+            comments=self._comments(issue))
+
+    def _comments(self, issue: dict) -> list[TaskComment]:
+        """All comments that each person in JIRA can read, oldest first."""
+        found = issue["fields"]["comment"]
+        comments = found["comments"]
+        rendered = issue["renderedFields"]["comment"]["comments"]
+        bodies = {comment["id"]: comment["body"] for comment in rendered}
+        # The search gives at most 20 comments of each issue.
+        if len(comments) < found["total"]:
+            comments = self._read_comments(issue["key"])
+            bodies = {comment["id"]: comment["renderedBody"]
+                      for comment in comments}
+        result = []
+        for comment in comments:
+            if comment.get("visibility"):
+                continue
+            summary, body = convert_comment(bodies[comment["id"]])
+            author, is_codee = self._author(comment.get("author"))
+            result.append(TaskComment(
+                id=comment["id"], at=_utc(comment["created"]), author=author,
+                is_codee=is_codee, summary=summary, body=body))
+        return sorted(result, key=lambda comment: comment.at)
+
+    def _read_comments(self, key: str) -> list[dict]:
+        comments: list[dict] = []
+        while True:
+            data = self._request(
+                "GET", f"issue/{quote(key, safe='')}/comment",
+                params={"expand": "renderedBody", "orderBy": "created",
+                        "maxResults": HISTORY_PAGE, "startAt": len(comments)})
+            comments += data["comments"]
+            if not data["comments"] or len(comments) >= data["total"]:
+                return comments
+
+    def _author(self, account: dict | None) -> tuple[str, bool]:
+        """The name of an account, and whether it is the one of the token."""
+        account = account or {}
+        return (account.get("displayName") or "Unknown",
+                account.get("accountId") == self._account_id)
+
+    def _read_account(self) -> None:
+        """Ask JIRA whose token this is. A token that is not valid raises.
+
+        The search cannot tell: without a valid token it finds no issue and
+        reports no error. So an empty search result also needs this check.
+        """
+        self._account_id = self._request("GET", "myself")["accountId"]
+
+    def _search(self, jql: str, fields: list[str],
+                expand: str = "") -> list[dict]:
+        """Every issue that the query finds, from all pages."""
+        payload: dict = {"jql": jql, "fields": fields,
+                         "maxResults": HISTORY_PAGE}
+        if expand:
+            payload["expand"] = expand
+        issues: list[dict] = []
+        while True:
+            data = self._request("POST", "search/jql", json=payload)
+            issues += data.get("issues", [])
+            if not data.get("nextPageToken"):
+                return issues
+            payload["nextPageToken"] = data["nextPageToken"]
+
+    def _request(self, method: str, path: str, **options) -> dict:
+        try:
+            resp = requests.request(
+                method,
+                f"{(self._base_url or '').rstrip('/')}/rest/api/3/{path}",
+                auth=(self._user_email, self._api_token),
+                headers={"Accept": "application/json"},
+                timeout=30,
+                **options,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except requests.JSONDecodeError as exc:
+            raise TasksProviderError(
+                f"JIRA returned something that is not JSON: {exc}") from exc
+        except requests.RequestException as exc:
+            raise TasksProviderError(_describe_error(exc)) from exc

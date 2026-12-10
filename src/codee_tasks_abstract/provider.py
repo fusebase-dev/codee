@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from itertools import zip_longest
 
 from codee_main_context.context import Settings
+from codee_tasks_abstract.history import ChangedTask, TaskHistory
 
 
 class TasksProviderError(Exception):
@@ -212,6 +213,28 @@ class AbstractTasksProvider(ABC):
         the key prints it as plain text then, rather than linking nowhere.
         """
         return ""
+
+    def changed_tasks(self, since: str) -> list[ChangedTask]:
+        """Tasks that changed after this time, also by a comment.
+
+        ``since`` is ISO 8601 with a time zone. The list can have more tasks
+        than that, but never less. Raises ``TasksProviderError`` when the
+        backend gives no answer. An empty list is also the answer of a provider
+        that cannot tell.
+        """
+        return []
+
+    def read_history(self, key: str, saved: dict[str, str],
+                     ) -> tuple[list[str], list[TaskHistory]]:
+        """The task and its subtasks: all keys, and the history of changed ones.
+
+        ``saved`` has the ``updated`` value of each saved copy, by key. A task
+        that still has this value is in the keys, but its history is not read.
+
+        Both lists are empty when the backend does not have the task. Raises
+        ``TasksProviderError`` when the backend gives no answer.
+        """
+        return [], []
 
     def mcp_server(self) -> McpServer | None:
         """The MCP server a coding agent needs to reach this provider's backend.

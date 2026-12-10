@@ -1,10 +1,13 @@
+import re
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 import requests
 
 from codee_main_context.context import (
     Settings, WorkItemMapping, codee_work_items, work_item_mappings)
+from codee_tasks_abstract.history import ChangedTask, TaskComment, TaskMove
 from codee_tasks_abstract.provider import TasksProviderError
 from codee_tasks_jira.provider import JiraTasksProvider
 
@@ -619,6 +622,305 @@ class JiraIssueUrlTest(unittest.TestCase):
 
     def test_no_key_means_no_link(self) -> None:
         self.assertEqual(self._provider().task_url(""), "")
+
+
+class JiraHistoryTest(unittest.TestCase):
+    """The history of an issue, read from a small copy of the JIRA API."""
+
+    def setUp(self) -> None:
+        self.provider = JiraTasksProvider.__new__(JiraTasksProvider)
+        self.provider._base_url = "https://acme.atlassian.net"
+        self.provider._user_email = "agent@example.com"
+        self.provider._api_token = "token"
+        self.provider._project = "DEMO"
+        self.jira = _FakeJira()
+        request = patch("codee_tasks_jira.provider.requests.request",
+                        side_effect=self.jira.request)
+        request.start()
+        self.addCleanup(request.stop)
+
+    def test_an_issue_that_never_moved_has_only_its_creation(self) -> None:
+        self.jira.add("DEMO-1", status="Backlog")
+
+        keys, (task,) = self.provider.read_history("DEMO-1", {})
+
+        self.assertEqual(keys, ["DEMO-1"])
+        self.assertEqual(task.title, "Title of DEMO-1")
+        self.assertEqual(task.type, "Story")
+        self.assertEqual(task.status, "Backlog")
+        self.assertEqual(task.updated, "2026-03-01T15:00:00.250000+00:00")
+        self.assertEqual(task.moves, [TaskMove(
+            "2026-03-01T14:00:00+00:00", "Backlog", "Anna Example", False)])
+
+    def test_the_moves_start_with_the_first_status_and_go_up_in_time(self) -> None:
+        self.jira.add("DEMO-1", status="Done", changes=[
+            _change(1, "Backlog", "Review", CODEE),
+            _change(2, "Review", "Done", ANNA)])
+
+        _, (task,) = self.provider.read_history("DEMO-1", {})
+
+        self.assertEqual(
+            [(move.to_status, move.author, move.is_codee)
+             for move in task.moves],
+            [("Backlog", "Anna Example", False), ("Review", "Codee", True),
+             ("Done", "Anna Example", False)])
+        self.assertEqual(task.moves[1].at, "2026-03-01T14:01:00.500000+00:00")
+
+    def test_a_deleted_account_is_not_codee(self) -> None:
+        change = _change(1, "Backlog", "Done", ANNA)
+        del change["author"]
+        self.jira.add("DEMO-1", status="Done", changes=[change])
+
+        _, (task,) = self.provider.read_history("DEMO-1", {})
+
+        self.assertEqual((task.moves[1].author, task.moves[1].is_codee),
+                         ("Unknown", False))
+
+    def test_a_story_with_many_subtasks_and_moves_is_complete(self) -> None:
+        self.jira.add("DEMO-1", status="S1500", changes=[
+            _change(n, f"S{n - 1}", f"S{n}", CODEE) for n in range(1, 1501)])
+        for n in range(2, 122):
+            self.jira.add(f"DEMO-{n}", parent="DEMO-1")
+
+        keys, histories = self.provider.read_history("DEMO-1", {})
+
+        self.assertEqual(len(keys), 121)
+        tasks = {task.key: task for task in histories}
+        self.assertEqual(set(tasks), set(keys))
+        self.assertEqual([move.to_status for move in tasks["DEMO-1"].moves],
+                         [f"S{n}" for n in range(1501)])
+        self.assertEqual(tasks["DEMO-121"].parent_key, "DEMO-1")
+        self.assertEqual(tasks["DEMO-121"].parent_title, "Title of DEMO-1")
+
+    def test_every_comment_is_read_oldest_first(self) -> None:
+        self.jira.add("DEMO-1", comments=[
+            _comment(n, f"<p>Comment <b>{n}</b></p>") for n in range(150)])
+        self.jira.add("DEMO-2", parent="DEMO-1",
+                      comments=[_comment(500, "<p>Short</p>", CODEE)])
+
+        _, (story, subtask) = self.provider.read_history("DEMO-1", {})
+
+        self.assertEqual([comment.summary for comment in story.comments],
+                         [f"Comment {n}" for n in range(150)])
+        self.assertEqual(story.comments[149].body, "Comment **149**")
+        self.assertEqual(subtask.comments, [TaskComment(
+            "500", "2026-03-01T22:20:00+00:00", "Codee", True,
+            "Short", "Short")])
+
+    def test_a_comment_for_a_group_is_left_out(self) -> None:
+        secret = _comment(1, "<p>Secret</p>")
+        secret["visibility"] = {"type": "role", "value": "Administrators"}
+        self.jira.add("DEMO-1", comments=[secret, _comment(2, "<p>Open</p>")])
+        # More than 20 comments come from another request.
+        self.jira.add("DEMO-2", parent="DEMO-1", comments=[
+            secret, *(_comment(n, "<p>Open</p>") for n in range(2, 30))])
+
+        _, histories = self.provider.read_history("DEMO-1", {})
+
+        self.assertEqual([len(task.comments) for task in histories], [1, 28])
+        self.assertNotIn("Secret", str(histories))
+
+    def test_only_a_changed_issue_is_read_in_full(self) -> None:
+        self.jira.add("DEMO-1")
+        self.jira.add("DEMO-2", parent="DEMO-1")
+        _, histories = self.provider.read_history("DEMO-1", {})
+        saved = {task.key: task.updated for task in histories}
+        self.jira.calls.clear()
+
+        self.assertEqual(self.provider.read_history("DEMO-1", saved),
+                         (["DEMO-1", "DEMO-2"], []))
+        self.assertEqual(self.jira.calls, ["search/jql"])
+
+        saved["DEMO-2"] = "2026-01-01T00:00:00+00:00"
+        _, changed = self.provider.read_history("DEMO-1", saved)
+
+        self.assertEqual([task.key for task in changed], ["DEMO-2"])
+        # The account was read before the first history.
+        self.assertNotIn("myself", self.jira.calls)
+
+    def test_an_unknown_issue_is_empty(self) -> None:
+        self.assertEqual(self.provider.read_history("DEMO-9", {}), ([], []))
+
+    def test_an_answer_with_a_different_issue_is_empty(self) -> None:
+        # JIRA finds a moved issue by its old key, and any issue by its id.
+        self.jira.add("NEW-1")
+        self.jira.aliases["DEMO-1"] = "NEW-1"
+
+        self.assertEqual(self.provider.read_history("DEMO-1", {}), ([], []))
+
+    def test_a_token_that_expired_is_not_an_unknown_issue(self) -> None:
+        # The search of JIRA answers it with an empty list and status 200.
+        self.jira.add("DEMO-1")
+        self.provider.read_history("DEMO-1", {})
+        self.jira.is_token_valid = False
+
+        with self.assertRaisesRegex(TasksProviderError, "HTTP 401: Client must"):
+            self.provider.read_history("DEMO-1", {})
+        with self.assertRaisesRegex(TasksProviderError, "HTTP 401: Client must"):
+            self.provider.changed_tasks("2026-03-01T12:00:00+00:00")
+
+    def test_changed_tasks_asks_for_a_little_more_time(self) -> None:
+        self.jira.add("DEMO-1")
+        self.jira.add("DEMO-2", parent="DEMO-1")
+        since = datetime.now(timezone.utc) - timedelta(minutes=9, seconds=30)
+
+        changed = self.provider.changed_tasks(since.isoformat())
+
+        self.assertEqual(changed, [
+            ChangedTask("DEMO-1", "", "2026-03-01T15:00:00.250000+00:00"),
+            ChangedTask("DEMO-2", "DEMO-1",
+                        "2026-03-01T15:00:00.250000+00:00")])
+        self.assertEqual(self.jira.last_jql, 'project = "DEMO" AND '
+                         'updated >= "-12m" ORDER BY key')
+
+    def test_changed_tasks_reads_every_page(self) -> None:
+        for n in range(1, 251):
+            self.jira.add(f"DEMO-{n}")
+
+        changed = self.provider.changed_tasks("2026-03-01T12:00:00+00:00")
+
+        self.assertEqual(len({task.key for task in changed}), 250)
+
+    def test_a_failure_says_what_jira_said(self) -> None:
+        refused = Mock(status_code=429)
+        refused.raise_for_status.side_effect = _error(
+            429, {"errorMessages": ["Rate limit exceeded."]})
+        page = Mock(status_code=200)
+        page.json.side_effect = requests.JSONDecodeError("no JSON", "<html>", 0)
+        for answer, text in (
+                ([refused], "HTTP 429: Rate limit exceeded."),
+                ([page], "not JSON"),
+                (requests.Timeout("no answer after 30 s"), "no answer")):
+            with self.subTest(text), patch(
+                    "codee_tasks_jira.provider.requests.request",
+                    side_effect=answer) as request:
+                with self.assertRaisesRegex(TasksProviderError, text):
+                    self.provider.read_history("DEMO-1", {})
+                self.assertEqual(request.call_args.kwargs["timeout"], 30)
+
+
+ANNA = {"accountId": "anna", "displayName": "Anna Example"}
+CODEE = {"accountId": "codee", "displayName": "Codee"}
+CREATED = datetime(2026, 3, 1, 14, tzinfo=timezone.utc)
+
+
+def _change(minute: int, old: str, new: str, author: dict) -> dict:
+    """One entry of the bulk changelog. Its time is in milliseconds."""
+    at = CREATED + timedelta(minutes=minute, milliseconds=500)
+    return {"id": str(minute), "author": author,
+            "created": round(at.timestamp() * 1000),
+            "items": [{"fieldId": "status", "fromString": old,
+                       "toString": new}]}
+
+
+def _comment(minute: int, html: str, author: dict = ANNA) -> dict:
+    at = CREATED + timedelta(minutes=minute)
+    return {"id": str(minute), "author": author, "html": html,
+            "created": at.strftime("%Y-%m-%dT%H:%M:%S.000+0000")}
+
+
+class _FakeJira:
+    """Answers as JIRA does, with its page sizes and its order."""
+
+    def __init__(self) -> None:
+        self.issues: dict[str, dict] = {}
+        self.changes: dict[str, list[dict]] = {}
+        self.comments: dict[str, list[dict]] = {}
+        self.aliases: dict[str, str] = {}
+        self.is_token_valid = True
+        self.calls: list[str] = []
+        self.last_jql = ""
+
+    def add(self, key: str, status: str = "Ready", parent: str = "",
+            changes: list[dict] | None = None,
+            comments: list[dict] | None = None) -> None:
+        issue_id = str(1000 + len(self.issues))
+        self.issues[key] = {"id": issue_id, "key": key, "fields": {
+            "summary": f"Title of {key}",
+            "issuetype": {"name": "Sub-task" if parent else "Story"},
+            "status": {"name": status},
+            "created": "2026-03-01T09:00:00.000-0500",
+            "updated": "2026-03-01T10:00:00.250-0500",
+            "creator": ANNA}}
+        if parent:
+            self.issues[key]["fields"]["parent"] = {
+                "key": parent, "fields": {"summary": f"Title of {parent}"}}
+        self.changes[issue_id] = changes or []
+        self.comments[key] = comments or []
+
+    def request(self, method: str, url: str, **options) -> Mock:
+        path = url.removeprefix("https://acme.atlassian.net/rest/api/3/")
+        self.calls.append(path)
+        if not self.is_token_valid and path != "search/jql":
+            response = Mock(status_code=401,
+                            text="Client must be authenticated.")
+            response.json.side_effect = ValueError("no JSON")
+            response.raise_for_status.side_effect = requests.HTTPError(
+                "401", response=response)
+            return response
+        if (method, path) == ("POST", "search/jql"):
+            answer = self._search(options["json"])
+        elif (method, path) == ("POST", "changelog/bulkfetch"):
+            answer = self._changelog(options["json"])
+        elif (method, path) == ("GET", "myself"):
+            answer = CODEE
+        else:
+            answer = self._comment_page(path.split("/")[1], options["params"])
+        response = Mock(status_code=200)
+        response.json.return_value = answer
+        return response
+
+    def _search(self, payload: dict) -> dict:
+        self.last_jql = payload["jql"]
+        if not self.is_token_valid:
+            return {"issues": [], "isLast": True}
+        issues = list(self.issues.values())
+        if not payload["jql"].startswith("project"):
+            asked = {self.aliases.get(key, key)
+                     for key in re.findall(r'"([^"]+)"', payload["jql"])}
+            with_subtasks = " OR parent = " in payload["jql"]
+            issues = [issue for issue in issues if issue["key"] in asked
+                      or with_subtasks and issue["fields"].get(
+                          "parent", {}).get("key") in asked]
+        found, token = self._page(issues, payload, 100)
+        if payload.get("expand") == "renderedFields":
+            found = [self._with_comments(issue) for issue in found]
+        return {"issues": found, **token}
+
+    def _with_comments(self, issue: dict) -> dict:
+        comments = self.comments[issue["key"]]
+        # The search gives at most 20 comments.
+        shown = comments[:20]
+        return {**issue,
+                "fields": {**issue["fields"], "comment": {
+                    "total": len(comments), "comments": shown}},
+                "renderedFields": {"comment": {"comments": [
+                    {"id": comment["id"], "body": comment["html"]}
+                    for comment in shown]}}}
+
+    def _changelog(self, payload: dict) -> dict:
+        # The newest change comes first, and a page can end inside an issue.
+        rows = [(issue_id, change) for issue_id in payload["issueIdsOrKeys"]
+                for change in reversed(self.changes[issue_id])]
+        found, token = self._page(rows, payload, 1000)
+        return {"issueChangeLogs": [
+            {"issueId": issue_id, "changeHistories": [change]}
+            for issue_id, change in found], **token}
+
+    def _comment_page(self, key: str, params: dict) -> dict:
+        start = params["startAt"]
+        comments = self.comments[key]
+        return {"total": len(comments), "comments": [
+            {**comment, "renderedBody": comment["html"]}
+            for comment in comments[start:start + min(
+                params["maxResults"], 100)]]}
+
+    @staticmethod
+    def _page(rows: list, payload: dict, limit: int) -> tuple[list, dict]:
+        start = int(payload.get("nextPageToken", 0))
+        end = start + min(payload["maxResults"], limit)
+        token = {"nextPageToken": str(end)} if end < len(rows) else {}
+        return rows[start:end], token
 
 
 def main():
