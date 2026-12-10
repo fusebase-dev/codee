@@ -9,6 +9,7 @@ import reflex as rx
 from pydantic import BaseModel
 
 from codee.admin_api import api_app
+from codee.sign_in import SignInGate
 from codee.admin_service import (
     AGENTS_FILE, TASKS_CHECKS, WORKFLOW_HIGHLIGHT_GROUPS, AdminService,
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
@@ -5705,7 +5706,8 @@ app = rx.App(
     ],
     # Serves the OAuth callback route on the same origin as the UI; Reflex
     # mounts itself underneath, so every other path still reaches the pages.
-    api_transformer=api_app,
+    # The last item gets the complete app, so SignInGate sees each request.
+    api_transformer=[api_app, SignInGate],
 )
 app.add_page(dashboard_page, route="/", title="Dashboard | Codee",
              on_load=[AdminState.load_dashboard_page,

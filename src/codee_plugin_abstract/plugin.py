@@ -193,8 +193,17 @@ class PluginHost:
     context: object
 
 
+# The key in the ASGI scope of a request with the email of the signed-in user.
+# It is there only while a plugin signs users in. A client cannot set it.
+USER_SCOPE_KEY = "codee.user"
+
+
 class SignInError(Exception):
     """Signing in could not start or finish; the message is shown to the user."""
+
+
+class SignInSetupError(SignInError):
+    """A sign-in error that only a person who manages this Codee can correct."""
 
 
 class AbstractCodeePlugin(ABC):
@@ -219,6 +228,12 @@ class AbstractCodeePlugin(ABC):
     # redirect URI of this Codee, ``{ADMIN_URL}`` with the admin UI's address.
     DESCRIPTION: str = ""
     SUPPORTS_SIGN_IN: bool = False
+    # True: while the plugin is on, Codee answers only to users that it signed
+    # in, with ``sign_in_url`` and ``complete_sign_in`` (returns the email).
+    SIGNS_IN_USERS: bool = False
+    # Exact paths of ``http_routes`` that authenticate by themselves. They stay
+    # open while a plugin signs users in.
+    PUBLIC_PATHS: tuple[str, ...] = ()
     # False: installed but off until someone turns it on on the Plugins page.
     # For a plugin that exposes something (files, an endpoint) by being on.
     ENABLED_BY_DEFAULT: bool = True
@@ -259,6 +274,13 @@ class AbstractCodeePlugin(ABC):
         :class:`SignInError` on failure.
         """
         raise SignInError(f"{self.NAME} does not sign in")
+
+    def refusal(self, answer: str) -> str:
+        """The text for a user that the provider sent back with an error.
+
+        ``answer`` is the text of the provider. Only for ``SIGNS_IN_USERS``.
+        """
+        return answer.splitlines()[0]
 
     def search_field(self, key: str, query: str,
                      settings: dict[str, str]) -> list[FieldOption]:
@@ -305,7 +327,7 @@ class AbstractCodeePlugin(ABC):
         Starlette request, ``settings`` the plugin's section of the Settings
         page. Runs in a worker thread, so blocking calls are fine. The route
         is as open as the admin UI itself: whatever guards the UI (a sign-in
-        proxy) guards it too.
+        plugin or proxy) guards it too.
         """
         return None
 
@@ -316,7 +338,8 @@ class AbstractCodeePlugin(ABC):
         ``/.well-known/...``); anything else belongs under ``serve_http``.
         Asked for once, at startup; while the plugin is off they answer 404.
         Each is as open as the proxy in front of the admin UI leaves it, so a
-        route the proxy lets through must do its own authentication.
+        route the proxy lets through must do its own authentication. While a
+        plugin signs users in, only the paths in ``PUBLIC_PATHS`` are open.
         """
         return []
 

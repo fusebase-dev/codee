@@ -227,6 +227,11 @@ def read_settings(data_dir: Path) -> Settings:
     """
     try:
         data = json.loads(settings_file(data_dir).read_text())
+        # A wrong type here could hide that the sign-in plugin is on.
+        for key, kind in (("enabled_plugins", list), ("disabled_plugins", list),
+                          ("plugin_settings", dict)):
+            if key in data and not isinstance(data[key], kind):
+                raise TypeError(f"{key} is not a {kind.__name__}")
         return Settings(
             tasks_provider=TasksProvider(data["tasks_provider"]),
             coding_agent=CodingAgent(

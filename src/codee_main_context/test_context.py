@@ -29,7 +29,10 @@ class ReadSettingsTest(unittest.TestCase):
         for text in ("{broken", "", "[]", "null", "{}",
                      '{"tasks_provider": "trello"}',
                      '{"tasks_provider": "jira", "coding_agent": "unknown"}',
-                     '{"tasks_provider": "jira", "max_parallel_agents": "many"}'):
+                     '{"tasks_provider": "jira", "max_parallel_agents": "many"}',
+                     '{"tasks_provider": "jira", "enabled_plugins": "microsoft"}',
+                     '{"tasks_provider": "jira", "disabled_plugins": null}',
+                     '{"tasks_provider": "jira", "plugin_settings": null}'):
             with self.subTest(text=text):
                 (self.directory / "settings.json").write_text(text)
                 with self.assertRaises(SettingsError):

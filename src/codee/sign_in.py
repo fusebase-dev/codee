@@ -1,0 +1,350 @@
+"""One check in front of each HTTP request to the admin UI.
+
+It does nothing until a plugin that signs users in (``SIGNS_IN_USERS``) is on.
+Then pages, frontend files, the API and all plugin routes are closed to a person
+who is not signed in. Only the ``PUBLIC_PATHS`` of the plugins stay open.
+"""
+import base64
+import html
+import json
+import secrets
+import sqlite3
+import time
+from urllib.parse import quote, urlencode, urlsplit
+
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import (
+    HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response)
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from codee.admin_service import PLUGIN_CALLBACK_PATH, AdminService
+from codee.lib.plugins import active_plugins, disabled_plugin_names
+from codee_database import ui_sessions
+from codee_main_context.context import read_settings
+from codee_main_context.logging import get_logger
+from codee_plugin_abstract.plugin import (
+    USER_SCOPE_KEY, AbstractCodeePlugin, SignInError, SignInSetupError)
+
+log = get_logger(__name__)
+
+SIGN_IN_PATH = "/sign-in"
+USER_HEADER = b"x-forwarded-email"
+# The built-in plugin that signs users in. If it is on but did not load, Codee
+# cannot ask it for SIGNS_IN_USERS, so the name is here too.
+SIGN_IN_PLUGIN = "microsoft"
+
+# From the sign-in. Use of Codee does not make it longer.
+SESSION_SECONDS = 7 * 24 * 3600
+# Longer than the session: a browser that still has the cookie did not sign out,
+# so it goes to the provider without a click.
+SESSION_COOKIE_SECONDS = 30 * 24 * 3600
+STARTED_SECONDS = 10 * 60
+# Longer than the time for the sign-in: a person who is too late still comes
+# back to the address that they opened. Not a day: many large cookies make a
+# request that the server refuses.
+STARTED_COOKIE_SECONDS = 3600
+MAX_ADDRESS = 2000
+
+SESSION_COOKIE = "codee"
+# One cookie for each started sign-in, so two tabs do not disturb each other.
+STARTED_COOKIE = "codee-sign-in-"
+
+CLOSED = ("Codee is closed, because it cannot read its settings. Correct "
+          ".codee/settings.json on the Codee host.")
+NOT_LOADED = ("Codee is closed, because its sign-in plugin did not load. The log "
+              "on the Codee host has the reason.")
+NO_DATABASE = "Codee cannot use its database now. Try again in some minutes."
+TOO_LONG = "The sign-in took too long. Sign in again."
+
+# Its own service instance, as in admin_api: it runs outside any Reflex session.
+_service = AdminService()
+
+
+class SignInGate:
+    """The ASGI app around the complete admin UI."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive,
+                       send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # In a thread: it reads files and can wait for the provider.
+        result = await run_in_threadpool(check, scope)
+        if isinstance(result, Response):
+            await result(scope, receive, send)
+        else:
+            await self.app(result, receive, send)
+
+
+def check(scope: Scope) -> Scope | Response:
+    """The scope for the app, or the answer to a request that must not reach it."""
+    try:
+        # Not load_settings(): for a damaged file it gives the defaults. There
+        # the plugin is off, so Codee would be open to everyone.
+        settings = read_settings(_service.data_dir)
+        off = disabled_plugin_names(_service.plugins, settings)
+        active = active_plugins(_service.plugins, off).plugins
+        plugin = next((item for item in active if item.SIGNS_IN_USERS), None)
+        if plugin is None:
+            if SIGN_IN_PLUGIN in settings.enabled_plugins \
+                    and SIGN_IN_PLUGIN not in off:
+                return PlainTextResponse(NOT_LOADED, 503)
+            return scope
+        values = dict(settings.plugin_settings.get(plugin.NAME, {}))
+        public = {path for item in active for path in item.PUBLIC_PATHS}
+    except Exception as error:
+        log.error("Codee UI is closed: %r", error)
+        return PlainTextResponse(CLOSED, 503)
+    try:
+        return _check_user(Request(scope), plugin, values, public)
+    except sqlite3.Error as error:
+        # Not 401: the person is possibly signed in.
+        log.error("Cannot check who is signed in: %s", error)
+        return PlainTextResponse(NO_DATABASE, 503)
+
+
+def _check_user(request: Request, plugin: AbstractCodeePlugin,
+                values: dict[str, str], public: set[str]) -> Scope | Response:
+    path = request.scope["path"]
+    if path == SIGN_IN_PATH:
+        return _start(plugin, values, request.query_params.get("next", "/"),
+                      choose_account=True)
+
+    callback = path == PLUGIN_CALLBACK_PATH.format(name=plugin.NAME)
+    if callback:
+        started = _started_sign_in(request)
+        if started:
+            return _complete(plugin, values, request, started)
+
+    token = _cookie(request, SESSION_COOKIE) if _from_own_page(request) else ""
+    email = ui_sessions.email(_service.context, token)
+    # The callback goes on to its route in admin_api only for a signed-in admin,
+    # who tests new settings.
+    if email or path in public:
+        return _with_user(request.scope, email)
+    if callback:
+        return sign_in_page("/", TOO_LONG)
+    if request.method == "GET" and "text/html" in request.headers.get(
+            "accept", ""):
+        address = _address(request.scope)
+        if token:
+            return _start(plugin, values, address, choose_account=False)
+        return sign_in_page(address)
+    return JSONResponse({"error": "Sign in to Codee"}, 401)
+
+
+def _start(plugin: AbstractCodeePlugin, values: dict[str, str], address: str,
+           choose_account: bool) -> Response:
+    """Send the browser to the provider. After the sign-in it opens ``address``."""
+    if not address.startswith("/") or len(address) > MAX_ADDRESS:
+        address = "/"
+    state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
+    try:
+        url = plugin.sign_in_url(
+            values, _service.plugin_redirect_uri(plugin.NAME), state, verifier)
+    except SignInError as error:
+        return sign_in_page(address, str(error), setup=True)
+    if choose_account:
+        # Without the list, the provider sends a person who was refused back
+        # with the same account.
+        url += "&prompt=select_account"
+    response = RedirectResponse(url, 303)
+    started = json.dumps({"state": state, "verifier": verifier,
+                          "address": address, "time": time.time()})
+    # base64: a browser drops a cookie of more than 4,096 bytes, and JSON in
+    # quotes makes a long address up to three times longer.
+    _set_cookie(response, STARTED_COOKIE + state[:12],
+                base64.urlsafe_b64encode(started.encode()).decode(),
+                STARTED_COOKIE_SECONDS)
+    return response
+
+
+def _started_sign_in(request: Request) -> dict | None:
+    """What ``_start`` put in the cookie for the ``state`` of this callback."""
+    state = request.query_params.get("state", "")
+    try:
+        started = json.loads(base64.urlsafe_b64decode(
+            _cookie(request, STARTED_COOKIE + state[:12])))
+        # The slash again: without HTTPS, a different local app can set cookies.
+        correct = (started["state"] == state
+                   and started["address"].startswith("/"))
+        return started if correct else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _complete(plugin: AbstractCodeePlugin, values: dict[str, str],
+              request: Request, started: dict) -> Response:
+    """The provider sent the browser back: start the session, or say why not."""
+    params, address = request.query_params, started["address"]
+    if time.time() - started["time"] > STARTED_SECONDS:
+        response = sign_in_page(address, TOO_LONG)
+    elif params.get("error"):
+        response = sign_in_page(address, plugin.refusal(
+            params.get("error_description") or params["error"]))
+    else:
+        try:
+            email = plugin.complete_sign_in(
+                values, _service.plugin_redirect_uri(plugin.NAME),
+                params.get("code", ""), started["verifier"])
+            # The address starts with a slash and comes after our own origin, so
+            # it cannot open a different site.
+            response = RedirectResponse(_own_origin() + address, 303)
+            _set_cookie(response, SESSION_COOKIE, ui_sessions.create(
+                _service.context, email.strip().lower(), SESSION_SECONDS),
+                SESSION_COOKIE_SECONDS)
+        except SignInError as error:
+            response = sign_in_page(address, str(error),
+                                    setup=isinstance(error, SignInSetupError))
+    _set_cookie(response, STARTED_COOKIE + started["state"][:12], "", 0)
+    return response
+
+
+def _with_user(scope: Scope, email: str | None) -> Scope:
+    """The scope for the app: with the user, and without our cookies.
+
+    Reflex sends the request headers to the page, where a script could read the
+    cookie. A client can send the user header too, so all copies go out first.
+    """
+    headers = []
+    for name, value in scope["headers"]:
+        if name == USER_HEADER:
+            continue
+        if name == b"cookie":
+            value = b"; ".join(part.strip() for part in value.split(b";")
+                               if not _is_own_cookie(part))
+            if not value:
+                continue
+        headers.append((name, value))
+    if email:
+        headers.append((USER_HEADER, email.encode()))
+    # Behind an HTTPS proxy the request comes as http. A redirect of the app must
+    # stay on https.
+    scheme = "https" if _is_https() else scope["scheme"]
+    return {**scope, "scheme": scheme, "headers": headers, USER_SCOPE_KEY: email}
+
+
+def _from_own_page(request: Request) -> bool:
+    """Whether the session cookie counts for this request.
+
+    Reflex lets each site read its answers (CORS), and the browser sends the
+    cookie also for other hosts of the same domain.
+    """
+    origin = request.headers.get("origin", "")
+    return (origin in ("", _own_origin())
+            or origin.startswith("chrome-extension://"))
+
+
+def _own_origin() -> str:
+    base = urlsplit(_service.admin_base_url())
+    return f"{base.scheme}://{base.netloc.lower()}"
+
+
+def _is_https() -> bool:
+    return _own_origin().startswith("https://")
+
+
+def _address(scope: Scope) -> str:
+    """Path and query as the browser sent them."""
+    path = scope.get("raw_path") or quote(scope["path"]).encode()
+    query = scope["query_string"]
+    return (path + (b"?" + query if query else b"")).decode("latin-1")
+
+
+def _cookie_name(name: str) -> str:
+    # __Host-: a different host of the domain cannot set it. It needs HTTPS.
+    return f"__Host-{name}" if _is_https() else name
+
+
+def _cookie(request: Request, name: str) -> str:
+    return request.cookies.get(_cookie_name(name), "")
+
+
+def _set_cookie(response: Response, name: str, value: str,
+                seconds: int) -> None:
+    response.set_cookie(_cookie_name(name), value, max_age=seconds, path="/",
+                        httponly=True, samesite="lax", secure=_is_https())
+
+
+def _is_own_cookie(part: bytes) -> bool:
+    name = part.partition(b"=")[0].strip().decode("latin-1")
+    name = name.removeprefix("__Host-")
+    return name == SESSION_COOKIE or name.startswith(STARTED_COOKIE)
+
+
+PAGE_STYLE = """
+:root { color-scheme: light dark;
+  --page: light-dark(#f2f5fb, #151613); --surface: light-dark(#fff, #1b1c19);
+  --border: light-dark(#dbe1ec, #3a3b37); --text: light-dark(#1b2440, #ecece9);
+  --muted: light-dark(#5d687f, #9c9d96); --accent: light-dark(#2f6fd6, #8b6cf0); }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+  padding: 1rem; box-sizing: border-box; background: var(--page);
+  color: var(--text); font: 15px/1.5 "IBM Plex Sans", system-ui, sans-serif; }
+main { width: 100%; max-width: 23rem; box-sizing: border-box; padding: 2rem;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 6px; }
+.mark { width: 2.5rem; height: 2.5rem; display: grid; place-items: center;
+  color: #fff; background: var(--accent); border-radius: 6px; }
+h1 { font-size: 1.35rem; margin: 1.25rem 0 .25rem; }
+p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+a { display: flex; gap: .75rem; align-items: center; justify-content: center;
+  margin-top: 1.5rem; padding: .65rem 1rem; color: var(--text);
+  text-decoration: none; font-weight: 600; border: 1px solid var(--border);
+  border-radius: 6px; }
+a:hover, a:focus-visible { border-color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.help { margin-top: 1rem; font-size: .9rem; }
+code { font: .85rem "IBM Plex Mono", monospace; color: var(--text); }
+.error { margin-top: 1rem; padding: .65rem .8rem; border-radius: 6px;
+  color: light-dark(#8f2012, #ffb4a6); background: light-dark(#fdeeea, #3a1c16); }
+"""
+
+MICROSOFT_LOGO = (
+    '<svg width="18" height="18" viewBox="0 0 21 21" aria-hidden="true">'
+    '<path fill="#f25022" d="M1 1h9v9H1z"/><path fill="#7fba00" d="M11 1h9v9h-9z"/>'
+    '<path fill="#00a4ef" d="M1 11h9v9H1z"/><path fill="#ffb900" d="M11 11h9v9h-9z"/>'
+    '</svg>')
+
+# The same help is on the plugin card, but the card is behind the sign-in.
+SETUP_HELP = ('<p class="help">If you manage this Codee, run <code>uv run '
+              'codee-agent sign-in-link</code> in its project folder and open the '
+              'link that it prints.</p>')
+
+
+def sign_in_page(address: str, error: str = "", setup: bool = False) -> Response:
+    """The page with the sign-in button. ``address`` opens after the sign-in.
+
+    ``setup``: only a person who manages this Codee can correct the error.
+    """
+    # Here, because admin imports this module.
+    from codee.admin import FAVICON, LOGO
+
+    # With our own origin: the provider sends the user back there, and the
+    # cookie of the started sign-in must be there too.
+    link = f"{_own_origin()}{SIGN_IN_PATH}?{urlencode({'next': address})}"
+    problem = ""
+    if error:
+        problem = f'<p class="error" role="alert">{html.escape(error)}</p>'
+    if setup:
+        problem += SETUP_HELP
+    # ponytail: the button names Microsoft. Take the name and the logo from the
+    # plugin when there is a second one that signs users in.
+    return HTMLResponse(f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in | Codee</title>
+<link rel="icon" type="image/svg+xml" href="{FAVICON}">
+<style>{PAGE_STYLE}</style></head>
+<body><main><div class="mark">{LOGO}</div>
+<h1>Sign in to Codee</h1><p>Use your work account.</p>{problem}
+<a href="{html.escape(link)}">{MICROSOFT_LOGO}Sign in with Microsoft</a>
+</main></body></html>""", 401, headers={
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "same-origin",
+        "Content-Security-Policy":
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+            "frame-ancestors 'none'; base-uri 'none'"})
