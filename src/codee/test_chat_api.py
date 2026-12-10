@@ -7,7 +7,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from codee import admin_api, chat_api
-from codee.lib import agent_requests, chats
+from codee.lib import agent_requests, attachments, chats
 from codee.lib.runtime_control import set_paused
 from codee_main_context.context import CodeeMainContext
 
@@ -34,6 +34,12 @@ class ChatApiTest(unittest.TestCase):
         return self.client.post(
             chat_api.MESSAGES_PATH, headers=headers,
             files={name: (None, value) for name, value in fields.items()})
+
+    def post_files(self, *files, **fields):
+        """Each file is its name, its content and its type."""
+        return self.client.post(
+            chat_api.MESSAGES_PATH, headers=ANN, data=fields,
+            files=[("files", file) for file in files])
 
     def refused(self, response, status: int, text: str) -> None:
         self.assertEqual(response.status_code, status)
@@ -88,6 +94,36 @@ class ChatApiTest(unittest.TestCase):
         self.assertEqual(self.post(BOB, text="Hi", chat=chat).status_code, 403)
         set_paused(self.context, True)
         self.refused(self.post(text="Hello"), 409, chats.PAUSED)
+
+    def test_files(self) -> None:
+        response = self.post_files(("../a b.png", b"png", "image/png"),
+                                   ("notes.txt", b"", "text/plain"), text="")
+
+        chat = response.json()["chat"]
+        folder = self.context.data_dir / "chat_files" / chat / chat
+        self.assertEqual(
+            {path.name: path.read_bytes() for path in folder.iterdir()},
+            {"1-a b.png": b"png", "2-notes.txt": b""})
+        [question, _] = chats.get_chat(
+            self.context, "ann@example.com", chat)["messages"]
+        self.assertEqual((question["text"], question["files"]),
+                         ("", ["a b.png", "notes.txt"]))
+
+    def test_files_that_are_not_accepted(self) -> None:
+        file = ("a.png", b"x" * 101, "image/png")
+        self.refused(self.post_files(*[file] * 6), 400, attachments.TOO_LARGE)
+        with patch.object(attachments, "MAX_FILE", 100):
+            self.refused(self.post_files(file), 413, attachments.TOO_LARGE)
+            # Refused before the body is read.
+            self.refused(self.post_files(("a", b"x" * 300_000, "")), 413,
+                         attachments.TOO_LARGE)
+        self.refused(self.client.post(
+            chat_api.MESSAGES_PATH, content=iter([b"--b\r\n"]),
+            headers={**ANN, "Content-Type": "multipart/form-data; boundary=b"}
+            ), 411, "Send the files with a Content-Length.")
+        self.refused(self.post_files(file, chat="unknown"), 400,
+                     "This chat does not exist")
+        self.assertFalse((self.context.data_dir / "chat_files").exists())
 
     def test_line_breaks_count_as_one_character(self) -> None:
         text = "\r\n" * (chats.MAX_TEXT - 1) + "x"

@@ -1,3 +1,5 @@
+import io
+import json
 import sqlite3
 import tempfile
 import threading
@@ -9,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from starlette.datastructures import Headers, UploadFile
+
 from codee_agent_abstract.provider import (
     AbstractCodingAgent, PeepEntry, skill_file_prompt)
 from codee_database.database import get_db_connection
@@ -19,6 +23,12 @@ from codee.lib import agent_requests, chats, runs_db
 from codee.lib.runtime_control import set_paused
 
 ANN, BOB = "ann@example.com", "bob@example.com"
+
+
+def upload(name: str, content: bytes = b"x" * 2048,
+           content_type: str = "image/png") -> UploadFile:
+    return UploadFile(io.BytesIO(content), size=len(content), filename=name,
+                      headers=Headers({"content-type": content_type}))
 
 
 class FakeAgent(AbstractCodingAgent):
@@ -133,6 +143,12 @@ class ChatCase(unittest.TestCase):
 
     def last(self, chat_id: str) -> dict:
         return self.chat(chat_id)["messages"][-1]
+
+    def paths(self, message_id: str) -> list[str]:
+        """Where the files of a message are."""
+        [[files]] = self.execute(
+            "SELECT files FROM agent_requests WHERE id = ?", message_id)
+        return [file["path"] for file in json.loads(files)]
 
     def assert_refused(self, reason: str, action, *args, **values) -> None:
         with self.assertRaisesRegex(chats.ChatError, reason):
@@ -309,20 +325,67 @@ class PromptTest(ChatCase):
         self.assertEqual(self.calls[0][0], "\n--version")
 
     def test_files(self) -> None:
-        files = [{"name": "a.png", "path": "/f/1-a.png", "type": "image/png",
-                  "size": 2048}]
-        lines = ("The user attached files to this message. Read them:\n"
-                 "- /f/1-a.png (image/png, 2 KB)")
-        chat_id = self.ask("", files=files)
+        intro = "The user attached files to this message. Read them:"
+        chat_id = self.ask("", files=[upload("a.png")])
+        folder = self.root / "chat_files" / chat_id / chat_id
+        self.assertEqual((folder / "1-a.png").read_bytes(), b"x" * 2048)
         chat = self.chat(chat_id)
         self.assertEqual(chat["title"], "a.png")
         self.assertEqual(chat["messages"][0]["files"], ["a.png"])
-        self.ask("/planner NIM-1", files=files)
-        self.ask("go on", self.stop_early("look", files=files))
-        self.assertEqual(self.calls[0][0], lines)
-        self.assertEqual(self.calls[1][0], f"/planner NIM-1\n\n{lines}")
-        self.assertIn("> look\n>\n> The user attached files to this message. "
-                      "Read them:\n> - /f/1-a.png", self.calls[2][0])
+        command = self.ask("/planner NIM-1", files=[upload("b.png")])
+        stopped = self.stop_early("look", files=[upload("c.png")])
+        self.ask("go on", stopped)
+        self.assertEqual(self.calls[0][0],
+                         f"{intro}\n- {folder}/1-a.png (image/png, 2 KB)")
+        self.assertEqual(
+            self.calls[1][0], f"/planner NIM-1\n\n{intro}\n"
+            f"- {self.paths(command)[0]} (image/png, 2 KB)")
+        self.assertIn(f"> look\n>\n> {intro}\n> - {self.paths(stopped)[0]}",
+                      self.calls[2][0])
+
+    def test_a_file_name_cannot_leave_the_folder(self) -> None:
+        names = ["../../a.png", "..", "/etc/passwd", "a\nb?.png",
+                 "я" * 200 + ".docx"]
+        chat_id = self.send("hi", files=[upload(name) for name in names])
+        folder = self.root / "chat_files" / chat_id / chat_id
+        self.assertEqual(
+            self.paths(chat_id),
+            [f"{folder}/{name}" for name in (
+                "1-a.png", "2-file", "3-passwd", "4-a_b_.png",
+                "5-" + "я" * 55 + ".docx")])
+        self.assertEqual(len(list(folder.iterdir())), 5)
+
+    def test_a_refused_message_leaves_no_files(self) -> None:
+        chat_id = self.send("one")
+        self.assert_refused("still answers", chats.send, ANN, "two", chat_id,
+                            files=[upload("a.png")])
+        # The same when another tab sends after the checks.
+        chats.stop(self.context, ANN, chat_id)
+        save = chats.attachments.save
+
+        def save_slowly(*args):
+            saved = save(*args)
+            self.send("faster", chat_id)
+            return saved
+        with patch.object(chats.attachments, "save", save_slowly):
+            self.assert_refused("still answers", chats.send, ANN, "two",
+                                chat_id, files=[upload("a.png")])
+        self.assertEqual(
+            list((self.root / "chat_files").glob("*/*")), [])
+
+    def test_old_files_are_deleted(self) -> None:
+        old, used, again = (self.ask("", files=[upload("a.png")])
+                            for _ in range(3))
+        self.execute("UPDATE agent_requests SET created_at = ?",
+                     (datetime.now(timezone.utc)
+                      - timedelta(days=31)).isoformat())
+        self.ask("a new message with no files", used)
+        self.assertTrue(Path(self.paths(old)[0]).is_file())
+        self.ask("", again, files=[upload("b.png")])
+        self.assertEqual(
+            [Path(self.paths(chat_id)[0]).is_file()
+             for chat_id in (old, used, again)], [False, True, True])
+        self.assertEqual(self.chat(old)["messages"][0]["files"], ["a.png"])
 
     def test_the_oldest_quotes_go_first_when_the_text_is_too_large(
             self) -> None:
@@ -460,8 +523,7 @@ class EndTest(ChatCase):
 
     def test_send_again(self) -> None:
         self.error = RuntimeError("no such model")
-        files = [{"name": "a", "path": "/a", "type": "", "size": 0}]
-        chat_id = self.ask("hi", model="wrong", files=files)
+        chat_id = self.ask("hi", model="wrong", files=[upload("a")])
         self.assert_failed(chat_id, "no such model")
         self.error = None
         chats.send_again(self.context, ANN, chat_id, "right")
@@ -478,6 +540,19 @@ class EndTest(ChatCase):
         # Same text and files, in the session that the first attempt opened.
         self.assertEqual(self.calls[1], (*self.calls[0][:2], True))
         self.assert_refused("Only a failed", chats.send_again, ANN, chat_id)
+
+    def test_send_again_after_the_files_are_deleted(self) -> None:
+        self.opens_session = False
+        chat_id = self.ask("", files=[upload("a.png")])
+        Path(self.paths(chat_id)[0]).unlink()
+        chats.send_again(self.context, ANN, chat_id)
+        self.worker.tick()
+        self.finish()
+        self.assert_failed(chat_id, chats.FILES_DELETED)
+        # The agent does not look for the deleted file.
+        self.ask("here it is", chat_id, files=[upload("b.png")])
+        self.assertEqual(len(self.calls), 2)
+        self.assertTrue(self.calls[1][0].startswith("here it is\n\nThe user"))
 
 
 class ListTest(ChatCase):

@@ -8,12 +8,17 @@ Each person can read a chat by its id. Only its owner can write in it.
 """
 import json
 import re
+import shutil
 import sqlite3
 import uuid
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from pathlib import Path
+
+from starlette.datastructures import UploadFile
 
 from codee_agent_abstract.provider import PeepEntry
 from codee_agent_abstract.transcript import clip
@@ -22,7 +27,7 @@ from codee_main_context.context import (
     CodeeMainContext, CodingAgent, load_settings, project_root, skills_dir)
 
 from codee.coding_agents import CODING_AGENTS, build_coding_agent
-from codee.lib import agent_requests
+from codee.lib import agent_requests, attachments
 from codee.lib.agent_requests import (
     CANCELLED, CHAT, FAILED, QUEUED, RUNNING, SUCCEEDED, AgentRequest,
     RequestError, chat_messages, now_iso)
@@ -32,6 +37,8 @@ from codee.lib.trigger_issue_skills import skill_argument_name
 MAX_TEXT = 30_000
 MAX_STEPS = 100
 MAX_TITLE = 120
+# How long the files stay after the last message of the chat.
+KEEP_FILES = timedelta(days=30)
 # A stopped agent can write its last steps after the message ended.
 STEPS_SETTLE = timedelta(seconds=10)
 # Linux permits 131,072 bytes in one argument, and the agents get the text as
@@ -43,6 +50,7 @@ PAUSED = ("Codee is paused, so it does not answer now. Unpause also starts "
 STILL_OPEN = "Codee still answers the previous message."
 TOO_LONG = "The message is too long. Attach the text as a file."
 NO_SESSION = "Codee does not remember this chat any more."
+FILES_DELETED = "The files of this message are deleted. Attach them again."
 FORGOTTEN = f"{NO_SESSION} You can still read it."
 
 _SKILL_COMMAND = re.compile(r"/([\w-][\w.-]*)(?:\s+(.*))?", re.DOTALL)
@@ -57,11 +65,8 @@ class ChatError(RequestError):
 
 
 def send(context: CodeeMainContext, user: str, text: str, chat_id: str = "",
-         model: str = "", files: list[dict] | None = None) -> str:
-    """Queue a message and return the chat id. No ``chat_id`` starts a chat.
-
-    Each file is a dict with ``name``, ``path``, ``type`` and ``size``.
-    """
+         model: str = "", files: Sequence[UploadFile] = ()) -> str:
+    """Queue a message and return the chat id. No ``chat_id`` starts a chat."""
     if not text.strip() and not files:
         raise ChatError("Write a message or attach a file.", 400)
     if len(text) > MAX_TEXT:
@@ -80,18 +85,26 @@ def send(context: CodeeMainContext, user: str, text: str, chat_id: str = "",
         chat_id = message_id
         provider = load_settings(context.data_dir).coding_agent.value
         session_id = str(uuid.uuid4())
-    with closing(get_db_connection(context)) as conn, conn:
-        try:
+    folder = _files_dir(context) / chat_id / message_id
+    saved = []
+    try:
+        if files:
+            _delete_old_files(context, chat_id)
+            saved = attachments.save(files, folder)
+        with closing(get_db_connection(context)) as conn, conn:
             # The worker sets the real session and resume, see prepare.
             conn.execute(
                 "INSERT INTO agent_requests (id, owner, message, provider,"
                 " model, session_id, resume, status, created_at, source,"
                 " chat_id, files) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (message_id, user, text, provider, model, session_id, False,
-                 QUEUED, now_iso(), CHAT, chat_id, json.dumps(files or [])))
-        except sqlite3.IntegrityError:
+                 QUEUED, now_iso(), CHAT, chat_id, json.dumps(saved)))
+    except Exception as exc:
+        shutil.rmtree(folder, ignore_errors=True)
+        if isinstance(exc, sqlite3.IntegrityError):
             # Another tab was faster.
             raise ChatError(STILL_OPEN) from None
+        raise
     return chat_id
 
 
@@ -199,6 +212,8 @@ def prepare(context: CodeeMainContext,
                        if _has_session(request.provider, session)), "")
     if not session_id and _has_answer(earlier):
         raise ChatError(NO_SESSION)
+    if len(_kept_files(request)) < len(json.loads(request.files)):
+        raise ChatError(FILES_DELETED)
     request = replace(request, resume=bool(session_id),
                       session_id=session_id or str(uuid.uuid4()))
     return request, _prompt(context, request, earlier)
@@ -216,7 +231,8 @@ def _prompt(context: CodeeMainContext, request: AgentRequest,
         # Its slash must be the first character, so it goes without a quote.
         return command + files
     text = (request.message + files).strip("\n")
-    quotes = [_quote(message) for message in _not_received(earlier)]
+    quotes = [quote for message in _not_received(earlier)
+              if (quote := _quote(message))]
     while quotes:
         prompt = ("Earlier messages of the user in this chat. You did not get "
                   "them:\n" + "\n\n".join(quotes)
@@ -247,13 +263,31 @@ def _quote(message: AgentRequest) -> str:
 
 
 def _files_text(message: AgentRequest) -> str:
-    files = json.loads(message.files)
-    if not files:
-        return ""
-    lines = [f"- {file['path']} ({file['type'] or 'unknown type'}, "
-             f"{file['size'] / 1024:.0f} KB)" for file in files]
-    return "\n\n" + "\n".join(
-        ["The user attached files to this message. Read them:", *lines])
+    files = _kept_files(message)
+    return f"\n\n{attachments.prompt(files)}" if files else ""
+
+
+def _kept_files(message: AgentRequest) -> list[dict]:
+    return [file for file in json.loads(message.files)
+            if Path(file["path"]).is_file()]
+
+
+def _files_dir(context: CodeeMainContext) -> Path:
+    """It has a folder for each chat, with a folder for each message."""
+    return context.data_dir / "chat_files"
+
+
+def _delete_old_files(context: CodeeMainContext, used_chat: str) -> None:
+    """Delete the files of the chats that nobody used for a long time."""
+    oldest = (datetime.now(timezone.utc) - KEEP_FILES).isoformat()
+    with closing(get_db_connection(context)) as conn:
+        for folder in _files_dir(context).glob("*/"):
+            [newest] = conn.execute(
+                "SELECT MAX(created_at) FROM agent_requests WHERE chat_id = ?",
+                (folder.name,)).fetchone()
+            # No message yet: another request saves its files at this moment.
+            if newest and newest < oldest and folder.name != used_chat:
+                shutil.rmtree(folder, ignore_errors=True)
 
 
 def _skill_prompt(context: CodeeMainContext, request: AgentRequest) -> str:
