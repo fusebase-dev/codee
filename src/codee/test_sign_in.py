@@ -12,6 +12,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from codee import admin_api, sign_in
 from codee.admin_service import AdminService
@@ -91,6 +92,7 @@ class Case(unittest.TestCase):
             self.addCleanup(target.stop)
         self.turn("microsoft", "mcp", "voice", "files")
         self.seen: list[dict] = []
+        self.messages: list[str] = []
         plugin_routes = [route for plugin in self.service.plugins.plugins
                          for route in admin_api._plugin_routes(plugin)]
         self.app = sign_in.SignInGate(Starlette(routes=[
@@ -106,7 +108,23 @@ class Case(unittest.TestCase):
     async def _ui(self, scope, receive, send) -> None:
         """Stands for Reflex: keeps the scope that it got."""
         self.seen.append(scope)
+        if scope["type"] == "websocket":
+            websocket = WebSocket(scope, receive, send)
+            await websocket.accept()
+            try:
+                while True:
+                    self.messages.append(await websocket.receive_text())
+                    await websocket.send_json(self.users(scope))
+            except WebSocketDisconnect:
+                pass
+            return
         await JSONResponse({"ui": True})(scope, receive, send)
+
+    @staticmethod
+    def users(scope) -> list[str]:
+        """The values of the two user headers that the app gets."""
+        return [value.decode() for name, value in scope["headers"]
+                if name in (b"x-forwarded-email", b"x-codee-user")]
 
     def browser(self) -> TestClient:
         return TestClient(self.app, base_url=self.base, follow_redirects=False)
@@ -301,11 +319,10 @@ class SessionTest(Case):
         self.http.get("/ping", headers=[
             ("X-Forwarded-Email", "eve@example.com"),
             ("x-forwarded-email", "eve2@example.com"),
+            ("X-Codee-User", "eve@example.com"),
             ("Cookie", f"theme=dark; {COOKIE}={token}; codeemirror=1")])
         scope = self.seen[-1]
-        users = [value for name, value in scope["headers"]
-                 if name == b"x-forwarded-email"]
-        self.assertEqual(users, [b"anna@example.com"])
+        self.assertEqual(self.users(scope), ["anna@example.com"] * 2)
         self.assertEqual(scope[USER_SCOPE_KEY], "anna@example.com")
         self.assertEqual(dict(scope["headers"])[b"cookie"],
                          b"theme=dark; codeemirror=1")
@@ -398,6 +415,129 @@ class SessionTest(Case):
                 self.assertNotIn("set-cookie", answer.headers)
         lock.execute("ROLLBACK")
         self.assertEqual(self.http.get("/ping").status_code, 200)
+
+
+class SignOutTest(Case):
+    def test_sign_out_ends_only_this_session(self) -> None:
+        self.sign_in()
+        other = self.browser()
+        self.sign_in(other)
+        token = self.http.cookies[COOKIE]
+        self.assertEqual(self.http.post("/sign-out").status_code, 204)
+        self.assertEqual(list(self.http.cookies), [])
+        # The sign-in page, and not directly to the provider.
+        self.assertEqual(self.http.get("/", headers=PAGE).status_code, 401)
+        self.assertEqual(self.browser().get("/ping", headers={
+            "Cookie": f"{COOKIE}={token}"}).status_code, 401)
+        self.assertEqual(other.get("/ping").status_code, 200)
+
+    def test_sign_out_after_the_session_ended(self) -> None:
+        self.sign_in()
+        with patch.object(ui_sessions.time, "time",
+                          return_value=time.time() + 8 * DAY):
+            self.assertEqual(self.http.post("/sign-out").status_code, 204)
+            self.assertEqual(self.http.get("/", headers=PAGE).status_code, 401)
+
+    def test_what_does_not_sign_out(self) -> None:
+        self.sign_in()
+        self.http.get("/sign-out", headers=PAGE)
+        self.assertEqual(self.http.post("/sign-out", headers={
+            "Origin": "https://other.example.com"}).status_code, 401)
+        self.assertEqual(self.http.get("/ping").status_code, 200)
+        self.assertEqual(self.browser().post("/sign-out").status_code, 401)
+
+
+class WebsocketTest(Case):
+    def connect(self, http=None, origin: str | None = BASE, **headers: str):
+        if origin is not None:
+            headers["Origin"] = origin
+        return (http or self.http).websocket_connect(
+            BASE.replace("https", "wss") + "/_event", headers=headers)
+
+    def assert_refused(self, *args, **kwargs) -> None:
+        with self.assertRaises(WebSocketDisconnect):
+            with self.connect(*args, **kwargs):
+                pass
+
+    def assert_closed(self, websocket) -> None:
+        """The next message closes the connection and does not reach the app."""
+        before = list(self.messages)
+        websocket.send_text("3")
+        with self.assertRaises(WebSocketDisconnect) as caught:
+            websocket.receive_text()
+        self.assertEqual(caught.exception.code, 1008)
+        self.assertEqual(self.messages, before)
+
+    def test_who_can_connect(self) -> None:
+        self.sign_in()
+        token = self.http.cookies[COOKIE]
+        self.assert_refused(self.browser())
+        self.assert_refused(self.browser(), **FORGED)
+        self.assert_refused(self.browser(), Cookie=f"{COOKIE}={token}x")
+        for origin in (None, "", "null", "https://other.example.com",
+                       "http://codee.example.com", "chrome-extension://abc"):
+            with self.subTest(origin=origin):
+                self.assert_refused(origin=origin)
+        self.assertEqual(self.seen, [])
+
+        with self.connect(**FORGED, **{"X-Codee-User": "eve@example.com"}) as page:
+            page.send_text("event")
+            self.assertEqual(page.receive_json(), ["anna@example.com"] * 2)
+        scope = self.seen[-1]
+        self.assertEqual(scope["scheme"], "wss")
+        self.assertNotIn(token, repr(scope["headers"]))
+
+    def test_sign_out_closes_the_open_pages_of_this_person(self) -> None:
+        self.sign_in()
+        boris = self.browser()
+        self.back(boris, self.start(boris, "/"), "boris@example.com")
+        with self.connect() as page, self.connect(boris) as other:
+            page.send_text("event")
+            page.receive_json()
+            self.http.post("/sign-out")
+            self.assert_closed(page)
+            other.send_text("event")
+            self.assertEqual(other.receive_json(), ["boris@example.com"] * 2)
+
+    def test_the_session_ends_while_a_page_is_open(self) -> None:
+        self.sign_in()
+        with self.connect() as page:
+            with patch.object(ui_sessions.time, "time",
+                              return_value=time.time() + 7 * DAY + 1):
+                self.assert_closed(page)
+
+    def test_the_plugin_is_turned_on_while_a_page_is_open(self) -> None:
+        self.turn("mcp")
+        with self.connect(origin=None) as page:
+            page.send_text("event")
+            self.assertEqual(page.receive_json(), [])
+            self.turn("microsoft")
+            self.assert_closed(page)
+
+    def test_the_plugin_is_turned_off_while_a_page_is_open(self) -> None:
+        self.sign_in()
+        with self.connect() as page:
+            self.turn("mcp")
+            page.send_text("event")
+            self.assertEqual(page.receive_json(), [])
+
+    def test_plugin_off_the_app_gets_the_headers_of_the_client(self) -> None:
+        self.turn("mcp")
+        with self.connect(origin="https://other.example.com", **FORGED) as page:
+            page.send_text("event")
+            # Only the header of the proxy, so the sidebar shows no user.
+            self.assertEqual(page.receive_json(), ["eve@example.com"])
+
+    def test_a_damaged_file_closes_the_connection(self) -> None:
+        self.sign_in()
+        with self.connect() as page:
+            (self.root / "settings.json").write_text("{broken")
+            self.assert_closed(page)
+            self.assert_refused()
+            # With this start, PAGE_SCRIPT loads the page that has the reason.
+            for text in (sign_in.CLOSED, sign_in.NOT_LOADED):
+                self.assertTrue(text.startswith("Codee is closed"))
+            self.assertFalse(sign_in.NO_DATABASE.startswith("Codee is closed"))
 
 
 class LocalhostTest(Case):

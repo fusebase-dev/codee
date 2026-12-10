@@ -49,3 +49,10 @@ def email(context: CodeeMainContext, token: str) -> str | None:
             " WHERE hash = ? AND kind = ? AND expires > ?",
             (_hash(token), SESSION, time.time())).fetchone()
     return row[0] if row else None
+
+
+def delete(context: CodeeMainContext, token: str) -> None:
+    """End a session."""
+    with closing(_connect(context)) as conn, conn:
+        conn.execute("DELETE FROM ui_sessions WHERE hash = ? AND kind = ?",
+                     (_hash(token), SESSION))

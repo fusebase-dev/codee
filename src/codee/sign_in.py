@@ -1,8 +1,9 @@
-"""One check in front of each HTTP request to the admin UI.
+"""One check in front of each HTTP request and each websocket of the admin UI.
 
 It does nothing until a plugin that signs users in (``SIGNS_IN_USERS``) is on.
-Then pages, frontend files, the API and all plugin routes are closed to a person
-who is not signed in. Only the ``PUBLIC_PATHS`` of the plugins stay open.
+Then pages, frontend files, the API, all plugin routes and the live connection of
+the pages are closed to a person who is not signed in. Only the ``PUBLIC_PATHS``
+of the plugins stay open.
 """
 import base64
 import html
@@ -13,10 +14,11 @@ import time
 from urllib.parse import quote, urlencode, urlsplit
 
 from starlette.concurrency import run_in_threadpool
-from starlette.requests import Request
+from starlette.requests import HTTPConnection, Request
 from starlette.responses import (
     HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response)
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.websockets import WebSocketClose
 
 from codee.admin_service import PLUGIN_CALLBACK_PATH, AdminService
 from codee.lib.plugins import active_plugins, disabled_plugin_names
@@ -29,7 +31,11 @@ from codee_plugin_abstract.plugin import (
 log = get_logger(__name__)
 
 SIGN_IN_PATH = "/sign-in"
+SIGN_OUT_PATH = "/sign-out"
 USER_HEADER = b"x-forwarded-email"
+# For the sidebar. A proxy sends the header above also while the plugin is off,
+# and then there is no session that "Sign out" could end.
+OWN_USER_HEADER = b"x-codee-user"
 # The built-in plugin that signs users in. If it is on but did not load, Codee
 # cannot ask it for SIGNS_IN_USERS, so the name is here too.
 SIGN_IN_PLUGIN = "microsoft"
@@ -69,6 +75,9 @@ class SignInGate:
 
     async def __call__(self, scope: Scope, receive: Receive,
                        send: Send) -> None:
+        if scope["type"] == "websocket":
+            await self._websocket(scope, receive, send)
+            return
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -78,6 +87,35 @@ class SignInGate:
             await result(scope, receive, send)
         else:
             await self.app(result, receive, send)
+
+    async def _websocket(self, scope: Scope, receive: Receive,
+                         send: Send) -> None:
+        """Check the connection, and then each message again.
+
+        The browser answers a ping of Reflex each 25 seconds. So an open page
+        that does nothing also finds the end of its session.
+        """
+        refuse = WebSocketClose(code=1008)
+        result = await run_in_threadpool(check, scope)
+        if isinstance(result, Response):
+            await refuse(scope, receive, send)
+            return
+        headers = list(result["headers"])
+
+        async def checked_receive() -> Message:
+            message = await receive()
+            if message["type"] != "websocket.receive":
+                return message
+            result = await run_in_threadpool(check, scope)
+            if isinstance(result, Response):
+                await refuse(scope, receive, send)
+                return {"type": "websocket.disconnect", "code": 1008}
+            # Reflex reads the headers for each event. After the plugin is turned
+            # off, an open page must not show a user any more.
+            headers[:] = result["headers"]
+            return message
+
+        await self.app({**result, "headers": headers}, checked_receive, send)
 
 
 def check(scope: Scope) -> Scope | Response:
@@ -100,11 +138,24 @@ def check(scope: Scope) -> Scope | Response:
         log.error("Codee UI is closed: %r", error)
         return PlainTextResponse(CLOSED, 503)
     try:
+        if scope["type"] == "websocket":
+            return _check_websocket(HTTPConnection(scope))
         return _check_user(Request(scope), plugin, values, public)
     except sqlite3.Error as error:
         # Not 401: the person is possibly signed in.
         log.error("Cannot check who is signed in: %s", error)
         return PlainTextResponse(NO_DATABASE, 503)
+
+
+def _check_websocket(connection: HTTPConnection) -> Scope | Response:
+    # A websocket has no CORS: each site can open it with the cookie of the user.
+    # A browser always sends the origin here, so "no origin" is refused too.
+    if connection.headers.get("origin") == _own_origin():
+        email = ui_sessions.email(_service.context,
+                                  _cookie(connection, SESSION_COOKIE))
+        if email:
+            return _with_user(connection.scope, email)
+    return Response(status_code=403)
 
 
 def _check_user(request: Request, plugin: AbstractCodeePlugin,
@@ -121,6 +172,13 @@ def _check_user(request: Request, plugin: AbstractCodeePlugin,
             return _complete(plugin, values, request, started)
 
     token = _cookie(request, SESSION_COOKIE) if _from_own_page(request) else ""
+    if token and path == SIGN_OUT_PATH and request.method == "POST":
+        # Also for a session that has ended: with the cookie, the next page would
+        # sign the person in again without a click.
+        ui_sessions.delete(_service.context, token)
+        response = Response(status_code=204)
+        _set_cookie(response, SESSION_COOKIE, "", 0)
+        return response
     email = ui_sessions.email(_service.context, token)
     # The callback goes on to its route in admin_api only for a signed-in admin,
     # who tests new settings.
@@ -208,11 +266,11 @@ def _with_user(scope: Scope, email: str | None) -> Scope:
     """The scope for the app: with the user, and without our cookies.
 
     Reflex sends the request headers to the page, where a script could read the
-    cookie. A client can send the user header too, so all copies go out first.
+    cookie. A client can send the user headers too, so all copies go out first.
     """
     headers = []
     for name, value in scope["headers"]:
-        if name == USER_HEADER:
+        if name in (USER_HEADER, OWN_USER_HEADER):
             continue
         if name == b"cookie":
             value = b"; ".join(part.strip() for part in value.split(b";")
@@ -221,10 +279,13 @@ def _with_user(scope: Scope, email: str | None) -> Scope:
                 continue
         headers.append((name, value))
     if email:
-        headers.append((USER_HEADER, email.encode()))
+        headers += [(USER_HEADER, email.encode()),
+                    (OWN_USER_HEADER, email.encode())]
     # Behind an HTTPS proxy the request comes as http. A redirect of the app must
     # stay on https.
-    scheme = "https" if _is_https() else scope["scheme"]
+    scheme = scope["scheme"]
+    if _is_https():
+        scheme = "wss" if scope["type"] == "websocket" else "https"
     return {**scope, "scheme": scheme, "headers": headers, USER_SCOPE_KEY: email}
 
 
@@ -260,7 +321,7 @@ def _cookie_name(name: str) -> str:
     return f"__Host-{name}" if _is_https() else name
 
 
-def _cookie(request: Request, name: str) -> str:
+def _cookie(request: HTTPConnection, name: str) -> str:
     return request.cookies.get(_cookie_name(name), "")
 
 
@@ -275,6 +336,49 @@ def _is_own_cookie(part: bytes) -> bool:
     name = name.removeprefix("__Host-")
     return name == SESSION_COOKIE or name.startswith(STARTED_COOKIE)
 
+
+# In the head of each page. Reflex tries a closed websocket again for ever and
+# shows no reason. So ask why it closed, and load the page again if Codee does not
+# let this person in: the answer is then the sign-in, or the reason why Codee is
+# closed. Not while the browser opens a page: that would cancel it.
+PAGE_SCRIPT = """
+(() => {
+  const WAIT = 30000;
+  let leaving = 0;
+  addEventListener("beforeunload", () => { leaving = Date.now(); });
+  async function askWhy() {
+    const answer = await fetch("/ping").catch(() => null);
+    const refused = answer?.status === 401 || (answer?.status === 503
+      && (await answer.text()).startsWith("Codee is closed"));
+    if (!refused || Date.now() - leaving < WAIT) return;
+    leaving = Date.now();
+    location.reload();
+  }
+  window.WebSocket = class extends WebSocket {
+    constructor(...args) {
+      super(...args);
+      this.addEventListener("close", askWhy);
+    }
+  };
+
+  // A click in the menu loads the file of the new page. If Codee refuses the
+  // file, React Router loads the old page again. Open the new page instead.
+  let clicked = "";
+  addEventListener("click", (event) => {
+    const link = event.target.closest?.("a[href]");
+    const here = link && link.origin === location.origin && !link.target
+      && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
+    clicked = here ? link.href : "";
+  }, true);
+  window.navigation?.addEventListener("navigate", (event) => {
+    const address = clicked;
+    clicked = "";
+    if (event.navigationType !== "reload" || !address) return;
+    event.preventDefault();
+    location.assign(address);
+  });
+})();
+"""
 
 PAGE_STYLE = """
 :root { color-scheme: light dark;

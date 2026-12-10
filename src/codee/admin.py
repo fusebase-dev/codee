@@ -9,7 +9,8 @@ import reflex as rx
 from pydantic import BaseModel
 
 from codee.admin_api import api_app
-from codee.sign_in import SignInGate
+from codee.sign_in import (
+    OWN_USER_HEADER, PAGE_SCRIPT, SIGN_OUT_PATH, SignInGate)
 from codee.admin_service import (
     AGENTS_FILE, TASKS_CHECKS, WORKFLOW_HIGHLIGHT_GROUPS, AdminService,
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
@@ -964,6 +965,11 @@ class AdminState(rx.State):
     @rx.var
     def active_route(self) -> str:
         return self.router.url.path.rstrip("/") or "/"
+
+    @rx.var
+    def signed_in_user(self) -> str:
+        """The email for the sidebar, or "" while no plugin signs users in."""
+        return self.router.headers.raw_headers.get(OWN_USER_HEADER.decode(), "")
 
     def set_skill_query(self, value: str) -> None:
         self.skill_query = value
@@ -2655,6 +2661,34 @@ def nav_link(label: str, icon: str, href: str,
     )
 
 
+def user_block() -> rx.Component:
+    """Who is signed in, and "Sign out". Nothing while no plugin signs users in."""
+    return rx.cond(
+        AdminState.signed_in_user != "",
+        rx.hstack(
+            rx.icon("circle-user-round", size=17, color=SUBTLE_ICON,
+                    flex_shrink="0"),
+            rx.text(AdminState.signed_in_user, title=AdminState.signed_in_user,
+                    font_size="0.82rem", color=MUTED, overflow="hidden",
+                    text_overflow="ellipsis", white_space="nowrap",
+                    min_width="0", flex="1"),
+            rx.tooltip(
+                # Not a form: Reflex stops the normal submit of each form.
+                rx.icon_button(
+                    rx.icon("log-out", size=16),
+                    on_click=rx.call_script(
+                        f"fetch('{SIGN_OUT_PATH}', {{method: 'POST'}})"
+                        ".finally(() => location.assign('/'))"),
+                    variant="ghost", color=TEXT, margin="0",
+                    aria_label="Sign out"),
+                content="Sign out"),
+            spacing="2", align="center", width="100%",
+            # At the bottom of the window, also on a long page.
+            margin_top=rx.breakpoints(initial="0", lg="auto"),
+            position=rx.breakpoints(initial="static", lg="sticky"),
+            bottom="1.5rem", background=NAV_BACKGROUND))
+
+
 def footer_link(label: str, href: str) -> rx.Component:
     return rx.link(label, href=href, is_external=True, color=MUTED,
                    text_decoration="underline", text_underline_offset="2px",
@@ -2747,10 +2781,15 @@ def shell(content: rx.Component) -> rx.Component:
                         gap="0.2rem",
                         width="100%",
                     ),
+                    user_block(),
                     spacing="6",
                     align="start",
                     width="100%",
                 ),
+                # The list gets the full height, so the user is at the bottom.
+                display="flex",
+                # A long email must not make the page wider.
+                min_width="0",
                 padding=rx.breakpoints(initial="1rem", lg="1.5rem"),
                 border_right=rx.breakpoints(initial="none", lg=BORDER),
                 border_bottom=rx.breakpoints(initial=BORDER, lg="none"),
@@ -5703,6 +5742,7 @@ app = rx.App(
     ],
     head_components=[
         rx.el.link(rel="icon", type="image/svg+xml", href=FAVICON),
+        rx.el.script(PAGE_SCRIPT),
     ],
     # Serves the OAuth callback route on the same origin as the UI; Reflex
     # mounts itself underneath, so every other path still reaches the pages.
