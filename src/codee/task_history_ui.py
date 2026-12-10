@@ -13,6 +13,7 @@ from urllib.parse import quote
 import reflex as rx
 from pydantic import BaseModel
 from reflex.components.el import Div
+from reflex.components.react_router import ReactRouterLink
 from reflex_base.utils.imports import ImportVar
 from reflex_base.vars import VarData
 from reflex_base.vars.base import Var
@@ -274,6 +275,13 @@ class TaskHistoryState(rx.State):
                     if getattr(self, name) != value:
                         setattr(self, name, value)
             await asyncio.sleep(FOLLOW_INTERVAL)
+
+    @rx.event
+    def open_task(self, form: dict[str, Any]) -> Any:
+        """Open the task whose key a person wrote or pasted."""
+        key = "".join(form["key"].split()).upper()
+        if key:
+            return rx.redirect(history_url(key))
 
     @rx.event
     def toggle(self, entry_id: str) -> Any:
@@ -550,7 +558,7 @@ def _earlier_runs(saved: SavedPath, runs: list[TaskRun]) -> EarlierRuns:
         count=_count(len(runs), "earlier run"),
         results=" · ".join(f"{results[status]:,} {status}" for status in shown),
         start=runs[0].started_at, end=runs[-1].ended_at or runs[-1].started_at,
-        url=f"/runs?search={quote(key, safe='')}")
+        url=runs_url(key))
 
 
 def _moved_here(step: Step) -> str:
@@ -581,10 +589,19 @@ def history_url(key: str) -> str:
     return f"{TASK_HISTORY_ROUTE}?key={quote(key, safe='')}"
 
 
+def runs_url(search: str) -> str:
+    """The page Runs with this search."""
+    return f"/runs?search={quote(search, safe='')}" if search else "/runs"
+
+
 def _script(name: str) -> FunctionStringVar:
     """A function of codee_task_history.js."""
     return FunctionStringVar.create(name, _var_data=VarData(
         imports={SCRIPT.importable_path: [ImportVar(tag=name)]}))
+
+
+def _encoded(text: Var[str]) -> Var[str]:
+    return FunctionStringVar.create("encodeURIComponent").call(text).to(str)
 
 
 def _time(at: Var) -> Var[str]:
@@ -1004,9 +1021,43 @@ def _no_history() -> rx.Component:
                         f"older than {HISTORY_DAYS} days and Codee deleted it.")),
                     rx.el.p("Check the task key, or find the task in the list "
                             "of runs."))),
-            rx.link(rx.icon("search", size=15), "Find it in Runs", href="/runs",
-                    class_name="th-find"),
+            rx.link(rx.icon("search", size=15), "Find it in Runs",
+                    href=f"/runs?search={_encoded(key)}", class_name="th-find"),
             class_name="th-card th-empty"))
+
+
+def _back() -> rx.Component:
+    # Only the browser knows the page before, so it is shown after hydration.
+    # The key makes Reflex ask again when a different task opens.
+    page = _script("pageBefore").call(TaskHistoryState.key).to(dict[str, str])
+    return rx.link(rx.icon("arrow-left", size=15), page["name"],
+                   href=page["href"], class_name="th-back",
+                   custom_attrs={"onClick": _script("goBack")})
+
+
+def history_button(key: Var[str], **props: Any) -> rx.Component:
+    """Opens the history of a task from a different page. No key, no button."""
+    return rx.cond(key != "", rx.button(
+        ReactRouterLink.create(
+            rx.icon("route", size=14), "Task history",
+            to=f"{TASK_HISTORY_ROUTE}?key={_encoded(key)}",
+            aria_label=f"Task history of {key}"),
+        as_child=True, size="1", **props))
+
+
+def open_task_form() -> rx.Component:
+    """The field for the key of a task that is not on the screen."""
+    return rx.form(
+        rx.flex(
+            rx.el.label("Path of one task", html_for="open-task-key",
+                        style={"fontSize": "0.85rem", "whiteSpace": "nowrap"}),
+            rx.input(id="open-task-key", name="key", placeholder="DEMO-128",
+                     required=True, width="8.5rem",
+                     custom_attrs={"autoComplete": "off", "spellCheck": False}),
+            rx.button(rx.icon("route", size=15), "Open", type="submit",
+                      variant="outline"),
+            align="center", wrap="wrap", gap="0.5rem"),
+        on_submit=TaskHistoryState.open_task, width="auto")
 
 
 class _Page(Div):
@@ -1019,14 +1070,15 @@ def task_history_view(open_run: Any) -> rx.Component:
     is_check_old = ((TaskHistoryState.checked_at != "")
                     & (TaskHistoryState.check_age == ""))
     return _Page.create(
-        rx.link(rx.icon("arrow-left", size=15), "Dashboard", href="/",
-                class_name="th-back"),
-        rx.cond(TaskHistoryState.is_hydrated & TaskHistoryState.is_read, rx.match(
-            TaskHistoryState.found,
-            ("path", rx.fragment(
-                _page_head(), rx.cond(is_check_old, _old_check()),
-                _numbers_row(), _path(open_run),
-                rx.cond(TaskHistoryState.subtasks.length() > 0, _subtasks()))),
-            ("not_saved", _not_saved()),
-            _no_history())),
+        rx.cond(
+            TaskHistoryState.is_hydrated & TaskHistoryState.is_read,
+            rx.fragment(_back(), rx.match(
+                TaskHistoryState.found,
+                ("path", rx.fragment(
+                    _page_head(), rx.cond(is_check_old, _old_check()),
+                    _numbers_row(), _path(open_run),
+                    rx.cond(TaskHistoryState.subtasks.length() > 0,
+                            _subtasks()))),
+                ("not_saved", _not_saved()),
+                _no_history()))),
         class_name="th-page")

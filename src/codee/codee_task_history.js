@@ -27,3 +27,28 @@ export function goToCurrentStep() {
   step.scrollIntoView({ block: "center", inline: "center" });
   step.focus({ preventScroll: true });
 }
+
+const PAGES = { "": "Dashboard", "/runs": "Runs", "/workflow": "Workflow" };
+
+/** The address and the name of the page from which the user came, null for a new tab and in old browsers. */
+function previousPage() {
+  const { navigation } = window;
+  const address = navigation?.entries()[navigation.currentEntry.index - 1]?.url;
+  if (!address) return null;
+  const { pathname, search, searchParams } = new URL(address);
+  const path = pathname.replace(/\/$/, "");
+  const name = path === "/task-history" ? searchParams.get("key") : PAGES[path];
+  return name ? { href: pathname + search, name } : null;
+}
+
+export function pageBefore() {
+  return previousPage() ?? { href: "/", name: "Dashboard" };
+}
+
+/** Go back as the browser does. A new entry would make a circle between a story and its subtask. */
+export function goBack(event) {
+  const opensNewTab = event.ctrlKey || event.metaKey || event.shiftKey || event.altKey;
+  if (opensNewTab || !previousPage()) return;
+  event.preventDefault();
+  window.history.back();
+}

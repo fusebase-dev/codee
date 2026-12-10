@@ -1,11 +1,14 @@
 """Dashboard UI event tests."""
 
+import asyncio
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from codee.admin import (EFFORT_DEFAULT, AdminState, ModelOption, PeepStep,
-                         _context_summary, _highlight_parts, _run_preview,
-                         running_panel)
+import pytest
+
+from codee.admin import (EFFORT_DEFAULT, SERVICE, AdminState, ModelOption,
+                         PeepStep, _active_job, _context_summary, _highlight_parts,
+                         _run_preview, _run_record, running_panel)
 from codee.lib import runs_db
 from codee_main_context.context import CodeeMainContext
 
@@ -440,3 +443,64 @@ def test_the_workflow_model_is_shown_by_name_when_the_catalog_has_it() -> None:
     assert label("") == "Best available"
     assert label("claude-haiku-4-5") == "Claude Haiku 4.5"
     assert label("claude-next") == "claude-next"
+
+
+@pytest.mark.parametrize("trigger, message, key", [
+    ("issue", "/dev DEMO-1", "DEMO-1"),
+    ("cron", "/weekly-audit", ""),
+    ("email", "Subject: DEMO-1", ""),
+    ("mcp", "/dev DEMO-1", ""),  # a chat is not in the history of the task
+])
+def test_only_the_run_of_a_task_has_a_history(tmp_path, trigger, message,
+                                              key) -> None:
+    context = CodeeMainContext(data_dir=tmp_path)
+    runs_db.record_run("dev", trigger, "thread", "succeeded", message=message,
+                       main_context=context)
+    with patch("codee.admin.SERVICE.context", context):
+        (run,) = SERVICE.recent_runs()
+    assert _run_record(run, "").history_key == key
+
+
+@pytest.mark.parametrize("message, key", [
+    ("/dev DEMO-1", "DEMO-1"), ("/weekly-audit", ""), ("Hello DEMO-1", "")])
+def test_a_running_task_has_a_history_without_a_provider_link(
+        tmp_path, message, key) -> None:
+    context = CodeeMainContext(data_dir=tmp_path)
+    runs_db.start_job("thread", message, main_context=context)
+    with patch("codee.admin.SERVICE.context", context), \
+            patch("codee.admin.SERVICE.task_url", return_value=lambda key: ""):
+        (job,) = SERVICE.dashboard()["active"]
+        assert (_active_job(job).history_key, _active_job(job).task_url) == (key, "")
+
+
+@pytest.mark.parametrize("parameters, search", [
+    ({"search": "DEMO-145"}, "DEMO-145"), ({}, "before")])
+def test_the_address_can_have_the_search_of_the_runs(parameters, search) -> None:
+    class State(SimpleNamespace):
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_error) -> None:
+            pass
+
+    state = State(runs_watch=0, runs_query="before", runs=[],
+                  active_route="/runs", router=SimpleNamespace(
+                      url=SimpleNamespace(query_parameters=parameters)))
+
+    def fetch(_offset, _limit):
+        state.active_route = "/"  # the user leaves, and the loop ends
+        return [state.runs_query]
+
+    state._fetch_runs_page = fetch
+    with patch("codee.admin.asyncio.sleep", AsyncMock()):
+        asyncio.run(AdminState.poll_runs.fn(state))
+    assert state.runs == [search]
+
+
+@pytest.mark.parametrize("search, address", [
+    ("", "'/runs'"), ("it's 5%", "'/runs?search=it%27s%205%25'")])
+def test_a_new_search_is_in_the_address(search, address) -> None:
+    state = SimpleNamespace(_fetch_runs_page=Mock(return_value=[]))
+    with patch("codee.admin.rx.call_script") as call_script:
+        AdminState.search_runs.fn(state, search)
+    assert call_script.call_args.args[0].endswith(f", {address})")

@@ -13,7 +13,8 @@ from codee.admin_service import (
     AGENTS_FILE, TASKS_CHECKS, WORKFLOW_HIGHLIGHT_GROUPS, AdminService,
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
 from codee.task_history_ui import (
-    TASK_HISTORY_ROUTE, TaskHistoryState, task_history_view)
+    TASK_HISTORY_ROUTE, TaskHistoryState, history_button, open_task_form,
+    runs_url, task_history_view)
 from codee.workflow_graph import workflow_graph
 from codee_main_context.context import (
     DEFAULT_ISSUE_TYPES, TasksProvider, credential_field)
@@ -110,6 +111,7 @@ def _run_record(run: dict[str, Any], query: str) -> "RunRecord":
         task_url=url,
         preview_prefix=preview.rstrip()[:-len(key)] if linked else preview,
         preview_task_url=url if linked else "",
+        history_key=key if run["trigger_type"] == "issue" else "",
         preview_parts=_highlight_parts(preview, query),
         message_parts=_highlight_parts(message, query),
         user_message_parts=_highlight_parts(
@@ -356,6 +358,8 @@ class ActiveJob(BaseModel):
     # provider shows it. Both empty unless the provider can address it.
     task_key: str = ""
     task_url: str = ""
+    # The task whose history has this run, also if the provider has no link.
+    history_key: str = ""
     # Who is doing the work: the coding agent's display name, and the model the
     # triggering skill asked for. ``model`` is empty when the skill named none,
     # which the row reads as the agent running on its own default.
@@ -414,6 +418,7 @@ def _active_job(job: dict[str, Any]) -> ActiveJob:
         prompt_prefix=message.rstrip()[:-len(key)] if linked else message,
         task_key=key if linked else "",
         task_url=url if linked else "",
+        history_key=key,
         elapsed_label=job["elapsed_label"],
         viewer_url=(SERVICE.session_viewer.format(session_id=job["session_id"])
                     if SERVICE.session_viewer and job.get("session_id") else ""),
@@ -552,6 +557,8 @@ class RunRecord(BaseModel):
     # link that key in place. ``preview_task_url`` is empty when it can't.
     preview_prefix: str = ""
     preview_task_url: str = ""
+    # The task whose history has this run, empty for a chat, a cron job etc.
+    history_key: str = ""
     preview_parts: list[RunTextPart] = []
     message_parts: list[RunTextPart] = []
     user_message_parts: list[RunTextPart] = []
@@ -1608,10 +1615,15 @@ class AdminState(rx.State):
         self.runs_loading = False
         self.runs = self._fetch_runs_page(0)
 
-    def search_runs(self, value: str) -> None:
+    def search_runs(self, value: str) -> Any:
         self.runs_query = value
         self.runs_loading = False
         self.runs = self._fetch_runs_page(0)
+        # Keep the address the same as the search, for Back and for a reload.
+        # The user can be on a different page already.
+        return rx.call_script(
+            "if (location.pathname.startsWith('/runs'))"
+            f" history.replaceState(history.state, '', '{runs_url(value)}')")
 
     def load_more_runs(self) -> None:
         if self.runs_loading or not self.runs_has_more:
@@ -2882,7 +2894,7 @@ def active_prompt(job: ActiveJob) -> rx.Component:
                     color=ACCENT, text_decoration="underline"),
         ),
         font_weight="600", font_family=MONO, font_size="0.9rem",
-        width="100%", overflow="hidden", text_overflow="ellipsis",
+        max_width="100%", overflow="hidden", text_overflow="ellipsis",
         white_space="nowrap", custom_attrs={"title": job.message},
     )
 
@@ -2891,11 +2903,14 @@ def active_job_row(job: ActiveJob) -> rx.Component:
     return rx.flex(
         live_dot(),
         rx.vstack(
-            active_prompt(job),
+            rx.flex(active_prompt(job),
+                    history_button(job.history_key, variant="ghost", margin="0"),
+                    align="center", wrap="wrap", gap="0 0.5rem", width="100%"),
             running_agent_line(job),
             spacing="1",
             align="start",
-            flex="1",
+            # On a phone, the time and the buttons go below the prompt.
+            flex="1 1 12rem",
             min_width="0",
         ),
         elapsed_pill(job.elapsed_label),
@@ -2919,6 +2934,7 @@ def active_job_row(job: ActiveJob) -> rx.Component:
         ),
         gap="0.85rem",
         align="center",
+        wrap="wrap",
         padding="0.85rem 1rem",
         background=RUNNING_BACKGROUND,
         border=BORDER,
@@ -3253,6 +3269,7 @@ def run_tile(run: RunRecord) -> rx.Component:
             rx.cond(has_details, rx.button(
                 rx.icon("info", size=14), "Run info", variant="soft",
                 size="1", on_click=AdminState.open_run_detail(run))),
+            history_button(run.history_key, variant="soft"),
             rx.spacer(),
             rx.cond(run.viewer_url != "", rx.link(
                 rx.icon("external-link", size=16), href=run.viewer_url,
@@ -4175,6 +4192,8 @@ def run_row(run: RunRecord) -> rx.Component:
                           run.preview, run.preview_parts, color=MUTED),
                       rx.cond(run.error != "", rx.text(
                           run.error, color="#b42318", font_size="0.85rem")),
+                      history_button(run.history_key, variant="soft",
+                                     margin_bottom="0.75rem"),
                       spacing="2", align="start", flex="1"),
             rx.badge(run.trigger_type, variant="outline"),
             rx.cond(run.viewer_url != "", rx.link(rx.icon("external-link", size=16), href=run.viewer_url,
@@ -4406,10 +4425,11 @@ def workflow_running_line(line: rx.Var[str]) -> rx.Component:
 def workflow_page() -> rx.Component:
     return shell(rx.vstack(
         rx.flex(
-            page_header(
+            rx.box(page_header(
                 "Workflow",
                 "Status transitions per work item, inferred from issue-trigger skills."),
-            rx.spacer(),
+                flex="1 1 18rem"),
+            open_task_form(),
             rx.vstack(
                 rx.hstack(
                     model_select(
@@ -4440,6 +4460,7 @@ def workflow_page() -> rx.Component:
                 max_width="100%",
             ),
             align="start",
+            justify=rx.breakpoints(initial="start", md="end"),
             wrap="wrap",
             gap="1rem",
             width="100%",

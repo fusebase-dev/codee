@@ -430,3 +430,12 @@ def test_one_detail_is_open_at_a_time() -> None:
                            ("line-2", "")):
         reads = ui.TaskHistoryState.toggle.fn(state, entry)
         assert (state.open, bool(reads)) == (is_open, bool(is_open))
+
+
+@pytest.mark.parametrize("text, address", [
+    (" demo - 128\t", "/task-history?key=DEMO-128"),
+    ("4312", "/task-history?key=4312"), ("a&b", "/task-history?key=A%26B"),
+    ("  ", None)])
+def test_a_key_that_a_person_wrote(text, address) -> None:
+    with patch("codee.task_history_ui.rx.redirect", lambda path: path):
+        assert ui.TaskHistoryState.open_task.fn(None, {"key": text}) == address
