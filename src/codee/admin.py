@@ -14,7 +14,7 @@ from codee.admin_service import (
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
 from codee.workflow_graph import workflow_graph
 from codee_main_context.context import (
-    DEFAULT_ISSUE_TYPES, TasksProvider, credential_field)
+    DEFAULT_ISSUE_TYPES, SettingsError, TasksProvider, credential_field)
 from codee_plugin_abstract.plugin import (
     FieldOption, format_field_options, parse_field_options)
 
@@ -1666,6 +1666,8 @@ class AdminState(rx.State):
         self.workflow_model_query = ""
         try:
             SERVICE.save_workflow_model(self.workflow_agent, model_id.strip())
+        except SettingsError as error:
+            return rx.toast.error(str(error))
         except OSError as error:
             return rx.toast.error(f"Could not save the model: {error}")
         self._show_workflow_model()
@@ -1882,7 +1884,9 @@ class AdminState(rx.State):
     def start_plugin_sign_in(self, name: str) -> Any:
         # Unsaved settings would be what the sign-in needs (tenant, client),
         # so they are saved first.
-        self.save_plugin_settings(name)
+        error = self._persist_plugin_settings(name)
+        if error:
+            return rx.toast.error(error)
         started, result = SERVICE.start_plugin_sign_in(name)
         if not started:
             return rx.toast.error(result)
@@ -1895,18 +1899,30 @@ class AdminState(rx.State):
         return rx.toast.success(message)
 
     def set_plugin_enabled(self, name: str, enabled: bool) -> Any:
-        message = SERVICE.set_plugin_enabled(name, enabled)
+        try:
+            message = SERVICE.set_plugin_enabled(name, enabled)
+        except SettingsError as error:
+            return rx.toast.error(str(error))
         self.load_plugins_page()
         # Its skills just came or went, and with them any conflicts.
         self.load_skill_conflicts()
         return rx.toast.success(message)
 
+    def _persist_plugin_settings(self, name: str) -> str:
+        """Write the settings of a card. Returns an error message, or '' when saved."""
+        try:
+            for section in self.plugin_sections:
+                if section.name == name:
+                    SERVICE.save_plugin_settings(
+                        name, {item.key: item.value for item in section.fields})
+        except SettingsError as error:
+            return str(error)
+        return ""
+
     def save_plugin_settings(self, name: str) -> Any:
-        for section in self.plugin_sections:
-            if section.name == name:
-                SERVICE.save_plugin_settings(
-                    name, {item.key: item.value for item in section.fields})
-        return rx.toast.success(f"Saved {name} settings")
+        error = self._persist_plugin_settings(name)
+        return (rx.toast.error(error) if error
+                else rx.toast.success(f"Saved {name} settings"))
 
     def set_plugin_setting(self, plugin: str, key: str, value: str) -> None:
         self.plugin_sections = [
@@ -2462,17 +2478,20 @@ class AdminState(rx.State):
              for item in self.work_items])
         if error:
             return error
-        SERVICE.save_settings(
-            self.tasks_provider,
-            self.coding_agent,
-            parallel_agents,
-            self._credentials(),
-            work_items,
-            work_item_queries,
-            self._task_filter(),
-            self.claude_code_rotate_keys,
-            self.github_copilot_prompt_prefix,
-        )
+        try:
+            SERVICE.save_settings(
+                self.tasks_provider,
+                self.coding_agent,
+                parallel_agents,
+                self._credentials(),
+                work_items,
+                work_item_queries,
+                self._task_filter(),
+                self.claude_code_rotate_keys,
+                self.github_copilot_prompt_prefix,
+            )
+        except SettingsError as error:
+            return str(error)
         # Saving is what picks the first account when rotation has just been
         # switched on, so the badge has to be redrawn from what that decided.
         self.load_claude_code_accounts()

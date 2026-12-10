@@ -63,6 +63,7 @@ from codee_main_context.context import (
     load_settings,
     memory_dir,
     project_root,
+    read_settings,
     save_settings,
     skills_dir,
     work_item_mappings,
@@ -1224,13 +1225,13 @@ class AdminService:
 
     def save_workflow_model(self, agent: str, model: str) -> None:
         """Store the model to generate the workflow with; empty clears it."""
-        models = dict(self.context.settings.workflow_models)
+        current = self._settings_to_change()
+        models = dict(current.workflow_models)
         if model:
             models[agent] = model
         else:
             models.pop(agent, None)
-        self.context.settings = replace(
-            self.context.settings, workflow_models=models)
+        self.context.settings = replace(current, workflow_models=models)
         save_settings(self.data_dir, self.context.settings)
 
     def _workflow_models(self, best_models: Iterable[str]) -> list[str]:
@@ -2431,6 +2432,15 @@ class AdminService:
         self.context.settings = load_settings(self.data_dir)
         return self.context.settings
 
+    def _settings_to_change(self) -> Settings:
+        """The settings on disk, for a save that changes one part of them.
+
+        The pages and the API routes each have their own AdminService, so the
+        copy in memory can be old. Raises SettingsError for a damaged file.
+        """
+        self.context.settings = read_settings(self.data_dir)
+        return self.context.settings
+
     def issue_types(self) -> tuple[str, ...]:
         """The Codee work items skills may trigger on, per the saved settings.
 
@@ -2490,7 +2500,7 @@ class AdminService:
         claude_code_rotate_keys: bool = False,
         github_copilot_prompt_prefix: str | None = None,
     ) -> None:
-        current = self.context.settings
+        current = self._settings_to_change()
         all_credentials = dict(current.credentials)
         all_credentials[tasks_provider] = credentials
         # Like the credentials: only the selected provider's mapping is being
@@ -2538,7 +2548,7 @@ class AdminService:
         A plugin that is turned off still lists the skills it would install,
         read from the plugin rather than from what is linked right now.
         """
-        stored = self.context.settings.plugin_settings
+        stored = self.load_settings().plugin_settings
         disabled = set(disabled_plugin_names(
             self.plugins, self.context.settings))
         triggers: dict[str, list[str]] = {}
@@ -2755,7 +2765,7 @@ class AdminService:
         Its skills are linked or unlinked right away. The executor picks the
         change up on its next tick, which is when its triggers start or stop.
         """
-        current = self.context.settings
+        current = self._settings_to_change()
         # Both lists record the choice, so it holds whatever the plugin's
         # default is.
         disabled = [plugin for plugin in current.disabled_plugins
@@ -2770,7 +2780,7 @@ class AdminService:
         return f"{name} turned {'on' if enabled else 'off'}"
 
     def save_plugin_settings(self, name: str, values: dict[str, str]) -> None:
-        current = self.context.settings
+        current = self._settings_to_change()
         self.context.settings = replace(current, plugin_settings={
             **current.plugin_settings,
             name: {key: value.strip() for key, value in values.items()}})

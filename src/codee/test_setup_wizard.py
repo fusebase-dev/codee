@@ -3,7 +3,8 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import MagicMock, patch
 
-from codee_main_context.context import CodingAgent, Settings, TasksProvider
+from codee_main_context.context import (
+    CodingAgent, Settings, SettingsError, TasksProvider)
 
 from codee import setup_wizard
 
@@ -324,6 +325,18 @@ class WaitForAdminUiTest(unittest.TestCase):
 
 
 class RunTest(unittest.TestCase):
+    def test_a_damaged_settings_file_stops_before_the_questions(self) -> None:
+        output = io.StringIO()
+        with redirect_stdout(output), \
+                patch("codee.admin_service.AdminService") as service, \
+                patch.object(setup_wizard, "read_settings",
+                             side_effect=SettingsError), \
+                patch.object(setup_wizard, "choose_coding_agent") as choose:
+            self.assertEqual(setup_wizard.run(setup_wizard.Path("."), 8501), 1)
+        service.assert_not_called()
+        choose.assert_not_called()
+        self.assertIn("Codee cannot read its settings.", output.getvalue())
+
     def test_terminal_setup_shows_guides_even_if_not_connected(self) -> None:
         for configured in (True, False):
             with self.subTest(configured=configured):

@@ -211,34 +211,53 @@ def settings_file(data_dir: Path) -> Path:
     return Path(data_dir) / "settings.json"
 
 
+class SettingsError(Exception):
+    """``settings.json`` is there, but Codee cannot use it. The text is for the user."""
+
+    def __init__(self) -> None:
+        super().__init__("Codee cannot read its settings. Correct "
+                         ".codee/settings.json on the Codee host.")
+
+
+def read_settings(data_dir: Path) -> Settings:
+    """Settings from ``settings.json``, or the defaults if there is no file.
+
+    Raises :class:`SettingsError` for a file that Codee cannot use. Use this
+    before a save: a save that starts from the defaults deletes all credentials.
+    """
+    try:
+        data = json.loads(settings_file(data_dir).read_text())
+        return Settings(
+            tasks_provider=TasksProvider(data["tasks_provider"]),
+            coding_agent=CodingAgent(
+                data.get("coding_agent", CodingAgent.CLAUDE_CODE.value)),
+            github_copilot_prompt_prefix=str(
+                data.get("github_copilot_prompt_prefix", "")),
+            credentials=data.get("credentials", {}),
+            work_item_types=data.get("work_item_types", {}),
+            work_item_queries=data.get("work_item_queries", {}),
+            task_filters=data.get("task_filters", {}),
+            plugin_settings=data.get("plugin_settings", {}),
+            disabled_plugins=[str(name) for name in
+                              data.get("disabled_plugins", [])],
+            enabled_plugins=[str(name) for name in
+                             data.get("enabled_plugins", [])],
+            workflow_models=data.get("workflow_models", {}),
+            claude_code_rotate_keys=bool(
+                data.get("claude_code_rotate_keys", False)),
+            max_parallel_agents=max(1, int(data.get("max_parallel_agents", 3))))
+    except FileNotFoundError:
+        return Settings()
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise SettingsError from error
+
+
 def load_settings(data_dir: Path) -> Settings:
-    """Load Settings from ``settings.json`` in data_dir, or defaults if absent."""
-    path = settings_file(data_dir)
-    if path.exists():
-        try:
-            data = json.loads(path.read_text())
-            return Settings(
-                tasks_provider=TasksProvider(data["tasks_provider"]),
-                coding_agent=CodingAgent(
-                    data.get("coding_agent", CodingAgent.CLAUDE_CODE.value)),
-                github_copilot_prompt_prefix=str(
-                    data.get("github_copilot_prompt_prefix", "")),
-                credentials=data.get("credentials", {}),
-                work_item_types=data.get("work_item_types", {}),
-                work_item_queries=data.get("work_item_queries", {}),
-                task_filters=data.get("task_filters", {}),
-                plugin_settings=data.get("plugin_settings", {}),
-                disabled_plugins=[str(name) for name in
-                                  data.get("disabled_plugins", [])],
-                enabled_plugins=[str(name) for name in
-                                 data.get("enabled_plugins", [])],
-                workflow_models=data.get("workflow_models", {}),
-                claude_code_rotate_keys=bool(
-                    data.get("claude_code_rotate_keys", False)),
-                max_parallel_agents=max(1, int(data.get("max_parallel_agents", 3))))
-        except (json.JSONDecodeError, OSError, KeyError, ValueError):
-            pass
-    return Settings()
+    """Like :func:`read_settings`, but a file that Codee cannot use gives the defaults."""
+    try:
+        return read_settings(data_dir)
+    except SettingsError:
+        return Settings()
 
 
 def save_settings(data_dir: Path, settings: Settings) -> None:

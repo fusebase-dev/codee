@@ -30,8 +30,8 @@ from codee_agent_claude_code.usage import (
     Usage, UsageRateLimited, UsageUnavailable)
 from codee_database import claude_code_accounts
 from codee_main_context.context import (
-    CodeeMainContext, CodingAgent, Settings, TasksProvider, load_settings,
-    save_settings)
+    CodeeMainContext, CodingAgent, Settings, SettingsError, TasksProvider,
+    load_settings, save_settings)
 
 
 def _empty_workflow() -> dict:
@@ -4220,6 +4220,7 @@ class AdminServicePluginTest(unittest.TestCase):
             "x-codee-trigger: issue\nx-codee-issue-status: [Ready, Review]\n"
             "x-codee-issue-type: story\n---\nBody\n")
         self.service = AdminService.__new__(AdminService)
+        self.service.root = root
         self.service.skills_dir = self.skills_dir
         self.service.data_dir = root
         self.service.context = CodeeMainContext(data_dir=root)
@@ -4262,8 +4263,8 @@ class AdminServicePluginTest(unittest.TestCase):
         self.assertNotIn("x-other", frontmatter)
 
     def test_plugin_settings_are_saved_and_kept_by_the_settings_page(self) -> None:
-        self.service.context.settings = Settings(
-            plugin_settings={"gone": {"key": "kept"}})
+        save_settings(self.service.data_dir, Settings(
+            plugin_settings={"gone": {"key": "kept"}}))
         self.service.save_plugin_settings("acme", {"token": " t "})
         with patch.object(self.service, "_reconcile_claude_code_account"):
             self.service.save_settings("jira", "claude_code", 3, {})
@@ -4276,6 +4277,15 @@ class AdminServicePluginTest(unittest.TestCase):
         self.assertEqual(section["skills"], "acme-develop")
         self.assertEqual(section["fields"][0]["value"], "t")
         self.assertTrue(section["enabled"])
+
+    def test_the_plugins_page_shows_what_is_on_disk(self) -> None:
+        save_settings(self.service.data_dir, Settings(
+            disabled_plugins=["acme"], plugin_settings={"acme": {"token": "t"}}))
+
+        section = self.service.plugin_sections()[0]
+
+        self.assertFalse(section["enabled"])
+        self.assertEqual(section["fields"][0]["value"], "t")
 
     def test_the_workflow_model_is_kept_by_the_settings_page(self) -> None:
         self.service.save_workflow_model("claude_code", "sonnet")
@@ -4342,6 +4352,91 @@ class AdminServicePluginTest(unittest.TestCase):
         self.assertTrue((self.skills_dir / "acme-develop").is_symlink())
         self.assertEqual(
             load_settings(self.service.data_dir).disabled_plugins, [])
+
+
+class AdminServiceSaveSettingsTest(unittest.TestCase):
+    """A save changes its own part of settings.json and keeps all other parts."""
+
+    SAVES = {
+        "save_workflow_model":
+            lambda service: service.save_workflow_model("codex", "gpt"),
+        "save_settings":
+            lambda service: service.save_settings("jira", "codex", 5, {}),
+        "set_plugin_enabled":
+            lambda service: service.set_plugin_enabled("teams", False),
+        "save_plugin_settings":
+            lambda service: service.save_plugin_settings("teams", {"a": "b"}),
+    }
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.file = self.root / "settings.json"
+        reconcile = patch.object(AdminService, "_reconcile_claude_code_account")
+        reconcile.start()
+        self.addCleanup(reconcile.stop)
+
+    def _service(self) -> AdminService:
+        from codee.lib.plugins import build_plugins
+
+        service = AdminService.__new__(AdminService)
+        service.root = service.data_dir = self.root
+        service.skills_dir = self.root / "skills"
+        service.context = CodeeMainContext(
+            data_dir=self.root, settings=load_settings(self.root))
+        service.plugins = build_plugins([])
+        return service
+
+    def test_a_save_keeps_what_a_different_service_saved(self) -> None:
+        for name, save in self.SAVES.items():
+            with self.subTest(save=name):
+                save_settings(self.root, Settings())
+                first, second = self._service(), self._service()
+                first.set_plugin_enabled("microsoft", True)
+                first.save_plugin_settings("microsoft", {"tenant": "t"})
+
+                save(second)
+
+                stored = load_settings(self.root)
+                self.assertIn("microsoft", stored.enabled_plugins)
+                self.assertEqual(stored.plugin_settings["microsoft"],
+                                 {"tenant": "t"})
+                self.assertEqual(stored, second.context.settings)
+                self.assertTrue({
+                    "save_workflow_model":
+                        stored.workflow_models == {"codex": "gpt"},
+                    "save_settings": stored.max_parallel_agents == 5,
+                    "set_plugin_enabled": stored.disabled_plugins == ["teams"],
+                    "save_plugin_settings":
+                        stored.plugin_settings.get("teams") == {"a": "b"},
+                }[name])
+
+    def test_a_save_does_not_touch_a_damaged_file(self) -> None:
+        damaged = {
+            "broken JSON": '{"credentials": {"jira": {"api_token": "secret"}',
+            "empty file": "",
+            "unknown coding agent":
+                '{"tasks_provider": "jira", "coding_agent": "unknown"}',
+            "unknown tasks provider": '{"tasks_provider": "trello"}',
+            "no tasks provider": '{"coding_agent": "codex"}',
+            "text in a number":
+                '{"tasks_provider": "jira", "max_parallel_agents": "many"}',
+        }
+        for reason, text in damaged.items():
+            for name, save in self.SAVES.items():
+                with self.subTest(reason=reason, save=name):
+                    self.file.write_text(text)
+                    with self.assertRaises(SettingsError):
+                        save(self._service())
+                    self.assertEqual(self.file.read_bytes(), text.encode())
+
+    def test_a_save_makes_the_file_if_there_is_none(self) -> None:
+        for name, save in self.SAVES.items():
+            with self.subTest(save=name):
+                self.file.unlink(missing_ok=True)
+                save(self._service())
+                self.assertTrue(self.file.exists())
 
 
 class AdminServicePluginSignInTest(unittest.TestCase):

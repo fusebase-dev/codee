@@ -4,9 +4,9 @@ import unittest
 from pathlib import Path
 
 from codee_main_context.context import (
-    Settings, TasksProvider, WorkItemMapping, codee_issue_types,
-    codee_work_items, load_settings, save_settings, task_filter,
-    work_item_mappings)
+    Settings, SettingsError, TasksProvider, WorkItemMapping,
+    codee_issue_types, codee_work_items, load_settings, read_settings,
+    save_settings, task_filter, work_item_mappings)
 
 
 def _types(settings: Settings,
@@ -14,6 +14,27 @@ def _types(settings: Settings,
     """The mappings as "work item -> its types", which most of these assert on."""
     return {mapping.name: list(mapping.types)
             for mapping in work_item_mappings(settings, provider)}
+
+
+class ReadSettingsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def test_no_file_gives_the_defaults(self) -> None:
+        self.assertEqual(read_settings(self.directory), Settings())
+
+    def test_a_file_that_codee_cannot_use_raises_and_loads_as_defaults(self) -> None:
+        for text in ("{broken", "", "[]", "null", "{}",
+                     '{"tasks_provider": "trello"}',
+                     '{"tasks_provider": "jira", "coding_agent": "unknown"}',
+                     '{"tasks_provider": "jira", "max_parallel_agents": "many"}'):
+            with self.subTest(text=text):
+                (self.directory / "settings.json").write_text(text)
+                with self.assertRaises(SettingsError):
+                    read_settings(self.directory)
+                self.assertEqual(load_settings(self.directory), Settings())
 
 
 class WorkItemMappingsTest(unittest.TestCase):

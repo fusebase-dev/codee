@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 from codee.admin import (EFFORT_DEFAULT, AdminState, ModelOption, PeepStep,
                          _context_summary, _highlight_parts, _run_preview,
                          running_panel)
+from codee_main_context.context import SettingsError
 
 
 def test_pause_with_running_agents_explains_they_will_finish() -> None:
@@ -406,6 +407,44 @@ def test_choosing_a_workflow_model_saves_it_for_the_agent_shown() -> None:
     save.assert_called_once_with("codex", "gpt-6-astra")
     state._show_workflow_model.assert_called_once_with()
     assert state.workflow_model_query == ""
+
+
+def test_a_damaged_settings_file_is_an_error_on_each_page_that_saves() -> None:
+    section = SimpleNamespace(name="teams", fields=[])
+    state = SimpleNamespace(
+        workflow_agent="codex", workflow_model_query="", plugin_sections=[section],
+        max_parallel_agents="3", work_items=[], tasks_provider="jira",
+        coding_agent="codex", claude_code_rotate_keys=False,
+        github_copilot_prompt_prefix="", _credentials=dict, _task_filter=str)
+    state._persist_settings = lambda: AdminState._persist_settings(state)
+    state._persist_plugin_settings = (
+        lambda name: AdminState._persist_plugin_settings(state, name))
+    clicks = {
+        "save_workflow_model": lambda: AdminState.choose_workflow_model.fn(state, "m"),
+        "save_settings": lambda: AdminState.save_settings.fn(state),
+        "set_plugin_enabled":
+            lambda: AdminState.set_plugin_enabled.fn(state, "teams", True),
+        "save_plugin_settings":
+            lambda: AdminState.save_plugin_settings.fn(state, "teams"),
+    }
+    for save, click in clicks.items():
+        with patch(f"codee.admin.SERVICE.{save}", side_effect=SettingsError), \
+                patch("codee.admin.normalize_work_items", return_value=({}, {}, "")), \
+                patch("codee.admin.rx.toast.success") as success, \
+                patch("codee.admin.rx.toast.error") as error:
+            click()
+        success.assert_not_called()
+        error.assert_called_once_with(
+            "Codee cannot read its settings. Correct .codee/settings.json "
+            "on the Codee host.")
+
+    # The sign-in of a plugin saves first, so it must not go on either.
+    with patch("codee.admin.SERVICE.save_plugin_settings", side_effect=SettingsError), \
+            patch("codee.admin.SERVICE.start_plugin_sign_in") as start, \
+            patch("codee.admin.rx.toast.error") as error:
+        AdminState.start_plugin_sign_in.fn(state, "teams")
+    start.assert_not_called()
+    error.assert_called_once()
 
 
 def test_the_workflow_model_hint_lists_what_is_tried_in_order() -> None:
