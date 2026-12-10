@@ -43,6 +43,8 @@ from codee.lib.plugins import (
     LoadedPlugins, active_plugins, disabled_plugin_names, load_plugins,
     plugin_skill_sources, sync_plugin_mcp as write_plugin_mcp, sync_plugin_skills)
 from codee.lib.runtime_control import is_paused, set_paused
+from codee.lib.task_history import SavedPath
+from codee.lib.task_path import Workflow
 from codee.lib.trigger_cron_skills import request_force_run
 from codee.lib.trigger_issue_skills import (
     IssueTriggeredSkill,
@@ -59,6 +61,7 @@ from codee_main_context.context import (
     TasksProvider,
     WorkItemMapping,
     codee_issue_types,
+    codee_work_items,
     data_dir,
     load_settings,
     memory_dir,
@@ -1410,6 +1413,39 @@ class AdminService:
             return None
         self._workflow_cache = (fingerprint, workflow)
         return workflow
+
+    def task_workflow(self, saved: SavedPath) -> Workflow:
+        """The workflow in which the path of one task is shown.
+
+        It is the stored graph, also after a skill changed: to open a task must
+        not start a coding agent. With no graph, the path has its own order.
+        """
+        settings = load_settings(self.data_dir)
+        skills = find_issue_triggered_skills(
+            self.skills_dir, codee_issue_types(settings))
+        work_items = codee_work_items(work_item_mappings(settings))
+        # A subtask moves through the workflow of its parent.
+        work_item = (work_items.get(saved.parent_type.casefold())
+                     or work_items.get(saved.task.type.casefold()))
+        if work_item is None and saved.runs:
+            # A work item that is selected by a query has no types.
+            name = saved.runs[-1].skill_name
+            work_item = next((skill.issue_type for skill in skills
+                              if name in (skill.name, skill.slug)), None)
+        triggers = {status.casefold() for skill in skills
+                    if skill.issue_type == work_item
+                    for status in skill.statuses}
+        try:
+            stored = json.loads(self._workflow_cache_path().read_text())
+            nodes = [node for node in stored["workflow"][work_item]["nodes"]
+                     if node["id"].startswith("status-")]
+            order = tuple(node["data"]["label"] for node in nodes)
+            # The graph marks each status that waits for a person.
+            final = {node["data"]["label"].casefold() for node in nodes
+                     if "workflow-node--human" not in node["className"]}
+        except (OSError, ValueError, KeyError, TypeError):
+            order, final = (), set()
+        return Workflow(order, frozenset(triggers), frozenset(final - triggers))
 
     def _store_workflow(self, fingerprint: str, workflow: dict[str, Any]) -> None:
         """Persist the graph for the next admin process; failing is not fatal."""

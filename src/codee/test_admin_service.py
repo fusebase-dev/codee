@@ -24,6 +24,8 @@ from codee.admin_service import (
     issue_prompt_task, normalize_work_items, parse_skill, relative_age_label,
     repository_name)
 from codee.lib import runs_db
+from codee.lib.task_history import SavedPath, TaskRun
+from codee.lib.task_path import Workflow
 from codee_agent_claude_code import oauth as claude_oauth
 from codee_agent_claude_code.account import AccountUnavailable
 from codee_agent_claude_code.usage import (
@@ -32,6 +34,7 @@ from codee_database import claude_code_accounts
 from codee_main_context.context import (
     CodeeMainContext, CodingAgent, Settings, TasksProvider, load_settings,
     save_settings)
+from codee_tasks_abstract.history import TaskHistory
 
 
 def _empty_workflow() -> dict:
@@ -2261,6 +2264,64 @@ class AdminServiceIssueTriggerTest(unittest.TestCase):
                 self.assertEqual(restarted.generate_workflow(), regenerated)
 
             self.assertEqual(generate.call_count, 1)
+
+
+class TaskWorkflowTest(unittest.TestCase):
+    """The workflow in which the page Task history shows one task."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.service = AdminService.__new__(AdminService)
+        self.service.skills_dir = _write_issue_skill(root)
+        self.service.data_dir = root / ".codee"
+        self.service.data_dir.mkdir()
+        graph = {
+            "nodes": [
+                {"id": "status-0", "data": {"label": "READY"},
+                 "className": "workflow-node"},
+                {"id": "status-1", "data": {"label": "Review"},
+                 "className": "workflow-node workflow-node--human"},
+                {"id": "status-2", "data": {"label": "Released"},
+                 "className": "workflow-node"},
+                {"id": "return-route-0", "data": {"label": ""},
+                 "className": "workflow-route"}],
+            "edges": [], "warnings": []}
+        # Stored for other skills: the page must not start an agent.
+        self.service._store_workflow(
+            "old", {**_empty_workflow(), "story": graph})
+
+    def _workflow(self, type: str, parent_type: str = "", skill: str = ""):
+        runs = [TaskRun(1, skill, "s", "succeeded", "", "", "")] if skill else []
+        return self.service.task_workflow(SavedPath(
+            TaskHistory("DEMO-1", "", "", "", type, "", ""), runs, [],
+            parent_type, []))
+
+    def test_the_stored_graph_of_the_work_item(self) -> None:
+        story = Workflow(("READY", "Review", "Released"), frozenset({"ready"}),
+                         frozenset({"released"}))
+
+        self.assertEqual(self._workflow("Story"), story)
+        self.assertEqual(self._workflow("Task"), Workflow())
+        # A subtask has the workflow of its parent, if Codee works on it.
+        self.assertEqual(self._workflow("Sub-task", "story"), story)
+        self.assertEqual(self._workflow("Story", "Epic"), story)
+
+    def test_a_work_item_without_types_is_known_by_its_last_run(self) -> None:
+        self.assertEqual(self._workflow("Idea", skill="develop").order,
+                         ("READY", "Review", "Released"))
+        self.assertEqual(self._workflow("Idea", skill="deleted"), Workflow())
+
+    def test_without_a_graph_the_skills_still_count(self) -> None:
+        path = self.service.data_dir / "workflow.json"
+        for content in ("{ not json", "[]", '{"workflow": {"story": {}}}'):
+            path.write_text(content)
+            self.assertEqual(self._workflow("Story"),
+                             Workflow((), frozenset({"ready"})))
+        path.unlink()
+        self.assertEqual(self._workflow("Story"),
+                         Workflow((), frozenset({"ready"})))
 
 
 class AdminServiceWorkflowModelTest(unittest.TestCase):

@@ -66,6 +66,14 @@ def test_a_saved_task_is_read_back(ctx):
     assert task_history.read_path(ctx, "DEMO-2") is None
 
 
+def test_a_subtask_knows_the_type_of_its_saved_parent(ctx):
+    _save(ctx, _task(type="Story"), _task("DEMO-2", "DEMO-1"))
+    _save(ctx, _task("DEMO-3", "DEMO-99"))
+
+    assert [task_history.read_path(ctx, key).parent_type
+            for key in ("DEMO-1", "DEMO-2", "DEMO-3")] == ["", "Story", ""]
+
+
 def test_an_unknown_author_stays_unknown(ctx):
     _save(ctx, _task(moves=[TaskMove(_at(0), "New", "Anna", None)],
                      comments=[TaskComment("1", _at(1), "Anna", None, "a", "a")]))
@@ -191,7 +199,7 @@ def test_a_run_in_progress_becomes_one_finished_run(ctx):
                                main_context=ctx)
     _save(ctx, _task(), _task("DEMO-2", "DEMO-1"))
     running = task_history.TaskRun(None, "developer", "session-1", "running",
-                                   _at(1), None)
+                                   _at(1), None, "")
     assert task_history.read_path(ctx, "DEMO-1").runs == [running]
     assert task_history.read_path(ctx, "DEMO-2").runs == []
     assert task_history.read_path(ctx, "DEMO-2").parent_runs == [running]
@@ -199,7 +207,8 @@ def test_a_run_in_progress_becomes_one_finished_run(ctx):
     runs_db.finish_job(job_id, main_context=ctx)
     _run(ctx)
 
-    finished = replace(running, id=1, status="succeeded", ended_at=_at(2))
+    finished = replace(running, id=1, status="succeeded", ended_at=_at(2),
+                       answer="A long answer")
     assert task_history.read_path(ctx, "DEMO-1").runs == [finished]
     assert task_history.task_runs(ctx, "DEMO-1") == [finished]
 

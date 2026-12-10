@@ -24,12 +24,13 @@ from codee.lib import runs_db
 _RUN_TASK = "substr(message, instr(message, ' ') + 1)"
 
 _FINISHED_RUNS = (
-    "SELECT id, skill_name, session_id, status, started_at, ended_at"
+    "SELECT id, skill_name, session_id, status, started_at, ended_at,"
+    " substr(coalesce(response, ''), 1, 600)"
     f" FROM runs WHERE trigger_type = 'issue' AND {_RUN_TASK} = :key")
 # ``active_jobs`` has no trigger type and no skill name.
 _RUNS_IN_PROGRESS = (
     "SELECT NULL, substr(message, 2, instr(message, ' ') - 2), session_id,"
-    " 'running', started_at, NULL"
+    " 'running', started_at, NULL, ''"
     f" FROM active_jobs WHERE message LIKE '/% %' AND {_RUN_TASK} = :key")
 
 _TASK_COLUMNS = "key, parent_key, parent_title, title, type, status, updated"
@@ -37,7 +38,7 @@ _TASK_COLUMNS = "key, parent_key, parent_title, title, type, status, updated"
 
 @dataclass(frozen=True)
 class TaskRun:
-    """A run without its long texts: one task can have thousands of runs."""
+    """A run with only the start of its answer: a task can have thousands."""
 
     # ``None`` while the agent works: the run has no row in ``runs`` yet.
     id: int | None
@@ -46,6 +47,8 @@ class TaskRun:
     status: str
     started_at: str
     ended_at: str | None
+    # Markdown, cut after some hundred characters.
+    answer: str
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,8 @@ class SavedPath:
     runs: list[TaskRun]
     # Codee works on a subtask in the runs of its parent.
     parent_runs: list[TaskRun]
+    # Empty if the parent is not saved.
+    parent_type: str
     # With their moves, without their comments.
     subtasks: list[TaskHistory]
 
@@ -253,6 +258,8 @@ def read_path(context: CodeeMainContext, key: str) -> SavedPath | None:
             (key,)).fetchall()
         task = TaskHistory(*row, moves=_moves(conn, key),
                            comments=[_comment(*c) for c in comments])
+        parent = conn.execute("SELECT type FROM task_history WHERE key = ?",
+                              (task.parent_key,)).fetchone()
         # A shorter key first, so that DEMO-9 comes before DEMO-10.
         subtasks = conn.execute(
             f"SELECT {_TASK_COLUMNS} FROM task_history WHERE parent_key = ?"
@@ -261,6 +268,7 @@ def read_path(context: CodeeMainContext, key: str) -> SavedPath | None:
             task=task,
             runs=_runs(conn, key),
             parent_runs=_runs(conn, task.parent_key) if task.parent_key else [],
+            parent_type=parent[0] if parent else "",
             subtasks=[TaskHistory(*s, moves=_moves(conn, s[0]))
                       for s in subtasks])
 
