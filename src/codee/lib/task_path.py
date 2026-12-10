@@ -118,6 +118,9 @@ class Subtask:
     status: str
     returns: int
     updated: str
+    is_done: bool
+    # As ``Step.waits``, for its current status.
+    waits: bool
 
 
 @dataclass(frozen=True)
@@ -181,8 +184,7 @@ def build_path(saved: SavedPath, workflow: Workflow, now: datetime) -> TaskPath:
             left=None if is_last else moves[position + 1].at, seconds=seconds,
             author=CODEE if by_codee else move.author, by_codee=by_codee,
             is_return=position in returns, is_blocked=is_blocked,
-            waits=(not is_blocked and move.to_status.casefold() not in no_wait
-                   and _overlap(work, stay) < seconds / 2)))
+            waits=_waits(move.to_status, stay, no_wait, work)))
 
     comments = []
     for comment in task.comments:
@@ -220,13 +222,22 @@ def build_path(saved: SavedPath, workflow: Workflow, now: datetime) -> TaskPath:
         waited_seconds=sum(step.seconds for step in steps if step.waits),
         runs=runs, work_seconds=sum(map(_seconds, spans)),
         failed_runs=_failed(runs),
-        subtasks=[Subtask(subtask.key, subtask.title, subtask.status,
-                          len(_returns(subtask, workflow.order)),
-                          subtask.updated) for subtask in saved.subtasks])
+        subtasks=[Subtask(
+            subtask.key, subtask.title, subtask.status,
+            len(_returns(subtask, workflow.order)), subtask.updated,
+            is_done=subtask.status.casefold() in final,
+            waits=_waits(subtask.status, _Span(_time(subtask.moves[-1].at), now),
+                         no_wait, work)) for subtask in saved.subtasks])
 
 
 def _is_blocked(status: str) -> bool:
     return status.casefold() == "blocked"
+
+
+def _waits(status: str, stay: _Span, no_wait: set[str],
+           work: list[_Span]) -> bool:
+    return (not _is_blocked(status) and status.casefold() not in no_wait
+            and _overlap(work, stay) < _seconds(stay) / 2)
 
 
 def _merged_order(order: Iterable[str], moves: list[TaskMove]) -> list[str]:

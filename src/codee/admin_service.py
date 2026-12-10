@@ -35,7 +35,7 @@ from codee_tasks_abstract.provider import (
     AbstractTasksProvider, TasksProviderError)
 from codee.coding_agents import (
     CODING_AGENTS, agent_label, build_coding_agent, resolve_agent_code)
-from codee.lib import runs_db
+from codee.lib import runs_db, task_history
 from codee.lib.claude_key_rotation import ensure_fresh
 from codee.lib.cron_describe import describe_cron
 from codee.lib.mcp_config import find_mcp_server, write_mcp_server
@@ -2445,8 +2445,15 @@ class AdminService:
 
     def recent_runs(self, limit: int = 100, offset: int = 0,
                     search: str = "") -> list[dict[str, Any]]:
-        rows = runs_db.recent_runs(
-            limit, offset, search=search, main_context=self.context)
+        return self._with_labels(runs_db.recent_runs(
+            limit, offset, search=search, main_context=self.context))
+
+    def run(self, run_id: int) -> dict[str, Any] | None:
+        """One run as in ``recent_runs``, ``None`` if it does not exist."""
+        rows = task_history.read_step(self.context, "", [], [run_id]).runs
+        return self._with_labels(rows)[0] if rows else None
+
+    def _with_labels(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         now = datetime.now(timezone.utc)
         task_url = self.task_url()
         for row in rows:

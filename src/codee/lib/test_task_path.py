@@ -134,6 +134,22 @@ def test_the_numbers_of_the_page():
         ("DEMO-2", 1), ("DEMO-9", 0)]
 
 
+def test_which_subtasks_wait_for_a_person():
+    """The runs of the story are the work on its subtasks."""
+    path = _path(
+        _moves((0, WORK, CODEE)), runs=[_run(60, 100)], now=100, subtasks=[
+            _subtask("DEMO-2", _moves((0, HUMAN, CODEE))),
+            _subtask("DEMO-3", _moves((70, HUMAN, CODEE))),
+            _subtask("DEMO-4", _moves((0, REVIEW, CODEE))),
+            _subtask("DEMO-5", _moves((0, "Blocked", CODEE))),
+            _subtask("DEMO-6", _moves((0, "Cancelled", ANNA)))])
+
+    assert [(s.key, s.waits, s.is_done) for s in path.subtasks] == [
+        ("DEMO-2", True, False), ("DEMO-3", False, False),
+        ("DEMO-4", False, False), ("DEMO-5", False, False),
+        ("DEMO-6", False, True)]
+
+
 def test_a_task_that_was_never_returned_has_one_row():
     path = _visit(READY, WORK, REVIEW, QA, HUMAN, DONE)
 

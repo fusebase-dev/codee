@@ -6,6 +6,8 @@ from unittest.mock import Mock, patch
 from codee.admin import (EFFORT_DEFAULT, AdminState, ModelOption, PeepStep,
                          _context_summary, _highlight_parts, _run_preview,
                          running_panel)
+from codee.lib import runs_db
+from codee_main_context.context import CodeeMainContext
 
 
 def test_pause_with_running_agents_explains_they_will_finish() -> None:
@@ -195,6 +197,22 @@ def test_clearing_runs_search_reloads_unfiltered_first_page() -> None:
     assert state.runs_loading is False
     state._fetch_runs_page.assert_called_once_with(0)
     assert state.runs is runs
+
+
+def test_run_info_opens_by_the_id_of_the_run(tmp_path) -> None:
+    context = CodeeMainContext(data_dir=tmp_path)
+    runs_db.record_run("dev", "issue", "thread", "succeeded",
+                       message="/dev DEMO-1", response="Done",
+                       main_context=context)
+    state = SimpleNamespace(run_detail=None, run_detail_open=False)
+    with patch("codee.admin.SERVICE.context", context):
+        AdminState.open_run.fn(state, 2)
+        assert not state.run_detail_open
+
+        AdminState.open_run.fn(state, 1)
+    assert state.run_detail_open
+    assert (state.run_detail.skill_name, state.run_detail.response,
+            state.run_detail.task_key) == ("dev", "Done", "DEMO-1")
 
 
 def test_runs_highlight_all_case_insensitive_literal_occurrences() -> None:

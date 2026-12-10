@@ -1,7 +1,7 @@
 /* The page Task history. The colours --codee-* come from the shell of the admin UI. */
 .th-page { --return: #d97706; --return-text: #9a4d06; --return-soft: #fff4e5; --by-codee: #167d5a; --by-person: #d1a207; }
 .dark .th-page { --return-text: #ffb866; --return-soft: #33200f; }
-.th-page :is(h1, h2, h3, p, ol) { margin: 0; padding: 0; }
+.th-page :is(h1, h2, h3, h4, p, ol) { margin: 0; padding: 0; }
 .th-page ol { list-style: none; }
 .th-page :is(button, a):focus-visible { outline: 2px solid var(--codee-accent); outline-offset: 2px; }
 .th-note { color: var(--codee-muted); font-size: 0.82rem; }
@@ -34,7 +34,7 @@
 /* The path: one column for each status, one row for each way to the right. If the columns do not fit, the rows
    scroll to the side, and a script moves the column names with them. Lines and details keep the visible width. */
 .th-path-title { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1.5rem; margin-bottom: 1rem; }
-.th-path-title h2 { font-size: 1.125rem; font-weight: 700; }
+.th-card > h2, .th-path-title h2 { font-size: 1.125rem; font-weight: 700; }
 .th-path { --gap: 0.7rem; --edge: 4px; --column-min: 5rem; --column-width: calc((100% - var(--gap) * (var(--columns) - 1)) / var(--columns)); container: th-path / inline-size; }
 .th-columns-box, .th-rows-box { margin: 0 calc(-1 * var(--edge)); padding: 0 var(--edge); }
 .th-columns-box { position: sticky; top: 0; z-index: 3; overflow: hidden; background: var(--codee-surface); }
@@ -70,6 +70,9 @@
 .th-now { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--codee-accent); font-size: 0.7rem; font-weight: 600; }
 .th-many { color: var(--return-text); font-size: 0.7rem; font-weight: 600; white-space: nowrap; }
 
+/* The focus must not go below the column names. */
+:is(.th-step, .th-line) { scroll-margin-block: 6rem 1rem; }
+
 /* A return or a Blocked period between two rows, with a dashed line from the old column to the new one. */
 .th-line-row { --line: var(--return); position: relative; padding: 0.85rem 0; }
 .th-line-row.is-blocked { --line: var(--codee-muted); }
@@ -94,7 +97,54 @@
 .th-details header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
 .th-details header button { margin: 0; }
 .th-details h3 { font-size: 1rem; font-weight: 600; }
-.th-details > p { margin-top: 0.7rem; font-size: 0.9rem; line-height: 1.5; max-width: 75ch; }
+.th-details > p { margin-top: 0.7rem; color: var(--codee-muted); font-size: 0.9rem; line-height: 1.5; max-width: 75ch; }
+.th-detail-part { margin-top: 1rem; }
+.th-detail-part h4 { margin-bottom: 0.4rem; color: var(--codee-muted); font-size: 0.8rem; font-weight: 600; }
+.th-box { display: block; padding: 0.6rem 0.8rem; border: 1px solid var(--codee-border); border-radius: 4px; background: var(--codee-surface); color: var(--codee-text); }
+.th-details > .th-box { margin-top: 0.7rem; }
+.th-box + .th-box { margin-top: 0.45rem; }
+.th-box-line { display: flex; align-items: center; gap: 0.4rem 0.8rem; font-size: 0.88rem; }
+.th-box-line > svg { flex: none; }
+.th-box-main { flex: 1; min-width: 0; }
+/* On a phone, the buttons of a run go below its text. */
+div.th-box-line { flex-wrap: wrap; }
+div.th-box-line > .th-box-main { flex-basis: 14rem; }
+a.th-box:hover, .th-subtask:hover { border-color: var(--codee-accent); text-decoration: none; }
+.th-run-error { display: -webkit-box; overflow: hidden; color: var(--red-11); font-size: 0.82rem; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.th-session { display: flex; color: var(--codee-accent); }
+.th-comment-head { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.25rem; }
+.th-comment-head .th-who { color: var(--codee-text); font-size: 0.82rem; font-weight: 600; }
+/* The text of a comment is smaller than the page, also its headings. */
+.th-markdown { max-width: 75ch; overflow-x: auto; font-size: 0.9rem; line-height: 1.5; }
+.th-markdown :is(p, ul, ol, pre, table, blockquote, h1, h2, h3, h4, h5, h6) { margin: 0.35rem 0; font-size: inherit; line-height: inherit; }
+.th-markdown :is(h1, h2, h3, h4, h5, h6) { font-weight: 600; }
+.th-markdown :is(ul, ol) { padding-left: 1.3rem; }
+.th-markdown ol { list-style: decimal; }
+.th-markdown li, .th-markdown li > p { margin: 0.1rem 0; }
+.th-comment-head + .th-markdown { margin-top: -0.2rem; }
+
+/* Returns only */
+.th-switch { display: inline-flex; padding: 2px; border: 1px solid var(--codee-border); border-radius: 6px; background: var(--codee-page-background); }
+.th-switch button { padding: 0.25rem 0.7rem; border-radius: 4px; color: var(--codee-muted); font-size: 0.8rem; }
+.th-switch button[aria-pressed="true"] { background: var(--codee-surface); box-shadow: 0 0 0 1px var(--codee-border); color: var(--codee-text); font-weight: 600; }
+.th-switch span { display: inline-block; min-width: 1.2rem; margin-left: 0.2rem; padding: 0 0.3rem; border-radius: 999px; background: var(--return-soft); color: var(--return-text); font-size: 0.72rem; font-weight: 600; }
+.th-returns { --line: var(--return); container: th-path / inline-size; }
+.th-returns > li + li { margin-top: 0.5rem; }
+.th-return { display: flex; gap: 0.9rem; width: 100%; padding: 0.7rem 0.8rem; border: 1px solid var(--codee-border); border-left: 3px solid var(--return); border-radius: 4px; background: var(--codee-surface); color: var(--codee-text); text-align: left; }
+.th-return:hover { border-color: var(--codee-accent); }
+.th-return > svg { flex: none; }
+.th-return-number { flex: none; display: grid; place-items: center; min-width: 1.6rem; height: 1.6rem; border-radius: 999px; background: var(--return-soft); color: var(--return-text); font-size: 0.8rem; font-weight: 600; }
+.th-return-text { display: flex; flex: 1; flex-direction: column; gap: 0.2rem; min-width: 0; font-size: 0.9rem; overflow-wrap: anywhere; }
+.th-return-move { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+.th-return-why { display: -webkit-box; max-width: 85ch; overflow: hidden; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
+.th-return-who { display: flex; gap: 0.7rem; color: var(--codee-muted); font-size: 0.78rem; }
+
+.th-card > h2 { margin-bottom: 1rem; }
+.th-subtasks { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto auto; gap: 0.35rem 0; }
+.th-subtask { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; padding: 0.55rem 0.4rem; border: 1px solid var(--codee-border); border-radius: 4px; color: var(--codee-text); font-size: 0.88rem; }
+.th-subtask > * { margin: 0 0.5rem; }
+.th-subtask-title { overflow-wrap: anywhere; }
+.th-subtask .th-many { font-size: 0.8rem; }
 
 .th-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; margin-top: 1.1rem; color: var(--codee-muted); font-size: 0.78rem; }
 .th-legend span { display: flex; align-items: center; gap: 0.4rem; }
@@ -104,7 +154,14 @@
 
 .th-empty { display: flex; flex-direction: column; align-items: center; gap: 0.4rem; padding: 3rem 1.5rem; text-align: center; overflow-wrap: anywhere; }
 .th-empty > svg { color: var(--codee-subtle-icon); }
-.th-empty h1 { font-size: 1.25rem; font-weight: 600; }
+.th-empty h2 { margin: 0; font-size: 1.25rem; font-weight: 600; }
+.th-empty p { max-width: 50ch; color: var(--codee-muted); }
+.th-find { display: inline-flex; align-items: center; gap: 0.5rem; height: 2rem; margin-top: 0.8rem; padding: 0 0.85rem; border-radius: 4px; background: var(--codee-accent); color: #fff; font-size: 0.875rem; font-weight: 500; }
+.th-page .th-only-key { margin-bottom: 1.75rem; font-size: 2rem; font-weight: 700; overflow-wrap: anywhere; }
+.th-saving { display: flex; align-items: center; gap: 0.9rem; }
+.th-skeleton { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; }
+.th-skeleton i { height: 6.5rem; border-radius: 4px; background: var(--codee-active); opacity: 0.6; }
+.th-skeleton :last-child { grid-column: 1 / -1; height: 18rem; }
 
 /* narrow: the path becomes a list, and the name of the status moves into the step */
 @container th-path (max-width: 42rem) {
@@ -124,6 +181,9 @@
 @media (max-width: 700px) {
   .th-numbers { grid-template-columns: minmax(0, 1fr); }
   .th-actions { align-items: flex-start; }
+  .th-subtasks { grid-template-columns: minmax(0, 1fr); }
+  .th-subtask { display: flex; flex-wrap: wrap; gap: 0.3rem 0; }
+  .th-subtask-title { flex: 1 1 100%; order: -1; font-weight: 500; }
 }
 @media (prefers-reduced-motion: reduce) {
   .th-chevron { transition: none; }

@@ -29,6 +29,7 @@ def service(tmp_path):
     context = CodeeMainContext(data_dir=tmp_path)
     service = SimpleNamespace(
         context=context, load_settings=Settings,
+        session_viewer="https://viewer.example/{session_id}",
         task_url=lambda: lambda key: f"https://jira.example/{key}",
         task_workflow=Mock(return_value=Workflow(
             ORDER, frozenset({READY, WORK}), frozenset({DONE}))))
@@ -38,26 +39,51 @@ def service(tmp_path):
         yield service
 
 
-def _save(service, *moves, key="DEMO-1", parent="", comments=()) -> None:
+def _task(*moves, key="DEMO-1", parent="", comments=()) -> TaskHistory:
     """Each move is ``(minute, status, author)``."""
-    task = TaskHistory(
+    return TaskHistory(
         key, parent, "Calendar" if parent else "", "Share", "Story",
         moves[-1][1], _at(moves[-1][0]),
         [TaskMove(_at(minute), status, author, author == "Codee")
          for minute, status, author in moves], list(comments))
-    task_history.save(service.context, key, [key], [task])
 
 
-def _run(service, start: float, end: float, status="succeeded") -> None:
+def _save(service, *moves, key="DEMO-1", subtasks=(), **task) -> None:
+    tasks = [_task(*moves, key=key, **task), *subtasks]
+    task_history.save(service.context, key, [t.key for t in tasks], tasks)
+
+
+def _comment(minute: float, author: str, text: str) -> TaskComment:
+    """The text is also the id."""
+    return TaskComment(text, _at(minute), author, author == "Codee", text,
+                       f"**{text}**")
+
+
+def _run(service, start: float, end: float, status="succeeded", response="",
+         error=None) -> None:
+    task_history.init(service.context)
     with get_db_connection(service.context) as conn:
         conn.execute(
             "INSERT INTO runs (skill_name, trigger_type, session_id, status,"
-            " started_at, ended_at, message) VALUES ('dev', 'issue', 's', ?, ?,"
-            " ?, '/dev DEMO-1')", (status, _at(start), _at(end)))
+            " started_at, ended_at, message, response, error) VALUES"
+            " ('dev', 'issue', 's', ?, ?, ?, '/dev DEMO-1', ?, ?)",
+            (status, _at(start), _at(end), response, error))
+
+
+def _job(service, start: float) -> None:
+    task_history.init(service.context)
+    with get_db_connection(service.context) as conn:
+        conn.execute("INSERT INTO active_jobs (session_id, message, started_at)"
+                     " VALUES ('live', '/dev DEMO-1', ?)", (_at(start),))
 
 
 def _read(key="DEMO-1", minute: float = 1000, earlier=None) -> dict:
     return ui._Reader(key, earlier).read(START + timedelta(minutes=minute))
+
+
+def _details(entry_id: str, key="DEMO-1", minute: float = 1000) -> ui.Details:
+    return ui._Reader(key, None, entry_id).read(
+        START + timedelta(minutes=minute))["details"]
 
 
 def test_the_path_of_a_returned_task(service) -> None:
@@ -151,11 +177,152 @@ def test_the_path_is_built_again_only_after_a_change(service) -> None:
     service.task_workflow.assert_called_once()
 
 
+def test_a_return_shows_the_comment_of_the_mover_first(service) -> None:
+    _save(service, (0, READY, "Anna"), (60, REVIEW, "Codee"),
+          (90, READY, "Anna"), comments=[
+              _comment(59, "Codee", "Done"), _comment(70, "Mark", "I look"),
+              # Written after the move, so it is in the next step.
+              _comment(92, "Anna", "Too slow")])
+    details = _details("line-2")
+    assert (details.reason_note, details.reason.author, details.reason.body) == (
+        "", "Anna", "**Too slow**")
+    assert [(c.author, c.by_codee, c.body) for c in details.comments] == [
+        ("Codee", True, "**Done**"), ("Mark", False, "**I look**")]
+
+    step = _details("step-1")
+    assert (step.reason_note, step.reason.body) == ("", "")
+    assert [c.id for c in step.comments] == ["Done", "I look"]
+
+
+def test_a_return_with_the_comment_of_another_person(service) -> None:
+    _save(service, (0, REVIEW, "Codee"), (90, READY, "Anna"),
+          comments=[_comment(70, "Mark", "Too slow")])
+    details = _details("line-1")
+    assert (details.reason.author, details.comments) == ("Mark", [])
+
+
+def test_a_return_with_only_the_answer_of_the_run(service) -> None:
+    answer = "The *first* finding. " * 100
+    _save(service, (0, REVIEW, "Codee"), (20, READY, "Codee"))
+    _run(service, 10, 21, response=answer)
+    details = _details("line-1")
+    assert details.reason_note == (
+        "No comment on this task. This is the answer of the Codee run:")
+    assert (details.reason.author, details.reason.body) == ("", answer)
+
+
+def test_a_return_with_only_changed_subtasks(service) -> None:
+    subtask = _task((15, READY, "Mark"), key="DEMO-2", parent="DEMO-1")
+    _save(service, (0, REVIEW, "Codee"), (20, READY, "Anna"),
+          subtasks=[subtask])
+    details = _details("line-1")
+    assert details.reason_note == (
+        "Anna wrote no comment. The subtasks below changed just before this "
+        "move.")
+    assert [(s.key, s.what, s.url) for s in details.subtasks] == [
+        ("DEMO-2", "Added by Mark", "/task-history?key=DEMO-2")]
+
+    # The subtasks changed before Blocked, not in it.
+    _save(service, (0, REVIEW, "Codee"), (20, "Blocked", "Anna"),
+          subtasks=[subtask])
+    details = _details("line-1")
+    assert "The subtasks below" in details.reason_note
+    assert [s.key for s in details.subtasks] == ["DEMO-2"]
+
+
+def test_a_return_with_no_reason(service) -> None:
+    _save(service, (0, REVIEW, "Codee"), (90, READY, "Anna"))
+    details = _details("line-1")
+    assert details.reason_note == "No comment was written for this return."
+    assert details == ui.Details(id="line-1", reason_note=details.reason_note)
+    assert _details("step-0") == ui.Details(id="step-0")
+
+
+@pytest.mark.parametrize("entry_id", [
+    "line-0", "line-9", "step-", "step--1", "x", "step-1 OR 1"])
+def test_details_that_do_not_exist(service, entry_id) -> None:
+    _save(service, (0, READY, "Anna"), (5, WORK, "Codee"))
+    assert _details(entry_id) == ui.Details()
+
+
+def test_the_runs_of_a_step(service) -> None:
+    _save(service, (0, WORK, "Codee"))
+    _run(service, 1, 3, "failed", error="Limit reached")
+    _job(service, 10)
+    details = _details("step-0", minute=15)
+    assert [(r.status, r.duration, r.error, r.session_url)
+            for r in details.runs] == [
+        ("failed", "2 min", "Limit reached", "https://viewer.example/s"),
+        ("running", "5 min", "", "https://viewer.example/live")]
+    assert details.runs[0].id > 0
+    assert details.runs[1].id == 0  # no Run info
+    assert details.earlier_runs.count == ""
+
+    service.session_viewer = ""
+    assert _details("step-0").runs[0].session_url == ""
+
+
+def test_a_step_with_many_runs_shows_the_newest(service) -> None:
+    _save(service, (0, WORK, "Codee"), subtasks=[
+        _task((0, WORK, "Codee"), key="DEMO-2", parent="DEMO-1")])
+    for minute in range(30):
+        _run(service, minute, minute + 0.5,
+             {3: "failed", 4: "killed"}.get(minute, "succeeded"))
+    for key in ("DEMO-1", "DEMO-2"):  # the subtask has the runs of its parent
+        details = _details("step-0", key, 2000)
+        assert [r.at for r in details.runs] == [
+            _at(minute) for minute in range(20, 30)]
+        assert details.earlier_runs == ui.EarlierRuns(
+            count="20 earlier runs",
+            results="18 succeeded · 1 failed · 1 killed",
+            start=_at(0), end=_at(19.5), url="/runs?search=DEMO-1")
+
+
+def test_the_list_of_returns_has_also_the_hidden_ones(service) -> None:
+    _save(service, *[(n, (WORK, READY)[n % 2], "Anna") for n in range(50)],
+          (51, "Blocked", "Codee"))
+    view = _read()
+    returns = view["returns"]
+    assert view["earlier_rows"] > 0
+    assert len(returns) == 25  # Blocked is not a return
+    assert (returns[0].id, returns[0].from_status, returns[0].to_status) == (
+        "line-1", WORK, READY)
+
+
+def test_the_subtasks_of_a_story(service) -> None:
+    _save(service, (0, WORK, "Codee"), subtasks=[
+        _task((0, REVIEW, "Codee"), (5, READY, "Codee"), key="DEMO-2",
+              parent="DEMO-1"),
+        _task((0, REVIEW, "Codee"), key="DEMO-3", parent="DEMO-1"),
+        _task((7, DONE, "Anna"), key="DEMO-4", parent="DEMO-1")])
+    assert [(s.key, s.status, s.color, s.returns, s.updated)
+            for s in _read()["subtasks"]] == [
+        ("DEMO-2", READY, "blue", "1 return", _at(5)),
+        ("DEMO-3", REVIEW, "amber", "", _at(0)),
+        ("DEMO-4", DONE, "green", "", _at(7))]
+
+
 def test_a_task_that_is_not_saved(service) -> None:
-    assert _read("<b>") == {"key": "<b>", "is_saved": False}
-    # The provider does not have it: an empty row.
-    task_history.save(service.context, "DEMO-9", [], [])
-    assert _read("DEMO-9") == {"key": "DEMO-9", "is_saved": False}
+    def found(key: str) -> str:
+        view = _read(key)
+        assert view == {"key": key, "found": view["found"], "provider": "Jira"}
+        return view["found"]
+
+    assert found("<b>") == found("DEMO-1") == "nothing"
+    _job(service, 0)
+    assert found("DEMO-1") == "not_saved"
+    # An empty row.
+    task_history.save(service.context, "DEMO-1", [], [])
+    assert found("DEMO-1") == "not_in_provider"
+
+
+def test_the_path_appears_when_it_is_saved(service) -> None:
+    _job(service, 0)
+    reader = ui._Reader("DEMO-1", None)
+    assert reader.read(START)["found"] == "not_saved"
+    _save(service, (0, READY, "Anna"))
+    view = reader.read(START)
+    assert (view["found"], len(view["rows"])) == ("path", 1)
 
 
 def test_the_age_of_the_last_check(service) -> None:
@@ -179,9 +346,10 @@ class _State(SimpleNamespace):
 
     def __init__(self, path="/task-history/", key="DEMO-1") -> None:
         super().__init__(
-            _watch=0, key="", is_read=False, is_saved=False, open="step-1",
-            earlier_rows=0, checked_at="", check_age="", provider="", url="",
-            head=None, numbers=None, columns=[], rows=[],
+            _watch=0, key="", is_read=False, found="nothing", open="step-1",
+            returns_only=True, earlier_rows=0, checked_at="", check_age="",
+            provider="", url="", head=None, numbers=None, columns=[], rows=[],
+            returns=[], subtasks=[], details=ui.Details(),
             router=SimpleNamespace(
                 url=SimpleNamespace(path=path, query_parameters={"key": key}),
                 session=SimpleNamespace(client_token="tab")))
@@ -228,8 +396,18 @@ def test_the_loop_ends_with_the_visit(service, end) -> None:
     _save(service, (0, READY, "Anna"))
     state = _State()
     assert _follow(state, end) == 1
-    assert (state.key, state.is_saved, len(state.rows)) == ("DEMO-1", True, 1)
-    assert state.open == ""  # it was open for the task before
+    assert (state.key, state.found, len(state.rows)) == ("DEMO-1", "path", 1)
+    # They were for the task before.
+    assert (state.open, state.returns_only) == ("", False)
+
+
+def test_the_details_of_the_open_step_are_read(service) -> None:
+    _save(service, (0, READY, "Anna"), comments=[_comment(1, "Anna", "Hello")])
+    state = _State()
+    state.is_read, state.found, state.open = True, "path", "step-0"
+    _follow(state, _close_tab)
+    assert (state.open, state.details.id) == ("step-0", "step-0")
+    assert state.details.comments[0].body == "**Hello**"
 
 
 def test_a_failed_read_does_not_end_the_loop(service) -> None:
@@ -250,5 +428,5 @@ def test_one_detail_is_open_at_a_time() -> None:
     state = SimpleNamespace(open="")
     for entry, is_open in (("step-1", "step-1"), ("line-2", "line-2"),
                            ("line-2", "")):
-        ui.TaskHistoryState.toggle.fn(state, entry)
-        assert state.open == is_open
+        reads = ui.TaskHistoryState.toggle.fn(state, entry)
+        assert (state.open, bool(reads)) == (is_open, bool(is_open))

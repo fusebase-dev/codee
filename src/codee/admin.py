@@ -1415,6 +1415,13 @@ class AdminState(rx.State):
         self.run_detail = RunRecord(**run)
         self.run_detail_open = True
 
+    def open_run(self, run_id: int) -> Any:
+        run = SERVICE.run(run_id)
+        if run is None:
+            return rx.toast.error("This run does not exist any more.")
+        self.run_detail = _run_record(run, "")
+        self.run_detail_open = True
+
     def set_run_detail_open(self, is_open: bool) -> None:
         self.run_detail_open = is_open
 
@@ -1621,6 +1628,9 @@ class AdminState(rx.State):
         async with self:
             self.runs_watch += 1
             watch = self.runs_watch
+            # A link can open the page with a search.
+            self.runs_query = self.router.url.query_parameters.get(
+                "search", self.runs_query)
         while True:
             async with self:
                 if self.runs_watch != watch or self.active_route != "/runs":
@@ -3279,6 +3289,14 @@ def run_detail_dialog() -> rx.Component:
                                           color_scheme="gray")),
                 spacing="3", justify="end", margin_top="1.25rem",
                 width="100%"),
+            # The dialog has no trigger, so Radix does not know where the
+            # focus was.
+            custom_attrs={
+                "onOpenAutoFocus": rx.Var(
+                    "(event) => { event.target.opener = document.activeElement; }"),
+                "onCloseAutoFocus": rx.Var(
+                    "(event) => { event.preventDefault();"
+                    " event.target.opener?.focus(); }")},
             max_width="56rem"),
         open=AdminState.run_detail_open,
         on_open_change=AdminState.set_run_detail_open,
@@ -4202,7 +4220,8 @@ def runs_page() -> rx.Component:
 
 
 def task_history_page() -> rx.Component:
-    return shell(task_history_view())
+    return shell(rx.fragment(task_history_view(AdminState.open_run),
+                             run_detail_dialog()))
 
 
 def workflow_warning(message: rx.Var) -> rx.Component:
