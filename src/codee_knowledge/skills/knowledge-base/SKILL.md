@@ -1,6 +1,6 @@
 ---
 name: knowledge-base
-description: Distilled FuseBase team knowledge via the knowledge MCP. Search it before investigating a problem from scratch, before stating a team practice, and when you need who owns an area. Cite every claim taken from it.
+description: Distilled team knowledge via the knowledge MCP. Search it before investigating a problem from scratch, before stating a team practice, and when you need who owns an area. Cite every claim taken from it.
 disable-model-invocation: false
 ---
 
@@ -22,7 +22,7 @@ Use two to four English phrasings. A Russian question can still match by
 meaning, but English ranks better.
 
 `scope` accepts `repo:<group/name>`, `domain:<name>`, `role:<name>`, or a
-group name such as `web-studio` or `fusebase-gate`. Org-wide rules are included
+group name such as `web-studio` or `billing-api`. Org-wide rules are included
 with a scope.
 
 `search` returns snippets. Read the rule you rely on with `get({id})`. Read a
