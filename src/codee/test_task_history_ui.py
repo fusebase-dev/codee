@@ -73,8 +73,9 @@ def _run(service, start: float, end: float, status="succeeded", response="",
 def _job(service, start: float) -> None:
     task_history.init(service.context)
     with get_db_connection(service.context) as conn:
-        conn.execute("INSERT INTO active_jobs (session_id, message, started_at)"
-                     " VALUES ('live', '/dev DEMO-1', ?)", (_at(start),))
+        conn.execute("INSERT INTO active_jobs (session_id, message, started_at,"
+                     " task_key) VALUES ('live', '/dev DEMO-1', ?, 'DEMO-1')",
+                     (_at(start),))
 
 
 def _read(key="DEMO-1", minute: float = 1000, earlier=None) -> dict:

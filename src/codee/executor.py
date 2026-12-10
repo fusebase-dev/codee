@@ -302,6 +302,7 @@ def _pull_latest_code() -> bool:
 def _run_agent(user_message: str, session_id: str, model: str = "",
                agent_code: str = "", label: str = "", effort: str = "",
                context_tier: str = "", *, resume: bool = False,
+               task_key: str = "",
                on_job: Callable[[int | None], None] | None = None,
                on_session: Callable[[str], None] | None = None) -> str:
     """Run the skill's coding agent and return its response text.
@@ -321,11 +322,13 @@ def _run_agent(user_message: str, session_id: str, model: str = "",
     ``label`` is how the run should read on the dashboard when that differs
     from the prompt — an issue run is always shown as ``/<slug> <task id>``,
     whatever wording the agent needed. Empty means the prompt is the label.
+    ``task_key`` is the task of an issue run, empty for all other runs.
     """
     agent = _agent_for_skill(agent_code)
     job_id = runs_db.start_job(session_id, label or user_message,
                                agent=agent.DISPLAY_NAME,
-                               model=model, main_context=context)
+                               model=model, task_key=task_key,
+                               main_context=context)
     log.debug("job %s started: session=%s message=%r model=%r effort=%r "
               "context_tier=%r agent=%s", job_id, session_id, user_message,
               model, effort, context_tier, agent.describe())
@@ -391,7 +394,7 @@ def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
     history_worker.add(task_id)
     try:
         response = _run_agent(message, session_id, model, agent_code, label,
-                              effort, context_tier)
+                              effort, context_tier, task_key=task_id)
         log.info("Agent response for %s (%d chars): %s",
                  task_id, len(response), response)
         runs_db.record_run(skill_name, "issue", session_id, "succeeded",

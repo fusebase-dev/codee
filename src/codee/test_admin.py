@@ -461,12 +461,16 @@ def test_only_the_run_of_a_task_has_a_history(tmp_path, trigger, message,
     assert _run_record(run, "").history_key == key
 
 
-@pytest.mark.parametrize("message, key", [
-    ("/dev DEMO-1", "DEMO-1"), ("/weekly-audit", ""), ("Hello DEMO-1", "")])
+@pytest.mark.parametrize("message, task_key, key", [
+    ("/dev DEMO-1", "DEMO-1", "DEMO-1"), ("/weekly-audit", "", ""),
+    ("Hello DEMO-1", "", ""),
+    ("/story-qa DEMO-1", "", ""),  # a running chat is not the run of a task
+])
 def test_a_running_task_has_a_history_without_a_provider_link(
-        tmp_path, message, key) -> None:
+        tmp_path, message, task_key, key) -> None:
     context = CodeeMainContext(data_dir=tmp_path)
-    runs_db.start_job("thread", message, main_context=context)
+    runs_db.start_job("thread", message, task_key=task_key,
+                      main_context=context)
     with patch("codee.admin.SERVICE.context", context), \
             patch("codee.admin.SERVICE.task_url", return_value=lambda key: ""):
         (job,) = SERVICE.dashboard()["active"]

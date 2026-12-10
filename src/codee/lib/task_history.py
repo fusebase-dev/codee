@@ -28,11 +28,12 @@ _FINISHED_RUNS = (
     "SELECT id, skill_name, session_id, status, started_at, ended_at,"
     " substr(coalesce(response, ''), 1, 600)"
     f" FROM runs WHERE trigger_type = 'issue' AND {_RUN_TASK} = :key")
-# ``active_jobs`` has no trigger type and no skill name.
+# ``active_jobs`` has no trigger type and no skill name. Only the run of a task
+# sets ``task_key``; the message of a task run is "/<skill> <key>".
 _RUNS_IN_PROGRESS = (
     "SELECT NULL, substr(message, 2, instr(message, ' ') - 2), session_id,"
     " 'running', started_at, NULL, ''"
-    f" FROM active_jobs WHERE message LIKE '/% %' AND {_RUN_TASK} = :key")
+    " FROM active_jobs WHERE task_key = :key")
 
 _TASK_COLUMNS = "key, parent_key, parent_title, title, type, status, updated"
 

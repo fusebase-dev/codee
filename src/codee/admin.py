@@ -419,7 +419,7 @@ def _active_job(job: dict[str, Any]) -> ActiveJob:
         prompt_prefix=message.rstrip()[:-len(key)] if linked else message,
         task_key=key if linked else "",
         task_url=url if linked else "",
-        history_key=key,
+        history_key=job.get("history_key") or "",
         elapsed_label=job["elapsed_label"],
         viewer_url=(SERVICE.session_viewer.format(session_id=job["session_id"])
                     if SERVICE.session_viewer and job.get("session_id") else ""),

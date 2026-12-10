@@ -193,11 +193,12 @@ def test_tasks_to_save(ctx):
 
 
 def test_a_run_in_progress_becomes_one_finished_run(ctx):
+    # The last one is a chat with the message of a task run.
     for message in ("/daily-report", "DEMO-1", "Please look at DEMO-1",
-                    "/developer DEMO-11"):
+                    "/developer DEMO-11", "/developer DEMO-1"):
         runs_db.start_job("other", message, main_context=ctx)
     job_id = runs_db.start_job("session-1", "/developer DEMO-1", _at(1),
-                               main_context=ctx)
+                               task_key="DEMO-1", main_context=ctx)
     _save(ctx, _task(), _task("DEMO-2", "DEMO-1"))
     running = task_history.TaskRun(None, "developer", "session-1", "running",
                                    _at(1), None, "")

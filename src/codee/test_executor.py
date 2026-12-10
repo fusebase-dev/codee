@@ -469,6 +469,18 @@ class RunTaskLoggingTest(unittest.TestCase):
 
         self.assertEqual(started.call_args.args[1], "/story-developer 4124")
 
+    def test_only_the_run_of_a_task_gives_its_key_to_the_live_job(self) -> None:
+        with patch.object(executor.coding_agent, "run", return_value="done"), \
+                patch.object(runs_db, "start_job",
+                             return_value="job-1") as started:
+            executor._run_task("4124", "Read .claude/skills/x/SKILL.md ...",
+                               "sid-9", "story-developer",
+                               label="/story-developer 4124")
+            executor._run_agent("/story-qa 4124", "sid-10")
+
+        self.assertEqual([c.kwargs["task_key"] for c in started.call_args_list],
+                         ["4124", ""])
+
     def test_a_run_with_no_label_is_shown_as_its_prompt(self) -> None:
         # Cron, email and SQS hand over a skill body and have no command to show.
         with patch.object(executor, "_run_agent", return_value="done"):
