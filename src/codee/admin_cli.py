@@ -4,7 +4,8 @@ import os
 import sys
 from pathlib import Path
 
-from codee.admin_service import DEFAULT_ADMIN_PORT, public_base_url
+from codee.admin_service import DEFAULT_ADMIN_PORT
+from codee.lib.web_access import origin_of, public_base_url
 from codee_main_context.context import data_dir, project_root
 from codee_main_context.logging import (
     configure_logging, enable_debug, get_logger, verbose_debug_enabled)
@@ -70,7 +71,11 @@ def main() -> int:
     codee_data = data_dir(root).resolve()
     os.environ["CODEE_PROJECT_ROOT"] = str(root)
     os.environ["CODEE_DATA_DIR"] = str(codee_data)
-    os.environ["REFLEX_API_URL"] = _api_url(arguments.port)
+    api_url = _api_url(arguments.port)
+    os.environ["REFLEX_API_URL"] = api_url
+    # By default, Reflex lets each web site read the answers of the UI.
+    if not os.environ.get("REFLEX_CORS_ALLOWED_ORIGINS"):
+        os.environ["REFLEX_CORS_ALLOWED_ORIGINS"] = origin_of(api_url)
     os.chdir(_runtime_directory(root))
 
     from reflex.reflex import cli

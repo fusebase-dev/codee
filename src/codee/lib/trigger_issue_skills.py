@@ -174,6 +174,15 @@ def _parse_frontmatter(contents: str) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def skill_argument_name(path: Path) -> str:
+    """``_argument_name`` of the skill file ``path``, empty if it's broken."""
+    try:
+        return _argument_name(
+            _parse_frontmatter(path.read_text()).get("argument-hint"))
+    except (OSError, ValueError, yaml.YAMLError):
+        return ""
+
+
 def _argument_name(value: Any) -> str:
     """The name a skill's ``argument-hint`` gives its first argument.
 
