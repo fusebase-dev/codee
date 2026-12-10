@@ -307,12 +307,9 @@ def _explain(steps: list[Step], times: list[datetime],
     """Add to each step the comment and the reason of the move into it."""
     used: set[str] = set()
     for step, moved_at in zip(steps, times):
-        if step.position == 0:
-            before = []
-        else:
-            before = [comment for at, comment in _between(
-                comments, moved_at - _WITH_MOVE, moved_at)
-                if comment.author == step.author]
+        before = [comment for _, comment in _between(
+                      comments, moved_at - _WITH_MOVE, moved_at)
+                  if comment.author == step.author]
         step.arrival = before[-1] if before else None
         if step.is_return or step.is_blocked:
             step.reason = _reason(steps, times, comments, step, used)
