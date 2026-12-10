@@ -8,9 +8,10 @@ The runs of a task need no copy: ``runs`` has the finished ones and
 ``active_jobs`` the one in progress, both with the message ``/<skill> <key>``.
 """
 import sqlite3
+from bisect import bisect_left
 from collections.abc import Collection, Iterable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 from codee_database.database import get_db_connection
@@ -25,14 +26,13 @@ from codee.lib import runs_db
 _RUN_TASK = "substr(message, instr(message, ' ') + 1)"
 
 _FINISHED_RUNS = (
-    "SELECT id, skill_name, session_id, status, started_at, ended_at,"
-    " substr(coalesce(response, ''), 1, 600)"
+    "SELECT id, skill_name, session_id, status, started_at, ended_at"
     f" FROM runs WHERE trigger_type = 'issue' AND {_RUN_TASK} = :key")
 # ``active_jobs`` has no trigger type and no skill name. Only the run of a task
 # sets ``task_key``; the message of a task run is "/<skill> <key>".
 _RUNS_IN_PROGRESS = (
     "SELECT NULL, substr(message, 2, instr(message, ' ') - 2), session_id,"
-    " 'running', started_at, NULL, ''"
+    " 'running', started_at, NULL"
     " FROM active_jobs WHERE task_key = :key")
 
 _TASK_COLUMNS = "key, parent_key, parent_title, title, type, status, updated"
@@ -49,8 +49,9 @@ class TaskRun:
     status: str
     started_at: str
     ended_at: str | None
-    # Markdown, cut after some hundred characters.
-    answer: str
+    # Markdown, cut after some hundred characters. Only a run that was active
+    # at a move of the task has it: only such an answer can be a reason.
+    answer: str = ""
 
 
 @dataclass(frozen=True)
@@ -119,9 +120,16 @@ def init(context: CodeeMainContext) -> None:
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 checked_at TEXT NOT NULL
             )""")
+        # The queries of the path and of the deletion read only these two
+        # indexes, never a row of ``runs``: in a row, ``ended_at`` comes after
+        # the long answer, and a cold read of thousands of rows takes seconds.
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_runs_task"
-            f" ON runs({_RUN_TASK}, started_at) WHERE trigger_type = 'issue'")
+            "CREATE INDEX IF NOT EXISTS idx_runs_task_path"
+            f" ON runs({_RUN_TASK}, started_at, ended_at, skill_name,"
+            " session_id, status, message) WHERE trigger_type = 'issue'")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_runs_not_task"
+            " ON runs(started_at) WHERE trigger_type <> 'issue'")
 
 
 def saved_versions(context: CodeeMainContext, key: str) -> dict[str, str]:
@@ -266,10 +274,13 @@ def read_path(context: CodeeMainContext, key: str) -> SavedPath | None:
         subtasks = conn.execute(
             f"SELECT {_TASK_COLUMNS} FROM task_history WHERE parent_key = ?"
             " ORDER BY length(key), key", (key,)).fetchall()
+        runs = _runs(conn, key)
+        parent_runs = _runs(conn, task.parent_key) if task.parent_key else []
+        moved = sorted(datetime.fromisoformat(move.at) for move in task.moves)
         return SavedPath(
             task=task,
-            runs=_runs(conn, key),
-            parent_runs=_runs(conn, task.parent_key) if task.parent_key else [],
+            runs=_with_answers(conn, runs, moved),
+            parent_runs=_with_answers(conn, parent_runs, moved),
             parent_type=parent[0] if parent else "",
             subtasks=[TaskHistory(*s, moves=_moves(conn, s[0]))
                       for s in subtasks])
@@ -401,6 +412,24 @@ def _runs(conn: sqlite3.Connection, key: str) -> list[TaskRun]:
         f"{_FINISHED_RUNS} UNION ALL {_RUNS_IN_PROGRESS} ORDER BY started_at",
         {"key": key})
     return [TaskRun(*row) for row in rows]
+
+
+def _with_answers(conn: sqlite3.Connection, runs: list[TaskRun],
+                  moved: list[datetime]) -> list[TaskRun]:
+    """Add the answer to each finished run that was active at a move."""
+    ids = []
+    for run in runs:
+        if run.ended_at is None:
+            continue
+        place = bisect_left(moved, datetime.fromisoformat(run.started_at))
+        if (place < len(moved)
+                and moved[place] <= datetime.fromisoformat(run.ended_at)):
+            ids.append(run.id)
+    answers = dict(conn.execute(
+        "SELECT id, substr(coalesce(response, ''), 1, 600) FROM runs"
+        f" WHERE id IN ({_marks(ids)})", ids))
+    return [replace(run, answer=answers[run.id]) if run.id in answers else run
+            for run in runs]
 
 
 def _moves(conn: sqlite3.Connection, key: str) -> list[TaskMove]:

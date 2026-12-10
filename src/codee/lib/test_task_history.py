@@ -209,10 +209,25 @@ def test_a_run_in_progress_becomes_one_finished_run(ctx):
     runs_db.finish_job(job_id, main_context=ctx)
     _run(ctx)
 
-    finished = replace(running, id=1, status="succeeded", ended_at=_at(2),
-                       answer="A long answer")
+    finished = replace(running, id=1, status="succeeded", ended_at=_at(2))
     assert task_history.read_path(ctx, "DEMO-1").runs == [finished]
     assert task_history.task_runs(ctx, "DEMO-1") == [finished]
+
+
+def test_only_a_run_active_at_a_move_has_its_answer(ctx):
+    # The moves of the saved task are at minutes 0 and 5.
+    _save(ctx, _task(), _task("DEMO-2", "DEMO-1"))
+    for minute in (1, 4, 5, 6):
+        _run(ctx, minute=minute)
+
+    path = task_history.read_path(ctx, "DEMO-1")
+
+    assert [(run.started_at, run.answer) for run in path.runs] == [
+        (_at(1), ""), (_at(4), "A long answer"), (_at(5), "A long answer"),
+        (_at(6), "")]
+    # The moves of the subtask decide for the runs of its parent.
+    assert [run.answer for run in task_history.read_path(
+        ctx, "DEMO-2").parent_runs] == ["", "A long answer", "A long answer", ""]
 
 
 def test_the_details_of_a_step(ctx):
@@ -248,16 +263,24 @@ def test_last_check(ctx):
     assert task_history.last_check(ctx) == _at(2)
 
 
-def test_the_runs_of_a_task_use_the_index(ctx):
+# A read of the rows of ``runs`` takes seconds on a big database.
+def test_the_runs_are_read_only_from_the_indexes(ctx):
     task_history.init(ctx)
     statements = []
     with closing(get_db_connection(ctx)) as conn:
         conn.set_trace_callback(statements.append)
         task_history._runs(conn, "DEMO-1")
+        task_history._old_groups(conn, 30)
         conn.set_trace_callback(None)
-        plan = " ".join(row[3] for row in conn.execute(
-            f"EXPLAIN QUERY PLAN {statements[0]}"))
-    assert "runs USING INDEX idx_runs_task" in plan
+        plans = [" ".join(row[3] for row in conn.execute(
+                     f"EXPLAIN QUERY PLAN {statement}", ("x",) * statement.count("?")))
+                 for statement in statements]
+        other = " ".join(row[3] for row in conn.execute(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM runs"
+            " WHERE trigger_type <> 'issue' AND started_at < ?", ("x",)))
+    assert "runs USING COVERING INDEX idx_runs_task_path" in plans[0]
+    assert "SCAN runs USING COVERING INDEX idx_runs_task_path" in plans[2]
+    assert "runs USING INDEX idx_runs_not_task" in other
 
 
 def test_a_database_of_the_version_before_gets_the_tables(ctx):
