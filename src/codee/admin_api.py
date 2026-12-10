@@ -17,7 +17,7 @@ from starlette.responses import PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from codee import sign_in
+from codee import chat_api, sign_in
 from codee.admin_service import PLUGIN_CALLBACK_PATH, AdminService
 from codee_main_context.context import SettingsError
 from codee_main_context.logging import get_logger
@@ -164,6 +164,7 @@ api_app = Starlette(routes=[
     Route(CALLBACK_PATH, azure_devops_callback, methods=["GET"]),
     Route(PLUGIN_CALLBACK_PATH, plugin_sign_in_callback, methods=["GET"]),
     Route(PLUGIN_HTTP_PATH, plugin_http, methods=["GET", "HEAD"]),
+    *chat_api.routes(_service.context),
     *(route for plugin in _service.plugins.plugins
       for route in _plugin_routes(plugin)),
 ])

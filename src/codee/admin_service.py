@@ -50,6 +50,7 @@ from codee.lib.trigger_issue_skills import (
     issue_skill_conflicts,
     issue_statuses,
 )
+from codee.lib.web_access import public_base_url
 from codee.tasks_providers import TASKS_PROVIDERS, build_tasks_provider
 from codee_main_context.context import (
     CodeeMainContext,
@@ -264,16 +265,6 @@ SIGN_IN_USED = "That sign-in link was already used or expired. Sign in again."
 # the page and the callback use different AdminService objects.
 # ponytail: only in memory. After a restart the admin saves again.
 _settings_in_test: dict[str, dict[str, str]] = {}
-
-
-def public_base_url() -> str:
-    """Public origin the admin UI is reached on, or "" when it is localhost.
-
-    Set ``CODEE_ADMIN_BASE_URL`` when the UI sits behind a reverse proxy on a
-    custom domain. Both the launcher and the OAuth redirect URI read it from
-    here, so a single value covers the whole deployment.
-    """
-    return os.environ.get("CODEE_ADMIN_BASE_URL", "").strip().rstrip("/")
 
 
 def _check(name: str, ok: bool, message: str) -> dict[str, Any]:
@@ -1216,6 +1207,16 @@ class AdminService:
                  "effort_label": model.effort_label,
                  "context_tiers": [list(tier) for tier in model.context_tiers]}
                 for model in models]
+
+    def known_model_name(self, agent: str, model_id: str) -> str:
+        """The name of a model, or its code while nobody asked for the list.
+
+        It does not ask the agent, because a page that opens must not wait.
+        """
+        for model in self._models_cache.get(resolve_agent_code(agent), []):
+            if model.id == model_id:
+                return model.name
+        return model_id
 
     def resolve_skill_slug(self, label: str) -> str:
         """Map a workflow transition label back to the skill directory it names."""

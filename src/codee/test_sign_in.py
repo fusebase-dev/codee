@@ -178,7 +178,11 @@ class ClosedTest(Case):
                     self.assertEqual(answer.json(), {"error": "Sign in to Codee"})
                     self.assertEqual(self.http.get(
                         path, headers=headers | PAGE).status_code, 401)
-        self.assertEqual(self.http.post("/ping", headers=PAGE).status_code, 401)
+        for path in ("/ping", "/chat/api/messages"):
+            for headers in ({}, FORGED):
+                self.assertEqual(self.http.post(
+                    path, headers=headers | PAGE,
+                    data={"text": "hi"}).status_code, 401)
         self.assertEqual(self.seen, [])
 
     def test_the_mcp_paths_answer_without_a_session(self) -> None:

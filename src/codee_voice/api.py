@@ -13,11 +13,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
-from codee.lib import agent_requests
+from codee.lib import agent_requests, attachments, web_access
 from codee.lib.runtime_control import is_paused
 from codee_main_context.context import load_settings, skills_dir
 from codee_plugin_abstract.plugin import PluginHost
@@ -28,9 +29,7 @@ from codee_voice.store import Store
 
 PREFIX = "/voice/api"
 SOURCE = "voice"
-USER_HEADER = "X-Forwarded-Email"
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
-LOCAL_USER = "local"
 MAX_TEXT = 8000
 _LINK = re.compile(r"[A-Za-z0-9_-]{16,64}")
 # The long poll answers before oauth2-proxy stops a request (30 seconds).
@@ -40,10 +39,6 @@ MAX_VIDEO = 300 * 1024 * 1024
 MAX_EVENTS = 5 * 1024 * 1024
 _LANGUAGE = re.compile(r"[a-z]{2}")
 TOO_LARGE = "The recording is larger than 300 MB. Record a shorter part."
-MAX_FILES = 5
-MAX_FILE = 20 * 1024 * 1024
-FILES_TOO_LARGE = (f"Attach up to {MAX_FILES} files of up to "
-                   f"{MAX_FILE // 1024 // 1024} MB each.")
 UPDATE = ("Update the Codee extension: download it again on the Voice card "
           "and reload it.")
 
@@ -70,10 +65,10 @@ def _error(status: int, message: str) -> JSONResponse:
 
 def signed_in_user(request: Request, host: PluginHost) -> str:
     """The sign-in proxy's user, as the MCP plugin finds it."""
-    if name := request.headers.get(USER_HEADER, "").strip().lower():
+    if name := web_access.signed_in_user(request.headers):
         return name
     if urlsplit(host.base_url()).hostname in LOOPBACK:
-        return LOCAL_USER
+        return web_access.LOCAL_USER
     raise Refused(401, "Sign in to Codee")
 
 
@@ -128,7 +123,8 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
                     check_origin(request, host)
                 user = signed_in_user(request, host)
                 return await handler(request, user)
-            except (Refused, speech.SpeechError) as exc:
+            except (Refused, attachments.AttachmentError,
+                    speech.SpeechError) as exc:
                 return _error(exc.status, str(exc))
         return handle
 
@@ -155,20 +151,11 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
         # JSON, or a multipart form when the user attached files (NIM-49837).
         files = []
         if request.headers.get("content-type", "").startswith("multipart/"):
-            # No Content-Length = no size limit before the body is on disk.
-            if "content-length" not in request.headers:
-                raise Refused(411, "Send the files with a Content-Length.")
-            if int(request.headers["content-length"]) > \
-                    MAX_FILES * MAX_FILE + MAX_TEXT * 4 + 64 * 1024:
-                raise Refused(413, FILES_TOO_LARGE)
             try:
-                body = await request.form(max_files=MAX_FILES, max_fields=5)
-            except Exception:
-                raise Refused(400, FILES_TOO_LARGE) from None
-            files = body.getlist("files")
-            if (not all(hasattr(file, "read") for file in files)
-                    or any(file.size > MAX_FILE for file in files)):
-                raise Refused(413, FILES_TOO_LARGE)
+                body, files = await attachments.read_form(
+                    request, MAX_TEXT, max_fields=5)
+            except HTTPException:
+                raise Refused(400, attachments.TOO_LARGE) from None
         else:
             try:
                 body = await request.json()
@@ -187,8 +174,9 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
         check_paused()
         folder = None
         if files:
-            folder, lines = await run_in_threadpool(save_files, files)
-            text = "\n".join([text, *lines]).strip()
+            folder = store.new_recording()
+            saved = await run_in_threadpool(attachments.save, files, folder)
+            text = f"{text}\n{attachments.prompt(saved)}".strip()
         try:
             message_id = await submit(user, link, session_id, text)
         except Refused:
@@ -196,22 +184,6 @@ def routes(store: Store, host: PluginHost) -> list[Route]:
                 shutil.rmtree(folder, ignore_errors=True)
             raise
         return JSONResponse({"message_id": message_id})
-
-    def save_files(files) -> tuple[Path, list[str]]:
-        """Save the attached files in a new folder; the lines for the agent."""
-        folder = store.new_recording()
-        lines = ["The user attached files to this message. Read them:"]
-        for number, file in enumerate(files, 1):
-            # Only the last part of the name: it cannot leave the folder.
-            name = re.sub(r"[^\w. -]", "_", Path(file.filename or "").name)
-            name = name.strip(". ") or "file"
-            path = folder / f"{number}-{name}"
-            with path.open("wb") as out:
-                file.file.seek(0)
-                shutil.copyfileobj(file.file, out, 1024 * 1024)
-            lines.append(f"- {path} ({file.content_type or 'unknown type'}, "
-                         f"{file.size / 1024:.0f} KB)")
-        return folder, lines
 
     async def recording(request: Request, user: str):
         if "content-length" not in request.headers:

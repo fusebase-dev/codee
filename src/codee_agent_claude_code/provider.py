@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -81,6 +82,8 @@ _NARROW_WINDOW_MODEL = re.compile(
 # The CLI's own notices are saved as assistant turns of this "model", with
 # usage all zero; they say nothing about the window.
 SYNTHETIC_MODEL = "<synthetic>"
+# What it writes there when a stopped session continues. Nobody said it.
+NO_RESPONSE = "No response requested."
 # Written to the transcript, as a system line, each time the session is
 # compacted.
 COMPACT_BOUNDARY = "compact_boundary"
@@ -105,6 +108,27 @@ class ClaudeCodeAgent(AbstractCodingAgent):
     @classmethod
     def list_models(cls) -> list[AgentModel]:
         return list(MODELS)
+
+    @classmethod
+    def default_model(cls, cwd: Path) -> str:
+        if os.environ.get("ANTHROPIC_MODEL"):
+            return ""  # It also wins when a session continues.
+        # Not read: the managed settings of a company.
+        for path in (cwd / ".claude" / "settings.local.json",
+                     cwd / ".claude" / "settings.json",
+                     config_dir() / "settings.json"):
+            try:
+                model = json.loads(path.read_text()).get("model")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if model:
+                return str(model)
+        return "default"  # The CLI's name for the default of the account.
+
+    @classmethod
+    def has_session(cls, session_id: str, cwd: Path) -> bool:
+        path = _transcript(session_id, cwd)
+        return path is not None and _has_user_message(path)
 
     @classmethod
     def peep(cls, session_id: str, cwd: Path,
@@ -295,7 +319,27 @@ def _transcript(session_id: str, cwd: Path) -> Path | None:
     expected = projects / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)) / name
     if expected.is_file():
         return expected
-    return next(projects.glob(f"*/{name}"), None)
+    # Not one glob for "*/name": with hundreds of folders it takes 4 times as
+    # long, and an open chat page asks each second.
+    paths = (folder / name for folder in projects.glob("*"))
+    return next((path for path in paths if path.is_file()), None)
+
+
+# Quotes inside a message are escaped, so only a record's own type matches.
+_USER_RECORD = re.compile(rb'"type":\s*"user"')
+
+
+def _has_user_message(path: Path) -> bool:
+    """Whether the transcript holds a message yet.
+
+    The CLI writes a few records of its own first, and refuses to resume a
+    session that has only those.
+    """
+    try:
+        with path.open("rb") as transcript:
+            return any(_USER_RECORD.search(line) for line in transcript)
+    except OSError:
+        return False
 
 
 def _context_window(model: str, tokens: int) -> int:
@@ -317,7 +361,8 @@ def _entries(record: dict) -> list[PeepEntry]:
     """
     if record.get("type") != "assistant":
         return []
-    content = (record.get("message") or {}).get("content")
+    message = record.get("message") or {}
+    content = message.get("content")
     if not isinstance(content, list):
         return []
     timestamp = str(record.get("timestamp") or "")
@@ -329,6 +374,9 @@ def _entries(record: dict) -> list[PeepEntry]:
         if kind == "thinking" and str(block.get("thinking") or "").strip():
             entries.append(PeepEntry("thinking", clip(block["thinking"]),
                                      timestamp))
+        elif (message.get("model") == SYNTHETIC_MODEL
+              and block.get("text") == NO_RESPONSE):
+            continue
         elif kind == "text" and str(block.get("text") or "").strip():
             entries.append(PeepEntry("text", clip(block["text"]), timestamp))
         elif kind == "tool_use":

@@ -1,0 +1,102 @@
+---
+sidebar_position: 3.5
+---
+
+# Chat
+
+Talk with Codee in the Codee UI: ask a question, or give it a task that is not in your issue
+tracker. Codee answers with the same coding agent, repositories and skills that it uses for
+tasks.
+
+<figure className="image-block">
+  <img src={require('./img/chat.png').default} alt="A chat in the Codee UI: the list of chats, a question with an attached file, the answer of Codee and the input for the next message" />
+</figure>
+
+## Start a chat
+
+1. Open the Codee UI. The input is at the top of the **Dashboard**. You can also click **Chat**
+   in the menu.
+2. Type your message, for example `Why did the last deploy fail?`
+3. Press Enter, or click **Send** (the arrow). Shift and Enter make a new line.
+
+The chat opens on its own page and shows what Codee does, step by step. Click the line **Codee
+is working** to see all steps. The answer comes as one block when Codee is done. Then you can
+write the next message in the same chat.
+
+You can close the page while Codee works. The answer will be in the chat when you come back.
+Your last 3 chats are below the input on the **Dashboard**, and **All chats** opens the full
+list.
+
+Chat messages do not use the places of your tasks. They have their own places, which they share
+with MCP and [Voice](./plugins/voice) messages. The number is the same as in
+[Max parallel tasks](./configuration#max-parallel-tasks). If all these places are in use, the chat
+shows **Waiting for a free agent**. After 10 minutes of this, the message fails, and you can send
+it again.
+
+## Attach files
+
+Click **Attach files** (the paper clip) and select the files. You can also paste a screenshot
+into the input, or drop files on the page. The files show in the input before you send them,
+and **×** removes one. You can send files with or without a text.
+
+One message can have up to 5 files of up to 20 MB each. A text can have up to 30,000
+characters: attach a longer text as a file.
+
+Codee keeps the files on its host, in `chat_files` in the Codee data folder. Codee can delete
+them 30 days after the last message of the chat. The chat then still shows their names.
+
+## Select a model
+
+The [default agent](./configuration#default-agent) from **Settings** answers. A chat keeps the
+agent that it started with, also when you change the default later.
+
+To select the model, click **Default model** in the input. You can search the list, or type a
+model code that is not in the list and click **Use**. **Default model** is the model that the
+agent itself uses by default. You can change the model before each message.
+
+## Run a skill
+
+Start the message with a slash and the name of the [skill](./overview.mdx#skills), then write what
+the skill needs:
+
+```
+/story-planner TSK-4192
+```
+
+This works with all coding agents. The agent of the chat runs the skill, also if the skill sets
+a different agent.
+
+## Stop, and send again
+
+Codee answers one message at a time in a chat. You can type the next message during the answer,
+and send it when the answer is there.
+
+- **Stop** (the square in place of **Send**) ends the answer. You can then write a new message
+  in the same chat. Changes that Codee made before the stop stay.
+- **Send again** shows below the last message if its answer failed, for example because Codee
+  restarted. It sends the same text and files again, with the model that is selected now.
+
+## Who can read a chat
+
+Each person who can open the Codee UI can use the chat.
+
+- Your list shows only your own chats.
+- A person who has the link of your chat can read it. Only you can write in it.
+- The **Runs** page shows the messages and answers of all chats, with the type `chat`. Do not
+  write anything in a chat that the other users of this Codee must not see.
+
+Codee gets your email from the sign-in proxy in front of the Codee UI. Without such a proxy, all
+people are the same user and share one list. See [Sign-in proxy](./configuration#sign-in-proxy).
+
+## When Codee is paused
+
+**Pause** on the **Dashboard** stops new work, and this includes the chat. In place of the input,
+you see the reason and the **Unpause** button. **Unpause** also starts the tasks again. An answer
+that is already in progress continues.
+
+## Why you can only read an old chat
+
+The coding agent keeps the memory of a chat in its own session, and it can delete old sessions.
+Claude Code, for example, deletes a session after 30 days without activity by default. Then the
+chat shows **Codee does not remember this chat any more. You can still read it.** Click **Start a
+new chat** to continue, and copy the parts that Codee must know into your first message.
