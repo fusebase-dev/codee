@@ -22,6 +22,7 @@ from codee_tasks_abstract.provider import AbstractTasksProvider
 
 from codee.coding_agents import resolve_agent_code
 from codee.lib import agent_requests, claude_key_rotation, runs_db
+from codee.lib.history_worker import HistoryWorker
 from codee.lib.plugins import (
     PluginScheduler, active_plugins, disabled_plugin_names, load_plugins,
     poll_seconds, sync_plugin_mcp, sync_plugin_skills)
@@ -180,6 +181,9 @@ tasks_provider: AbstractTasksProvider = build_tasks_provider(context.settings)
 # The default agent, kept for the life of the process. A skill that names its
 # own through ``x-codee-agent`` is run by one built for that run instead.
 coding_agent: AbstractCodingAgent = _build_coding_agent(context.settings)
+
+# A lambda, because _refresh_config() can replace the provider.
+history_worker = HistoryWorker(context, lambda: tasks_provider)
 
 
 def _refresh_config() -> None:
@@ -384,6 +388,7 @@ def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
     """
     started_at = datetime.now(timezone.utc).isoformat()
     shown = label or message
+    history_worker.add(task_id)
     try:
         response = _run_agent(message, session_id, model, agent_code, label,
                               effort, context_tier)
@@ -413,6 +418,7 @@ def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
     finally:
         with _inflight_lock:
             _inflight.discard(task_id)
+        history_worker.add(task_id)
 
 
 def _submit_task(task_id: str, message: str, session_id: str, skill_name: str,
@@ -593,6 +599,8 @@ def main() -> None:
     agent_requests.RequestWorker(
         _run_agent, context, lambda: is_paused(context),
         _max_parallel_agents).start()
+
+    history_worker.start()
 
     log.info("Starting the main loop (ticking every %ss)...", POLL_INTERVAL)
     log.info("Tasks provider: %s", tasks_provider.describe())

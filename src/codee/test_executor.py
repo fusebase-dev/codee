@@ -363,6 +363,23 @@ class RunTaskLoggingTest(unittest.TestCase):
         self.assertEqual(run["status"], "killed")
         self.assertEqual(run["error"], runs_db.KILLED_MESSAGE)
 
+    def test_the_history_is_saved_at_the_start_and_at_the_end(self) -> None:
+        outcomes = {"succeeded": ["done"], "failed": RuntimeError("over limit"),
+                    "killed": runs_db.JobKilled()}
+        for status, outcome in outcomes.items():
+            with self.subTest(status):
+                calls = Mock()
+                calls.agent.side_effect = outcome
+                with patch.object(executor, "_run_agent", calls.agent), \
+                        patch.object(executor.history_worker, "add", calls.add):
+                    executor._run_task("NIM-1", "/story-developer NIM-1",
+                                       "sid-1", "story-developer")
+
+                self.assertEqual([call[0] for call in calls.mock_calls],
+                                 ["add", "agent", "add"])
+                calls.add.assert_called_with("NIM-1")
+                self.assertEqual(self._runs()[0]["status"], status)
+
     def test_an_agent_exit_after_a_kill_reads_as_killed(self) -> None:
         def run(*args, **kwargs):
             job, = runs_db.active_jobs(executor.context)
