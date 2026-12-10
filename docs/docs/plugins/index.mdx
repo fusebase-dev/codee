@@ -9,9 +9,12 @@ Plugins add to Codee without changing it. Some come with Codee; you can also ins
 
 ## Built-in plugins
 
-Five plugins ship inside `codee-agent`, so there is nothing to install. They are still
+Six plugins ship inside `codee-agent`, so there is nothing to install. They are still
 plugins: each has its card on the Plugins page, its settings and its on/off switch.
 
+- **[Microsoft sign-in](./microsoft-sign-in.mdx)** (`microsoft`, in `src/codee_microsoft`):
+  only people of your Microsoft organization can open Codee. Off until you turn it on and
+  sign in one time.
 - **[Microsoft Teams](./teams.mdx)** (`teams`, in `src/codee_teams`): runs a skill when a
   message is posted in a Teams channel. On by default, but it does nothing until you set it
   up and sign in.
@@ -19,8 +22,9 @@ plugins: each has its card on the Plugins page, its settings and its on/off swit
   `/p/files/<path>` on the admin UI. Off until you turn it on, because being on shows the
   folder to everyone who can open the admin UI.
 - **MCP server** (`mcp`, in `src/codee_mcp`): lets other agents talk to Codee over MCP at
-  `<admin UI>/mcp`, authenticated with OAuth on the same host. Its card shows the URL and
-  the paths a sign-in proxy has to let through. It has three tools:
+  `<admin UI>/mcp`, authenticated with OAuth on the same host. Its card shows the URL.
+  With [Microsoft sign-in](./microsoft-sign-in.mdx) there is nothing more to set up. For a
+  sign-in proxy, the card shows the paths that the proxy has to let through. It has three tools:
   `send_message` (`message`, optional `provider`, `model` and `session_id`) returns
   `response` and the `session_id` to continue with, or, when the agent needs longer than
   45 seconds, a `message_id`; `get_reply` (`message_id`) returns the reply, or the agent's

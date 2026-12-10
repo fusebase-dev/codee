@@ -42,8 +42,7 @@ open this Codee.
 
 1. Open the [Microsoft Entra admin center](https://entra.microsoft.com) and go
    to **App registrations** → **New registration**.
-2. **Supported account types:** *Accounts in this organizational directory only
-   (Single tenant)*.
+2. **Supported account types:** the single-tenant option.
 3. **Redirect URI:** platform **Web**, value `{REDIRECT_URI}`
 4. From the app's **Overview**, copy the tenant ID and the client ID into the
    fields below.

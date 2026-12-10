@@ -96,7 +96,48 @@ class AcmePlugin(AbstractCodeePlugin):
 | `DOWNLOAD_LABEL` + `DOWNLOAD_URL` | plugin | A download button in the header of the plugin's card, shown while the plugin is on. `{ADMIN_URL}` in the URL is replaced with the admin UI's address. |
 | `SUPPORTS_SIGN_IN` + `sign_in_url()`, `complete_sign_in()`, `signed_in_as()`, `sign_out()` | plugin | Sign in to a service as a user (OAuth). Codee puts **Sign in** on the plugin's card, serves the callback at `/api/oauth/plugins/<NAME>/callback`, and checks the `state` it sent; the plugin exchanges the code and keeps the tokens in `data_dir`. Raise `SignInError` to show a message. |
 | `http_routes(host)` | plugin | Starlette routes at the root of the admin UI, for paths a protocol fixes (`/mcp`, `/.well-known/…`). 404 while the plugin is off. `host` has the admin UI's URL, the plugin's live settings and Codee's context. A route the sign-in proxy lets through must authenticate by itself. |
+| `PUBLIC_PATHS` | plugin | Exact paths of `http_routes` that stay open while a plugin signs users in. See [Routes while the sign-in is on](#routes-while-the-sign-in-is-on). |
+| `SIGNS_IN_USERS` + `sign_in_url()`, `complete_sign_in()`, `refusal()` | plugin | Sign people in to Codee UI. See [Signing users in to Codee UI](#signing-users-in-to-codee-ui). |
 | `mcp_servers(settings)` | plugin | HTTP MCP servers to write into `.mcp.json` (`type: http`, URL, headers) for Claude Code and Copilot. Codex and OpenCode receive the same servers on each run. Written when the plugin is saved or switched on, and again on the executor's next tick. An empty list removes the servers this plugin wrote. |
+
+### Routes while the sign-in is on
+
+While [Microsoft sign-in](./microsoft-sign-in.mdx) or another plugin signs users in, **every
+route of your plugin is closed** to a person who is not signed in, in `serve_http` and in
+`http_routes`. They get the sign-in page or a 401.
+
+If a program without a browser calls a route, for example a webhook, name its path in
+`PUBLIC_PATHS`:
+
+```python
+class AcmePlugin(AbstractCodeePlugin):
+    PUBLIC_PATHS = ("/acme/webhook",)      # must check the caller by itself
+```
+
+- Each path must be exact. `/acme` does not open `/acme/webhook`.
+- Everyone who can reach Codee UI can call these paths, so the route must authenticate by
+  itself.
+- For the signed-in user, read `request.scope.get(USER_SCOPE_KEY)` (from
+  `codee_plugin_abstract.plugin`). It is the email, or nothing if there is no user. A client
+  cannot set it.
+
+### Signing users in to Codee UI
+
+A plugin with `SIGNS_IN_USERS = True` closes Codee UI to everyone that it did not sign in.
+Set `ENABLED_BY_DEFAULT = False` too, and do not set `SUPPORTS_SIGN_IN`: that one is for a
+plugin that reads a service as one user.
+
+| Member | What it does |
+| --- | --- |
+| `sign_in_url(settings, redirect_uri, state, code_verifier)` | The address of the provider to send the person to. It must already have a `?`, because Codee adds `&prompt=select_account` when the person must be able to choose an account. |
+| `complete_sign_in(settings, redirect_uri, code, code_verifier)` | Exchanges the code and returns the person's email. Check here that the person may come in. |
+| `refusal(answer)` | The text for the person when the provider sends them back with an error. `answer` is the provider's text. By default, its first line. |
+| `SignInError` | Raise it to keep the person out. They see its text on the sign-in page. |
+| `SignInSetupError` | A `SignInError` that only a person who manages Codee can correct, such as an expired secret. The sign-in page then also names the command `codee-agent sign-in-link`. |
+
+Codee does the rest: the sign-in page, the callback at `/api/oauth/plugins/<NAME>/callback`,
+the sessions, and a test sign-in before it uses new settings. `src/codee_microsoft` is an
+example.
 
 ### Plugins kept in this repository
 

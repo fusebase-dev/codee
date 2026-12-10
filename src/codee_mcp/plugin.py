@@ -26,7 +26,8 @@ class McpPlugin(AbstractCodeePlugin):
         PluginField("user_header", "User header",
                     hint="Request header in which the sign-in proxy names the "
                          "signed-in user. The proxy must overwrite whatever "
-                         "the browser sent in it.",
+                         "the browser sent in it. Not used while Microsoft "
+                         "sign-in is on.",
                     placeholder=DEFAULT_USER_HEADER,
                     default=DEFAULT_USER_HEADER),
     ]
@@ -62,6 +63,8 @@ commands and files it worked on. `cancel_message` stops the agent; a client that
 just goes away doesn't. Messages and conversations can be used only by the user
 who started them. Agents run **with every permission on this host**, so
 approve a client as you would hand out a shell.
+
+**With Microsoft sign-in** (on this page), there is nothing more to set up.
 
 **Behind a sign-in proxy**, let only these paths through without sign-in; they
 authenticate themselves:

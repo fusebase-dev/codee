@@ -42,7 +42,8 @@ Off until you turn it on. Serves the files of `{FOLDER}` on this host at
 `/p/files/<path>` on the admin UI: put `report/index.html` in the folder and
 open `{ADMIN_URL}/p/files/report/`. A folder URL serves its `index.html`.
 
-Anyone who can open the admin UI can open the files, so keep the UI behind a
+Anyone who can open the admin UI can open the files. If other people can reach
+it, turn on **Microsoft sign-in** on this page first, or put the UI behind a
 sign-in proxy. Nothing is cached, so a changed file shows at once.
 
 **Tell the agents about it.** They do not read this card. Add a line to
