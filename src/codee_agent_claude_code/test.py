@@ -793,6 +793,26 @@ class ClaudeCodePeepTest(unittest.TestCase):
 
         self.assertEqual([step.text for step in steps], ["Hello"])
 
+    def test_has_a_session_once_it_holds_a_message(self) -> None:
+        # What the CLI writes before the message, which it can't resume from.
+        # The queued prompt shows that text in a message doesn't count.
+        start = [{"type": "session-owner"},
+                 {"type": "queue-operation", "content": '{"type": "user"}'}]
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = Path(temporary_directory)
+            with patch.dict(os.environ,
+                            {credentials.CONFIG_DIR_ENV: str(config)}):
+                self.assertFalse(ClaudeCodeAgent.has_session(SESSION, self.CWD))
+                self._write(config, "-srv-codee-my-repo", start)
+                self.assertFalse(ClaudeCodeAgent.has_session(SESSION, self.CWD))
+                path = config / "projects/-srv-codee-my-repo" / f"{SESSION}.jsonl"
+                with path.open("a", encoding="utf-8") as transcript:
+                    transcript.write('{"type":"user","message":{}}\n')
+                self.assertTrue(ClaudeCodeAgent.has_session(SESSION, self.CWD))
+                for wrong in ("", "other", f"../-srv-codee-my-repo/{SESSION}"):
+                    self.assertFalse(
+                        ClaudeCodeAgent.has_session(wrong, self.CWD), wrong)
+
     def test_a_session_not_written_yet_has_no_steps(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             with patch.dict(os.environ,

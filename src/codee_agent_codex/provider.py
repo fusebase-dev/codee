@@ -9,7 +9,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from codee_agent_abstract.provider import (
-    AbstractCodingAgent, AgentModel, ContextUsage, PeepEntry, resolve_command)
+    AbstractCodingAgent, AgentModel, ContextUsage, PeepEntry, resolve_command,
+    skill_file_prompt)
 from codee_agent_abstract.transcript import (
     clip, scan_jsonl, tail_jsonl, token_count, tool_summary)
 from codee_main_context.context import Settings
@@ -73,6 +74,14 @@ class CodexAgent(AbstractCodingAgent):
             # or isn't logged in must not break the admin UI.
             log.warning("Could not read the codex model catalog: %s", exc)
             return []
+
+    def skill_prompt(self, slug: str, path: Path, argument: str = "",
+                     argument_name: str = "") -> str:
+        return skill_file_prompt(path, self._cwd, argument, argument_name)
+
+    @classmethod
+    def has_session(cls, session_id: str, cwd: Path) -> bool:
+        return _rollout(session_id) is not None
 
     @classmethod
     def peep(cls, session_id: str, cwd: Path,

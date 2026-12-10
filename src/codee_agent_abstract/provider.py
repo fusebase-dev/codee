@@ -23,6 +23,20 @@ def resolve_command(command: list[str]) -> list[str]:
     return [path, *command[1:]] if path else command
 
 
+def skill_file_prompt(path: Path, cwd: Path, argument: str = "",
+                      argument_name: str = "") -> str:
+    """``skill_prompt`` of the agents that have no slash command for a skill.
+
+    Names the file as the CLI sees it from ``cwd``, or in full if it's outside.
+    """
+    if path.is_relative_to(cwd):
+        path = path.relative_to(cwd)
+    prompt = f"Read {path} and follow its instructions exactly."
+    if argument:
+        prompt += f" {argument_name or 'ARGUMENT'} = {argument}"
+    return prompt
+
+
 @dataclass(frozen=True)
 class AgentModel:
     """One model a coding agent can run, as the admin UI shows and stores it.
@@ -222,6 +236,15 @@ class AbstractCodingAgent(ABC):
         than an allowlist.
         """
         return []
+
+    @classmethod
+    def has_session(cls, session_id: str, cwd: Path) -> bool:
+        """Whether the agent can continue ``session_id``, read like ``peep``.
+
+        False before the CLI has saved the first message, after it has deleted
+        the session, and for an id that is not one. Never raises.
+        """
+        return False
 
     @classmethod
     def peep(cls, session_id: str, cwd: Path,

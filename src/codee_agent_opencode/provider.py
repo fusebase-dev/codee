@@ -10,7 +10,8 @@ from pathlib import Path
 
 from codee_agent_abstract import acp
 from codee_agent_abstract.provider import (
-    AbstractCodingAgent, AgentModel, ContextUsage, PeepEntry, resolve_command)
+    AbstractCodingAgent, AgentModel, ContextUsage, PeepEntry, resolve_command,
+    skill_file_prompt)
 from codee_agent_abstract.transcript import clip, token_count, tool_summary
 from codee_main_context.context import Settings
 from codee_main_context.logging import get_logger
@@ -31,6 +32,7 @@ VARIANT_SEPARATOR = "#"
 # context limits) in the same file. Peep reads both, read-only.
 DATABASE = "opencode.db"
 CATALOG_KEY = "models-dev:catalog"
+_SESSION = "SELECT 1 FROM session WHERE id = ?"
 _LAST_ASSISTANT_MESSAGES = (
     "SELECT data FROM session_message WHERE session_id = ? "
     "AND type = 'assistant' ORDER BY seq DESC LIMIT ?")
@@ -95,6 +97,10 @@ class OpenCodeAgent(AbstractCodingAgent):
             return []
 
     @classmethod
+    def has_session(cls, session_id: str, cwd: Path) -> bool:
+        return bool(_query(_SESSION, (session_id,)))
+
+    @classmethod
     def peep(cls, session_id: str, cwd: Path,
              limit: int = 10) -> list[PeepEntry] | None:
         # ``cwd`` doesn't matter: OpenCode files every project's sessions in
@@ -133,10 +139,7 @@ class OpenCodeAgent(AbstractCodingAgent):
 
     def skill_prompt(self, slug: str, path: Path, argument: str = "",
                      argument_name: str = "") -> str:
-        prompt = f"Read {_relative(path, self._cwd)} and follow its instructions exactly."
-        if argument:
-            prompt += f" {argument_name or 'ARGUMENT'} = {argument}"
-        return prompt
+        return skill_file_prompt(path, self._cwd, argument, argument_name)
 
     def run(self, user_message: str, session_id: str, model: str = "",
             on_session_id: Callable[[str], None] | None = None,
@@ -346,13 +349,6 @@ def _context_window(provider: str, model: str) -> int:
                   (f'$."{provider}".models."{model}".limit', CATALOG_KEY))
     limit = _json_object(rows[0][0]) if rows else {}
     return token_count(limit.get("input")) or token_count(limit.get("context"))
-
-
-def _relative(path: Path, cwd: Path) -> str:
-    try:
-        return str(path.relative_to(cwd))
-    except ValueError:
-        return str(path)
 
 
 def _environment(root: Path) -> dict[str, str]:

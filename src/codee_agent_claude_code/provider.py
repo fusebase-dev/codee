@@ -107,6 +107,11 @@ class ClaudeCodeAgent(AbstractCodingAgent):
         return list(MODELS)
 
     @classmethod
+    def has_session(cls, session_id: str, cwd: Path) -> bool:
+        path = _transcript(session_id, cwd)
+        return path is not None and _has_user_message(path)
+
+    @classmethod
     def peep(cls, session_id: str, cwd: Path,
              limit: int = 10) -> list[PeepEntry] | None:
         path = _transcript(session_id, cwd)
@@ -296,6 +301,23 @@ def _transcript(session_id: str, cwd: Path) -> Path | None:
     if expected.is_file():
         return expected
     return next(projects.glob(f"*/{name}"), None)
+
+
+# Quotes inside a message are escaped, so only a record's own type matches.
+_USER_RECORD = re.compile(rb'"type":\s*"user"')
+
+
+def _has_user_message(path: Path) -> bool:
+    """Whether the transcript holds a message yet.
+
+    The CLI writes a few records of its own first, and refuses to resume a
+    session that has only those.
+    """
+    try:
+        with path.open("rb") as transcript:
+            return any(_USER_RECORD.search(line) for line in transcript)
+    except OSError:
+        return False
 
 
 def _context_window(model: str, tokens: int) -> int:

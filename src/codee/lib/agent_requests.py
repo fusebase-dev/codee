@@ -16,13 +16,17 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
+from codee_agent_abstract.provider import PeepEntry
+from codee_agent_abstract.transcript import clip
 from codee_database.database import get_db_connection
-from codee_main_context.context import CodeeMainContext
+from codee_main_context.context import (
+    CodeeMainContext, CodingAgent, project_root)
 from codee_main_context.logging import get_logger
 
+from codee.coding_agents import CODING_AGENTS
 from codee.lib import runs_db
 
 log = get_logger(__name__)
@@ -34,6 +38,9 @@ WORKER_POLL_SECONDS = 0.5
 # How long a message may wait for a free agent, and for its answer at all.
 QUEUE_LIMIT = timedelta(minutes=10)
 ANSWER_LIMIT = timedelta(hours=3)
+STEP_CHARS = 300
+# How many of a session's last entries are searched for a message's steps.
+STEP_ENTRIES = 1000
 
 
 class RequestError(Exception):
@@ -196,6 +203,40 @@ def expire(context: CodeeMainContext) -> None:
     for (request_id,) in overdue:
         cancel(context, request_id,
                error="The agent took too long and was stopped.")
+
+
+def steps(request: AgentRequest, since: datetime,
+          until: datetime | None = None,
+          entries: int = STEP_ENTRIES) -> list[PeepEntry]:
+    """What the agent said and ran for this message, oldest first, cut short.
+
+    Its thinking is left out, and so are the steps of the conversation's other
+    messages, which the transcript holds too: ``since`` and ``until`` are when
+    the work on this one started and ended. Leave ``until`` out while it runs.
+    """
+    try:
+        agent = CODING_AGENTS[CodingAgent(request.provider)]
+        found = agent.peep(request.session_id, project_root(), entries)
+    except Exception as exc:
+        # Progress is a courtesy; the answer must not depend on it.
+        log.warning("No progress for %s: %s", request.id, exc)
+        return []
+    return [replace(entry, text=clip(entry.text, STEP_CHARS))
+            for entry in found or []
+            if entry.kind != "thinking" and entry.text.strip()
+            and _is_between(entry.timestamp, since, until)]
+
+
+def _is_between(timestamp: str, since: datetime,
+                until: datetime | None) -> bool:
+    try:
+        logged = datetime.fromisoformat(timestamp)
+    except ValueError:
+        # No time: it may belong to the running message, not to an ended one.
+        return until is None
+    if logged.tzinfo is None:
+        logged = logged.replace(tzinfo=timezone.utc)
+    return since <= logged and (until is None or logged <= until)
 
 
 def _request(row: tuple) -> AgentRequest:

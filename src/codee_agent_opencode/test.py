@@ -240,6 +240,8 @@ class OpenCodeSessionTest(unittest.TestCase):
         connection.execute(
             "CREATE TABLE kv (key text PRIMARY KEY, value text NOT NULL, "
             "time_created integer NOT NULL, time_updated integer NOT NULL)")
+        connection.execute("CREATE TABLE session (id text PRIMARY KEY)")
+        connection.execute("INSERT INTO session VALUES (?)", (self.SESSION,))
         for seq, (kind, data) in enumerate(messages):
             connection.execute(
                 "INSERT INTO session_message VALUES (?, ?, ?, ?, 0, 0, ?)",
@@ -326,6 +328,18 @@ class OpenCodeSessionTest(unittest.TestCase):
                 usage = OpenCodeAgent.context_usage(self.SESSION, Path("/"))
 
         self.assertEqual((usage.tokens, usage.window), (500, 0))
+
+    def test_has_a_session_when_the_database_lists_it(self) -> None:
+        with tempfile.TemporaryDirectory() as data_home:
+            with patch.dict(os.environ, {"XDG_DATA_HOME": data_home}):
+                self.assertFalse(
+                    OpenCodeAgent.has_session(self.SESSION, Path("/")))
+                self._database(data_home)
+                self.assertTrue(
+                    OpenCodeAgent.has_session(self.SESSION, Path("/")))
+                for wrong in ("", "ses_gone", f"../{self.SESSION}"):
+                    self.assertFalse(
+                        OpenCodeAgent.has_session(wrong, Path("/")), wrong)
 
     def test_no_database_yet_means_nothing_to_show(self) -> None:
         with tempfile.TemporaryDirectory() as data_home:
