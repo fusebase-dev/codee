@@ -194,11 +194,13 @@ class ClosedTest(Case):
         for method, path in PUBLIC:
             self.assertEqual(self.http.request(method, path).status_code, 401)
 
-    def test_plugin_off_the_app_gets_the_same_scope(self) -> None:
+    def test_plugin_off_the_app_gets_the_scope_without_our_user_header(self) -> None:
         self.turn("mcp")
-        scope = {"type": "http", "headers": [
-            (b"x-forwarded-email", b"proxy@example.com"), (b"cookie", b"codee=1")]}
-        self.assertIs(sign_in.check(scope), scope)
+        headers = [(b"x-forwarded-email", b"proxy@example.com"),
+                   (b"cookie", b"codee=1")]
+        scope = {"type": "http", "headers": [*headers,
+                                             (b"x-codee-user", b"eve@example.com")]}
+        self.assertEqual(sign_in.check(scope), {"type": "http", "headers": headers})
         self.assertEqual(self.http.get("/ping").json(), {"ui": True})
 
     def test_a_file_that_codee_cannot_use_closes_codee(self) -> None:
@@ -535,7 +537,8 @@ class WebsocketTest(Case):
 
     def test_plugin_off_the_app_gets_the_headers_of_the_client(self) -> None:
         self.turn("mcp")
-        with self.connect(origin="https://other.example.com", **FORGED) as page:
+        with self.connect(origin="https://other.example.com", **FORGED,
+                          **{"X-Codee-User": "mallory@example.com"}) as page:
             page.send_text("event")
             # Only the header of the proxy, so the sidebar shows no user.
             self.assertEqual(page.receive_json(), ["eve@example.com"])

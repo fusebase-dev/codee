@@ -127,7 +127,11 @@ def check(scope: Scope) -> Scope | Response:
         settings = read_settings(_service.data_dir)
         plugin = active_sign_in_plugin(_service.plugins, settings)
         if plugin is None:
-            return scope
+            # Only the check sets this header, also with the plugin off. The
+            # proxy header and the cookies stay: MCP and the Chrome panel use them.
+            return {**scope, "headers": [(name, value)
+                                         for name, value in scope["headers"]
+                                         if name != OWN_USER_HEADER]}
         values = dict(settings.plugin_settings.get(plugin.NAME, {}))
         off = disabled_plugin_names(_service.plugins, settings)
         public = {path for item in active_plugins(_service.plugins, off).plugins
