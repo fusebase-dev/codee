@@ -32,7 +32,9 @@ class ReadSettingsTest(unittest.TestCase):
                      '{"tasks_provider": "jira", "max_parallel_agents": "many"}',
                      '{"tasks_provider": "jira", "enabled_plugins": "microsoft"}',
                      '{"tasks_provider": "jira", "disabled_plugins": null}',
-                     '{"tasks_provider": "jira", "plugin_settings": null}'):
+                     '{"tasks_provider": "jira", "plugin_settings": null}',
+                     '{"tasks_provider": "jira", "credentials": null}',
+                     '{"tasks_provider": "jira", "task_filters": "x"}'):
             with self.subTest(text=text):
                 (self.directory / "settings.json").write_text(text)
                 with self.assertRaises(SettingsError):

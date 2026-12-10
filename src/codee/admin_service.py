@@ -1009,6 +1009,12 @@ def issue_prompt_task(message: str) -> str:
     return match.group(1) if match else ""
 
 
+# One lock for the process: the pages and the API routes have separate
+# AdminService objects, and a sign-in callback runs in its own thread. Hold
+# it from the read of settings.json to the write, or one save loses the other.
+_SETTINGS_LOCK = threading.Lock()
+
+
 class AdminService:
     """Synchronous local operations used by Reflex event handlers."""
 
@@ -1239,14 +1245,15 @@ class AdminService:
 
     def save_workflow_model(self, agent: str, model: str) -> None:
         """Store the model to generate the workflow with; empty clears it."""
-        current = self._settings_to_change()
-        models = dict(current.workflow_models)
-        if model:
-            models[agent] = model
-        else:
-            models.pop(agent, None)
-        self.context.settings = replace(current, workflow_models=models)
-        save_settings(self.data_dir, self.context.settings)
+        with _SETTINGS_LOCK:
+            current = self._settings_to_change()
+            models = dict(current.workflow_models)
+            if model:
+                models[agent] = model
+            else:
+                models.pop(agent, None)
+            self.context.settings = replace(current, workflow_models=models)
+            save_settings(self.data_dir, self.context.settings)
 
     def _workflow_models(self, best_models: Iterable[str]) -> list[str]:
         """The models to try, in order: the picked one, then the agent's own."""
@@ -2514,46 +2521,47 @@ class AdminService:
         claude_code_rotate_keys: bool = False,
         github_copilot_prompt_prefix: str | None = None,
     ) -> None:
-        current = self._settings_to_change()
-        all_credentials = dict(current.credentials)
-        all_credentials[tasks_provider] = credentials
-        # Like the credentials: only the selected provider's mapping is being
-        # edited, and the others are carried over so switching provider and
-        # back doesn't lose the work items configured for it.
-        all_work_items = dict(current.work_item_types)
-        if work_items is not None:
-            all_work_items[tasks_provider] = work_items
-        # The queries travel with the types they replace: a work item selected
-        # by a condition is still that provider's, and switching provider and
-        # back must not drop it.
-        all_work_item_queries = dict(current.work_item_queries)
-        if work_item_queries is not None:
-            all_work_item_queries[tasks_provider] = work_item_queries
-        # Same again for the custom query clause, which is written in the
-        # selected provider's own query language and means nothing to the other.
-        all_task_filters = dict(current.task_filters)
-        all_task_filters[tasks_provider] = task_filter.strip()
-        self.context.settings = Settings(
-            tasks_provider=TasksProvider(tasks_provider),
-            coding_agent=CodingAgent(coding_agent),
-            github_copilot_prompt_prefix=(
-                current.github_copilot_prompt_prefix
-                if github_copilot_prompt_prefix is None
-                else github_copilot_prompt_prefix.strip()),
-            credentials=all_credentials,
-            work_item_types=all_work_items,
-            work_item_queries=all_work_item_queries,
-            task_filters=all_task_filters,
-            claude_code_rotate_keys=claude_code_rotate_keys,
-            max_parallel_agents=max(1, max_parallel_agents),
-            # Edited on the Plugins page, so carried over untouched.
-            plugin_settings=current.plugin_settings,
-            disabled_plugins=current.disabled_plugins,
-            enabled_plugins=current.enabled_plugins,
-            # Edited on the Workflow page, likewise.
-            workflow_models=current.workflow_models,
-        )
-        save_settings(self.data_dir, self.context.settings)
+        with _SETTINGS_LOCK:
+            current = self._settings_to_change()
+            all_credentials = dict(current.credentials)
+            all_credentials[tasks_provider] = credentials
+            # Like the credentials: only the selected provider's mapping is being
+            # edited, and the others are carried over so switching provider and
+            # back doesn't lose the work items configured for it.
+            all_work_items = dict(current.work_item_types)
+            if work_items is not None:
+                all_work_items[tasks_provider] = work_items
+            # The queries travel with the types they replace: a work item selected
+            # by a condition is still that provider's, and switching provider and
+            # back must not drop it.
+            all_work_item_queries = dict(current.work_item_queries)
+            if work_item_queries is not None:
+                all_work_item_queries[tasks_provider] = work_item_queries
+            # Same again for the custom query clause, which is written in the
+            # selected provider's own query language and means nothing to the other.
+            all_task_filters = dict(current.task_filters)
+            all_task_filters[tasks_provider] = task_filter.strip()
+            self.context.settings = Settings(
+                tasks_provider=TasksProvider(tasks_provider),
+                coding_agent=CodingAgent(coding_agent),
+                github_copilot_prompt_prefix=(
+                    current.github_copilot_prompt_prefix
+                    if github_copilot_prompt_prefix is None
+                    else github_copilot_prompt_prefix.strip()),
+                credentials=all_credentials,
+                work_item_types=all_work_items,
+                work_item_queries=all_work_item_queries,
+                task_filters=all_task_filters,
+                claude_code_rotate_keys=claude_code_rotate_keys,
+                max_parallel_agents=max(1, max_parallel_agents),
+                # Edited on the Plugins page, so carried over untouched.
+                plugin_settings=current.plugin_settings,
+                disabled_plugins=current.disabled_plugins,
+                enabled_plugins=current.enabled_plugins,
+                # Edited on the Workflow page, likewise.
+                workflow_models=current.workflow_models,
+            )
+            save_settings(self.data_dir, self.context.settings)
         self._reconcile_claude_code_account()
 
     def plugin_sections(self) -> list[dict[str, Any]]:
@@ -2872,26 +2880,28 @@ class AdminService:
         Its skills are linked or unlinked right away. The executor picks the
         change up on its next tick, which is when its triggers start or stop.
         """
-        current = self._settings_to_change()
-        # Both lists record the choice, so it holds whatever the plugin's
-        # default is.
-        disabled = [plugin for plugin in current.disabled_plugins
-                    if plugin != name]
-        on = [plugin for plugin in current.enabled_plugins if plugin != name]
-        (on if enabled else disabled).append(name)
-        self.context.settings = replace(
-            current, disabled_plugins=disabled, enabled_plugins=on)
-        save_settings(self.data_dir, self.context.settings)
+        with _SETTINGS_LOCK:
+            current = self._settings_to_change()
+            # Both lists record the choice, so it holds whatever the plugin's
+            # default is.
+            disabled = [plugin for plugin in current.disabled_plugins
+                        if plugin != name]
+            on = [plugin for plugin in current.enabled_plugins if plugin != name]
+            (on if enabled else disabled).append(name)
+            self.context.settings = replace(
+                current, disabled_plugins=disabled, enabled_plugins=on)
+            save_settings(self.data_dir, self.context.settings)
         self.plugin_skills()
         self.refresh_plugin_mcp()
         return f"{name} turned {'on' if enabled else 'off'}"
 
     def save_plugin_settings(self, name: str, values: dict[str, str]) -> None:
-        current = self._settings_to_change()
-        self.context.settings = replace(current, plugin_settings={
-            **current.plugin_settings,
-            name: {key: value.strip() for key, value in values.items()}})
-        save_settings(self.data_dir, self.context.settings)
+        with _SETTINGS_LOCK:
+            current = self._settings_to_change()
+            self.context.settings = replace(current, plugin_settings={
+                **current.plugin_settings,
+                name: {key: value.strip() for key, value in values.items()}})
+            save_settings(self.data_dir, self.context.settings)
         self.refresh_plugin_mcp()
 
     def refresh_plugin_mcp(self) -> list[str]:

@@ -31,7 +31,7 @@ from codee_agent_claude_code.usage import (
 from codee_database import claude_code_accounts
 from codee_main_context.context import (
     CodeeMainContext, CodingAgent, Settings, SettingsError, TasksProvider,
-    load_settings, save_settings)
+    load_settings, read_settings, save_settings)
 
 
 def _empty_workflow() -> dict:
@@ -4367,6 +4367,16 @@ class AdminServiceSaveSettingsTest(unittest.TestCase):
         "save_plugin_settings":
             lambda service: service.save_plugin_settings("teams", {"a": "b"}),
     }
+    # The change of each save above, as seen in the stored settings.
+    CHANGED = {
+        "save_workflow_model":
+            lambda stored: stored.workflow_models == {"codex": "gpt"},
+        "save_settings": lambda stored: stored.max_parallel_agents == 5,
+        "set_plugin_enabled":
+            lambda stored: stored.disabled_plugins == ["teams"],
+        "save_plugin_settings":
+            lambda stored: stored.plugin_settings.get("teams") == {"a": "b"},
+    }
 
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -4403,14 +4413,7 @@ class AdminServiceSaveSettingsTest(unittest.TestCase):
                 self.assertEqual(stored.plugin_settings["microsoft"],
                                  {"tenant": "t"})
                 self.assertEqual(stored, second.context.settings)
-                self.assertTrue({
-                    "save_workflow_model":
-                        stored.workflow_models == {"codex": "gpt"},
-                    "save_settings": stored.max_parallel_agents == 5,
-                    "set_plugin_enabled": stored.disabled_plugins == ["teams"],
-                    "save_plugin_settings":
-                        stored.plugin_settings.get("teams") == {"a": "b"},
-                }[name])
+                self.assertTrue(self.CHANGED[name](stored))
 
     def test_a_save_does_not_touch_a_damaged_file(self) -> None:
         damaged = {
@@ -4430,6 +4433,43 @@ class AdminServiceSaveSettingsTest(unittest.TestCase):
                     with self.assertRaises(SettingsError):
                         save(self._service())
                     self.assertEqual(self.file.read_bytes(), text.encode())
+
+    def test_two_saves_at_the_same_moment_keep_both_changes(self) -> None:
+        import codee.admin_service as admin_service
+
+        # A pause after each read makes the race certain without the lock.
+        def slow_read(data_dir: Path) -> Settings:
+            settings = read_settings(data_dir)
+            time.sleep(0.05)
+            return settings
+
+        for name, save in self.SAVES.items():
+            with self.subTest(save=name), patch.object(
+                    admin_service, "read_settings", slow_read):
+                save_settings(self.root, Settings())
+                first, second = self._service(), self._service()
+                start = threading.Barrier(2)
+                errors = []
+
+                def run(action) -> None:
+                    start.wait()
+                    try:
+                        action()
+                    except Exception as error:  # noqa: BLE001
+                        errors.append(error)
+
+                sign_in_on = lambda: first.set_plugin_enabled("microsoft", True)
+                threads = [threading.Thread(target=run, args=(sign_in_on,)),
+                           threading.Thread(target=run, args=(lambda: save(second),))]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+
+                stored = load_settings(self.root)
+                self.assertEqual(errors, [])
+                self.assertIn("microsoft", stored.enabled_plugins)
+                self.assertTrue(self.CHANGED[name](stored))
 
     def test_a_save_makes_the_file_if_there_is_none(self) -> None:
         for name, save in self.SAVES.items():

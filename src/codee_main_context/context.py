@@ -227,9 +227,12 @@ def read_settings(data_dir: Path) -> Settings:
     """
     try:
         data = json.loads(settings_file(data_dir).read_text())
-        # A wrong type here could hide that the sign-in plugin is on.
+        # A wrong type here could hide that the sign-in plugin is on, or stop
+        # a save with a Python error instead of this text.
         for key, kind in (("enabled_plugins", list), ("disabled_plugins", list),
-                          ("plugin_settings", dict)):
+                          ("plugin_settings", dict), ("credentials", dict),
+                          ("work_item_types", dict), ("work_item_queries", dict),
+                          ("task_filters", dict), ("workflow_models", dict)):
             if key in data and not isinstance(data[key], kind):
                 raise TypeError(f"{key} is not a {kind.__name__}")
         return Settings(
