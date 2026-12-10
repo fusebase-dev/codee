@@ -897,3 +897,31 @@ class ClaudeCodeContextUsageTest(unittest.TestCase):
                             {credentials.CONFIG_DIR_ENV: temporary_directory}):
                 self.assertIsNone(
                     ClaudeCodeAgent.context_usage(SESSION, self.CWD))
+
+
+class ClaudeCodeDefaultModelTest(unittest.TestCase):
+    def test_the_settings_nearest_to_the_project_win(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cwd, home = Path(directory, "project"), Path(directory, "home")
+            (cwd / ".claude").mkdir(parents=True)
+            home.mkdir()
+            with patch.dict(os.environ, {
+                    credentials.CONFIG_DIR_ENV: str(home),
+                    "ANTHROPIC_MODEL": ""}):
+                def default() -> str:
+                    return ClaudeCodeAgent.default_model(cwd)
+
+                self.assertEqual(default(), "default")
+                (home / "settings.json").write_text('{"model": "opus"}')
+                self.assertEqual(default(), "opus")
+                project = cwd / ".claude" / "settings.json"
+                for broken in ("{", "[]", '{"env": {}}'):
+                    project.write_text(broken)
+                    self.assertEqual(default(), "opus", broken)
+                project.write_text('{"model": "sonnet"}')
+                self.assertEqual(default(), "sonnet")
+                (cwd / ".claude" / "settings.local.json").write_text(
+                    '{"model": "haiku"}')
+                self.assertEqual(default(), "haiku")
+                os.environ["ANTHROPIC_MODEL"] = "opus"
+                self.assertEqual(default(), "")

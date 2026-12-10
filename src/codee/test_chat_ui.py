@@ -8,7 +8,11 @@ from codee.admin import app
 from codee.chat_ui import ChatState
 from codee.lib.runtime_control import is_paused, set_paused
 from codee.lib.test_chats import ANN, BOB, ChatCase, FakeAgent
+from codee.model_select import ModelOption
+from codee_agent_abstract.provider import AgentModel
+from codee_main_context.context import CodingAgent, Settings, save_settings
 
+GPT = {"id": "gpt-6-astra", "name": "GPT-6 Astra"}
 VIEWER = "https://viewer.example/{session_id}"
 
 
@@ -217,3 +221,81 @@ class ChatPageTest(ChatCase):
         self.assertEqual((state.page, state.chat_id), ("/", ""))
         self.assertEqual([row["title"] for row in state.chats],
                          ["d", "c", "b"])
+
+    def load_models(self, state: FakeState, models: list[dict]) -> list[str]:
+        """Open the selection. Returns the agents that were asked."""
+        with patch.object(chat_ui._service, "list_agent_models",
+                          return_value=models) as ask:
+            asyncio.run(ChatState.load_models.fn(state))
+        self.assertFalse(state.models_loading)
+        return [call.args[0] for call in ask.call_args_list]
+
+    def test_the_models_are_of_the_agent_that_answers(self) -> None:
+        state = FakeState()
+        state.models, state._models_agent = [], ""
+        save_settings(self.context.data_dir,
+                      Settings(coding_agent=CodingAgent.CODEX))
+        self.assertEqual(self.load_models(state, [GPT]), ["codex"])
+        self.assertEqual([model.id for model in state.models], ["gpt-6-astra"])
+        # An open chat keeps its agent. This agent gives no list.
+        state.agent = "claude_code"
+        self.assertEqual(self.load_models(state, []), ["claude_code"])
+        self.assertEqual(state.models, [])
+
+    def test_an_open_chat_has_the_model_of_its_last_message(self) -> None:
+        chat_id = self.send("hello", model="opus")
+        view = self.view(chat_id)
+        self.assertEqual(
+            (view["agent"], view["last_model"], view["last_model_name"]),
+            ("claude_code", "opus", "opus"))
+        with patch.dict(chat_ui._service._models_cache, {
+                CodingAgent.CLAUDE_CODE: [AgentModel("opus", "Latest Opus")]}):
+            self.assertEqual(self.view(chat_id)["last_model_name"],
+                             "Latest Opus")
+        self.assertEqual(self.view("")["last_model"], "")
+
+    def test_the_selected_model(self) -> None:
+        state = ChatState(_reflex_internal_init=True)
+        self.assertEqual((state.model, state.model_label),
+                         ("", "Default model"))
+        state.last_model, state.last_model_name = "opus", "Latest Opus"
+        self.assertEqual((state.model, state.model_label),
+                         ("opus", "Latest Opus"))
+        state.picked_model = ""
+        self.assertEqual((state.model, state.model_label),
+                         ("", "Default model"))
+        state.models = [ModelOption(**GPT)]
+        state.picked_model = "gpt-6-astra"
+        self.assertEqual(state.model_label, "GPT-6 Astra")
+        state.picked_model = "new-model"
+        self.assertEqual(state.model_label, "new-model")
+
+    def test_the_search_of_the_models(self) -> None:
+        state = ChatState(_reflex_internal_init=True)
+        state.models = [ModelOption(**GPT)]
+        for query, found, typed in (
+                ("", 1, ""), (" ASTRA ", 1, "ASTRA"), ("gpt-6-astra", 1, ""),
+                ("new-model", 0, "new-model")):
+            state.model_query = query
+            self.assertEqual((len(state.found_models), state.typed_model),
+                             (found, typed), query)
+
+    def test_a_selection_ends_when_a_chat_opens(self) -> None:
+        state = FakeState(path="/")
+        state.page, state.last_model = "/chat", "opus"  # of the page before
+        state.picked_model = "haiku"
+        ChatState.open_input.fn(state)
+        self.assertEqual((state.picked_model, state.last_model), (None, ""))
+
+        state.page, state.last_model = "/", "opus"
+        ChatState.open_input.fn(state)
+        self.assertEqual(state.last_model, "opus")
+
+    def test_send_again_uses_the_selected_model(self) -> None:
+        self.error = RuntimeError("no such model")
+        chat_id = self.ask("hello", model="wrong")
+        state = SimpleNamespace(chat_id=chat_id, _user=lambda: ANN,
+                                model="haiku")
+        state._act = lambda *args: ChatState._act(state, *args)
+        ChatState.send_again.fn(state)
+        self.assertEqual(self.view(chat_id)["last_model"], "haiku")

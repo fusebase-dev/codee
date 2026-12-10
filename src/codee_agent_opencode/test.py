@@ -357,3 +357,12 @@ class OpenCodeSessionTest(unittest.TestCase):
             with patch.dict(os.environ, {"XDG_DATA_HOME": data_home}):
                 self.assertIsNone(
                     OpenCodeAgent.peep(self.SESSION, Path("/")))
+
+
+class OpenCodeDefaultModelTest(unittest.TestCase):
+    def test_the_default_model_is_the_one_of_the_config(self) -> None:
+        for output, model in (('{"model": "stub/one"}', "stub/one"),
+                              ('{"agent": {}}', ""), ("Unknown command", "")):
+            with patch("codee_agent_opencode.provider.subprocess.run",
+                       return_value=Mock(stdout=output)):
+                self.assertEqual(OpenCodeAgent.default_model(Path("/")), model)

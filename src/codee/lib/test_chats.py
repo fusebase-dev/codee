@@ -541,6 +541,15 @@ class EndTest(ChatCase):
         self.assertEqual(self.calls[1], (*self.calls[0][:2], True))
         self.assert_refused("Only a failed", chats.send_again, ANN, chat_id)
 
+    def test_the_default_model_is_named_when_a_session_continues(self) -> None:
+        # Without the name, the session keeps the model of the message before.
+        with patch.object(FakeAgent, "default_model", return_value="opus"):
+            chat_id = self.ask("one")
+            self.ask("two", chat_id, model="haiku")
+            self.ask("three", chat_id)
+        self.assertEqual(self.models, ["", "haiku", "opus"])
+        self.assertEqual(self.chat(chat_id)["model"], "")
+
     def test_send_again_after_the_files_are_deleted(self) -> None:
         self.opens_session = False
         chat_id = self.ask("", files=[upload("a.png")])

@@ -238,6 +238,16 @@ class AbstractCodingAgent(ABC):
         return []
 
     @classmethod
+    def default_model(cls, cwd: Path) -> str:
+        """The default model, for an agent whose sessions keep their last one.
+
+        Such an agent continues with the last model when no model is named.
+        Empty when the agent goes back to its default by itself, or when its
+        default is not known.
+        """
+        return ""
+
+    @classmethod
     def has_session(cls, session_id: str, cwd: Path) -> bool:
         """Whether the agent can continue ``session_id``, read like ``peep``.
 

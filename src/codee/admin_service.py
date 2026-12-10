@@ -1187,6 +1187,16 @@ class AdminService:
                  "context_tiers": [list(tier) for tier in model.context_tiers]}
                 for model in models]
 
+    def known_model_name(self, agent: str, model_id: str) -> str:
+        """The name of a model, or its code while nobody asked for the list.
+
+        It does not ask the agent, because a page that opens must not wait.
+        """
+        for model in self._models_cache.get(resolve_agent_code(agent), []):
+            if model.id == model_id:
+                return model.name
+        return model_id
+
     def resolve_skill_slug(self, label: str) -> str:
         """Map a workflow transition label back to the skill directory it names."""
         target = label.strip().casefold()

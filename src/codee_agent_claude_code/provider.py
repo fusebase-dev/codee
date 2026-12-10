@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -107,6 +108,22 @@ class ClaudeCodeAgent(AbstractCodingAgent):
     @classmethod
     def list_models(cls) -> list[AgentModel]:
         return list(MODELS)
+
+    @classmethod
+    def default_model(cls, cwd: Path) -> str:
+        if os.environ.get("ANTHROPIC_MODEL"):
+            return ""  # It also wins when a session continues.
+        # Not read: the managed settings of a company.
+        for path in (cwd / ".claude" / "settings.local.json",
+                     cwd / ".claude" / "settings.json",
+                     config_dir() / "settings.json"):
+            try:
+                model = json.loads(path.read_text()).get("model")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if model:
+                return str(model)
+        return "default"  # The CLI's name for the default of the account.
 
     @classmethod
     def has_session(cls, session_id: str, cwd: Path) -> bool:

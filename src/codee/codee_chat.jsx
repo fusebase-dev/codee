@@ -211,7 +211,7 @@ function ComposerFile() {
   );
 }
 
-function Composer({ placeholder, note, noteAction, onNoteAction, error, sending, autoFocus }) {
+function Composer({ placeholder, note, noteAction, onNoteAction, children, error, sending, autoFocus }) {
   const aui = useAui();
   const running = useAuiState((s) => s.thread.isRunning);
   const files = useAuiState((s) => s.composer.attachments);
@@ -263,6 +263,7 @@ function Composer({ placeholder, note, noteAction, onNoteAction, error, sending,
         <ComposerPrimitive.AddAttachment className="cc-icon" aria-label="Attach files" title="Attach files">
           <Paperclip size={17} />
         </ComposerPrimitive.AddAttachment>
+        {children}
         <span className="cc-space" />
         {running
           // The button goes away after the click, and the focus with it.
@@ -285,9 +286,10 @@ function Composer({ placeholder, note, noteAction, onNoteAction, error, sending,
 
 // Over HTTP and not as a Reflex event: an event has no reply, and a refused
 // message must go back into the input.
-async function post(chat, text, files) {
+async function post(chat, model, text, files) {
   const body = new FormData();
   body.append("chat", chat);
+  body.append("model", model);
   body.append("text", text);
   for (const file of files) body.append("files", file);
   try {
@@ -298,12 +300,13 @@ async function post(chat, text, files) {
   return { error: NOT_SENT };
 }
 
-function useChatRuntime({ chat, messages, steps, note, onSent, onStop, onSendAgain }) {
+function useChatRuntime({ chat, messages, steps, note, model, onOpen, onSent, onStop, onSendAgain }) {
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
+    onOpen();
     return () => { mounted.current = false; };
   }, []);
 
@@ -328,7 +331,7 @@ function useChatRuntime({ chat, messages, steps, note, onSent, onStop, onSendAga
       const files = message.attachments.map((attachment) => attachment.file);
       setError("");
       setSending(true);
-      const result = await post(chat, text, files);
+      const result = await post(chat, model, text, files);
       // The user opened a different page during the send: stay there.
       if (!mounted.current) return;
       setSending(false);

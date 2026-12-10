@@ -97,6 +97,18 @@ class OpenCodeAgent(AbstractCodingAgent):
             return []
 
     @classmethod
+    def default_model(cls, cwd: Path) -> str:
+        try:
+            result = subprocess.run(
+                resolve_command([cls.CLI_COMMAND, "debug", "config"]),
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=60, cwd=cwd)
+            return str(json.loads(result.stdout).get("model") or "")
+        except Exception as exc:
+            log.warning("Could not read the opencode default model: %s", exc)
+            return ""
+
+    @classmethod
     def has_session(cls, session_id: str, cwd: Path) -> bool:
         return bool(_query(_SESSION, (session_id,)))
 

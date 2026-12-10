@@ -16,7 +16,8 @@ from codee.coding_agents import agent_label
 from codee.lib import chats
 from codee.lib.runtime_control import is_paused, set_paused
 from codee.lib.web_access import LOCAL_USER, signed_in_user
-from codee_main_context.context import CodingAgent
+from codee.model_select import ModelOption, model_select
+from codee_main_context.context import CodingAgent, load_settings
 from codee_main_context.logging import get_logger
 
 log = get_logger(__name__)
@@ -28,6 +29,7 @@ LIST_SIZE = 50
 DASHBOARD_CHATS = 3
 # Wait time between two reads of the open chat, in seconds.
 FOLLOW_INTERVAL = 1
+DEFAULT_MODEL = "Default model"
 
 # The state of a chat in the lists while Codee works in it.
 OPEN_STATES = {"queued": "Waiting for a free agent",
@@ -53,7 +55,9 @@ class _ChatComponent(NoSSRComponent):
     # Why the user cannot write now, in place of the input.
     note: Var[str] = field()
     note_action: Var[str] = field()
+    model: Var[str] = field()
 
+    on_open: EventHandler[no_args_event_spec] = field()
     on_sent: EventHandler[lambda chat_id: [chat_id]] = field()
     on_note_action: EventHandler[no_args_event_spec] = field()
 
@@ -94,8 +98,48 @@ class ChatState(rx.State):
     read_only: bool = False
     note: str = ""
     note_action: str = ""
+    # The agent of the open chat and the model of its last message. Empty for a
+    # new chat: the default agent and its default model.
+    agent: str = ""
+    last_model: str = ""
+    last_model_name: str = ""
+    # What the user selected after the chat opened. "" is the default model.
+    picked_model: str | None = None
+    models: list[ModelOption] = []
+    models_loading: bool = False
+    model_query: str = ""
+    _models_agent: str = ""
     _watch: int = 0
     _list_size: int = LIST_SIZE
+
+    @rx.var
+    def model(self) -> str:
+        if self.picked_model is None:
+            return self.last_model
+        return self.picked_model
+
+    @rx.var
+    def model_label(self) -> str:
+        if not self.model:
+            return DEFAULT_MODEL
+        for option in self.models:
+            if option.id == self.model:
+                return option.name
+        return (self.last_model_name if self.model == self.last_model
+                else self.model)
+
+    @rx.var
+    def found_models(self) -> list[ModelOption]:
+        query = self.model_query.strip().lower()
+        return [option for option in self.models
+                if query in f"{option.name} {option.id}".lower()]
+
+    @rx.var
+    def typed_model(self) -> str:
+        """The text of the search field, if it is not a code of the list."""
+        query = self.model_query.strip()
+        is_listed = any(option.id == query for option in self.models)
+        return "" if is_listed else query
 
     @rx.event(background=True)
     async def follow(self) -> None:
@@ -147,6 +191,48 @@ class ChatState(rx.State):
         return ChatState.follow
 
     @rx.event
+    def open_input(self) -> None:
+        """A chat or a page opened: a selection from before is not valid.
+
+        Not part of ``follow``, which also runs after a cut connection.
+        """
+        self.picked_model = None
+        if self.page != self._route():
+            # The Dashboard shows its input before the first read.
+            self.agent = self.last_model = self.last_model_name = ""
+
+    @rx.event
+    def set_model_query(self, value: str) -> None:
+        self.model_query = value
+
+    @rx.event
+    def pick_model(self, model: str) -> None:
+        self.picked_model = model
+
+    @rx.event
+    def open_models(self, is_open: bool) -> Any:
+        self.model_query = ""
+        return ChatState.load_models if is_open else None
+
+    @rx.event(background=True)
+    async def load_models(self) -> None:
+        async with self:
+            # From the file, as chats.send reads it: the settings of _service
+            # do not change when the user saves the Settings page.
+            agent = self.agent or load_settings(
+                _service.context.data_dir).coding_agent.value
+            if self._models_agent != agent:
+                self._models_agent = agent
+                self.models = []
+            self.models_loading = not self.models
+        # An agent that cannot answer gives an empty list.
+        models = await asyncio.to_thread(_service.list_agent_models, agent)
+        async with self:
+            if self._models_agent == agent:
+                self.models = [ModelOption(**model) for model in models]
+                self.models_loading = False
+
+    @rx.event
     def show_more(self) -> Any:
         self._list_size += LIST_SIZE
         return ChatState.follow
@@ -157,7 +243,7 @@ class ChatState(rx.State):
 
     @rx.event
     def send_again(self) -> Any:
-        return self._act(chats.send_again)
+        return self._act(chats.send_again, self.model)
 
     @rx.event
     def run_note_action(self) -> Any:
@@ -168,9 +254,9 @@ class ChatState(rx.State):
         set_paused(_service.context, False)
         return ChatState.follow
 
-    def _act(self, action: Callable[..., None]) -> Any:
+    def _act(self, action: Callable[..., None], *args: str) -> Any:
         try:
-            action(_service.context, self._user(), self.chat_id)
+            action(_service.context, self._user(), self.chat_id, *args)
         except chats.ChatError as error:
             return [rx.toast.error(str(error)), ChatState.follow]
         return ChatState.follow
@@ -189,7 +275,8 @@ def _view(user: str, page: str, chat_id: str,
     view = {"page": page, "chat_id": chat_id,
             "missing": bool(chat_id) and chat is None,
             "title": "", "details": "", "viewer_url": "", "messages": [],
-            "steps": [], "read_only": False, "note": "", "note_action": ""}
+            "steps": [], "read_only": False, "note": "", "note_action": "",
+            "agent": "", "last_model": "", "last_model_name": ""}
     is_open = False
     if chat:
         *earlier, last = chat["messages"]
@@ -199,6 +286,10 @@ def _view(user: str, page: str, chat_id: str,
             last = {**last, "steps": []}
         view["messages"] = [*earlier, last]
         view["title"] = chat["title"]
+        view["agent"] = chat["agent"]
+        view["last_model"] = chat["model"]
+        view["last_model_name"] = _service.known_model_name(
+            chat["agent"], chat["model"])
         view["details"] = agent_label(CodingAgent(chat["agent"]))
         if chat["read_only"] == "other_owner":
             view["details"] = f"{chat['owner']} · {view['details']}"
@@ -224,14 +315,31 @@ def _chat_list(user: str, size: int) -> dict[str, Any]:
         for chat in found[:size]]}
 
 
+def _model_select() -> rx.Component:
+    return model_select(
+        label=ChatState.model_label, query=ChatState.model_query,
+        set_query=ChatState.set_model_query,
+        custom_query=ChatState.typed_model, choose=ChatState.pick_model,
+        options=ChatState.found_models, loading=ChatState.models_loading,
+        default_label=DEFAULT_MODEL, on_open_change=ChatState.open_models,
+        trigger=rx.el.button(
+            rx.el.span(ChatState.model_label, class_name="cc-cut"),
+            rx.icon("chevron-down", size=14), type="button",
+            title=f"Model: {ChatState.model_label}",
+            aria_label=f"Model: {ChatState.model_label}",
+            class_name="cc-model"))
+
+
 def _composer_props() -> dict[str, Any]:
     return {"note": ChatState.note, "note_action": ChatState.note_action,
+            "model": ChatState.model, "on_open": ChatState.open_input,
             "on_note_action": ChatState.run_note_action,
             "on_sent": ChatState.sent}
 
 
 def _new_chat_input(**props: Any) -> rx.Component:
-    return ChatInput.create(placeholder="Ask a question or give Codee a task",
+    return ChatInput.create(_model_select(),
+                            placeholder="Ask a question or give Codee a task",
                             **{**_composer_props(), **props})
 
 
@@ -261,6 +369,7 @@ def _open_chat() -> rx.Component:
                 aria_label="Open in session viewer")),
             class_name="cc-head"),
         Chat.create(
+            _model_select(),
             # Without the key, the text typed in one chat shows in the next.
             key=ChatState.chat_id, chat=ChatState.chat_id,
             messages=ChatState.messages, steps=ChatState.steps,

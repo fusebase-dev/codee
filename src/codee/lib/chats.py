@@ -214,7 +214,13 @@ def prepare(context: CodeeMainContext,
         raise ChatError(NO_SESSION)
     if len(_kept_files(request)) < len(json.loads(request.files)):
         raise ChatError(FILES_DELETED)
-    request = replace(request, resume=bool(session_id),
+    model = request.model
+    if session_id and not model:
+        # The user sees "Default model", but the session can have a different
+        # one, from an earlier message or from a skill.
+        model = CODING_AGENTS[CodingAgent(request.provider)].default_model(
+            project_root())
+    request = replace(request, resume=bool(session_id), model=model,
                       session_id=session_id or str(uuid.uuid4()))
     return request, _prompt(context, request, earlier)
 
