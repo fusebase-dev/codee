@@ -1,9 +1,11 @@
 import base64
+import copy
 import json
 import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -14,13 +16,13 @@ from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from codee import admin_api, sign_in
+from codee import admin_api, admin_service, sign_in
 from codee.admin_service import AdminService
 from codee.lib.plugins import build_plugins
 from codee_database import ui_sessions
 from codee_files.plugin import FilesPlugin
 from codee_main_context.context import (
-    CodeeMainContext, Settings, save_settings)
+    CodeeMainContext, Settings, read_settings, save_settings)
 from codee_mcp.plugin import McpPlugin
 from codee_plugin_abstract.plugin import (
     USER_SCOPE_KEY, AbstractCodeePlugin, SignInError, SignInSetupError)
@@ -52,6 +54,7 @@ CLOSED = ["/", "/skills/review", "/assets/index.js", "/ping", "/_upload",
 class SignInPlugin(AbstractCodeePlugin):
     """The code that comes back from the provider is the email."""
     NAME = "microsoft"
+    DISPLAY_NAME = "Microsoft sign-in"
     ENABLED_BY_DEFAULT = False
     SIGNS_IN_USERS = True
 
@@ -60,7 +63,14 @@ class SignInPlugin(AbstractCodeePlugin):
             raise SignInError("Fill in the tenant first.")
         return PROVIDER + urlencode({"state": state, "redirect_uri": redirect_uri})
 
+    def refusal(self, answer):
+        if answer.startswith("AADSTS65004"):
+            return "Select Accept."
+        return super().refusal(answer)
+
     def complete_sign_in(self, settings, redirect_uri, code, code_verifier):
+        if settings["tenant"] == "wrong":
+            raise SignInSetupError("The tenant is wrong.")
         if code == "guest":
             raise SignInError("Guest <b>accounts</b> cannot open this Codee.")
         if code == "expired-secret":
@@ -304,13 +314,6 @@ class SignInTest(Case):
         self.assertIn("Fill in the tenant first.", page.text)
         self.assertIn("codee-agent sign-in-link", page.text)
 
-    def test_a_signed_in_admin_reaches_the_callback_route(self) -> None:
-        self.sign_in()
-        with patch.object(self.service, "complete_plugin_sign_in",
-                          return_value=(True, "ok")) as complete:
-            self.back(self.http, "state-of-the-test", "code")
-        complete.assert_called_once_with("microsoft", "code", "state-of-the-test")
-
 
 class SessionTest(Case):
     def test_the_app_gets_the_user_and_not_the_cookie(self) -> None:
@@ -538,6 +541,189 @@ class WebsocketTest(Case):
             for text in (sign_in.CLOSED, sign_in.NOT_LOADED):
                 self.assertTrue(text.startswith("Codee is closed"))
             self.assertFalse(sign_in.NO_DATABASE.startswith("Codee is closed"))
+
+
+class SettingsOnThePageTest(Case):
+    """An admin turns the plugin on, saves new settings, and turns it off."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # The page has its own service, as in codee.admin.
+        self.page = copy.copy(self.service)
+        self.page.context = CodeeMainContext(data_dir=self.root)
+        self.page.skills_dir = self.service.skills_dir = self.root / "skills"
+
+    def file(self) -> bytes:
+        return (self.root / "settings.json").read_bytes()
+
+    def is_on(self) -> bool:
+        return self.service.plugin_http_target("microsoft") is not None
+
+    def tenant(self) -> str:
+        return read_settings(self.root).plugin_settings["microsoft"]["tenant"]
+
+    def go(self, tenant: str = "new") -> str:
+        """Click the switch or "Save settings", and return the state."""
+        started, url = self.page.start_sign_in_test(
+            "microsoft", {"tenant": f" {tenant} "}, self.base)
+        self.assertTrue(started, url)
+        query = parse_qs(urlsplit(url).query)
+        self.assertEqual(query["prompt"], ["select_account"])
+        return query["state"][0]
+
+    def message(self, answer) -> tuple[str, str]:
+        self.assertEqual(answer.status_code, 303)
+        address = urlsplit(answer.headers["location"])
+        self.assertEqual(address.path, "/plugins")
+        query = parse_qs(address.query)
+        return query["sign_in"][0], query["message"][0]
+
+    def status(self, http) -> int:
+        return http.get("/ping").status_code
+
+    def test_the_plugin_turns_on_only_after_a_correct_sign_in(self) -> None:
+        self.turn("mcp")
+        ui_sessions.create(self.service.context, "old@example.com", DAY)
+        state = self.go()
+        self.assertEqual(self.tenant(), "new")
+        self.assertFalse(self.is_on())
+
+        self.assertEqual(self.message(self.back(self.http, state)), (
+            "ok", "Microsoft sign-in is on. You are anna@example.com."))
+
+        self.assertTrue(self.is_on())
+        self.assertEqual(self.status(self.http), 200)
+        self.assertEqual(self.users(self.seen[-1]), ["anna@example.com"] * 2)
+        self.assertEqual(self.status(self.browser()), 401)
+        with closing(sqlite3.connect(self.root / "codee.db")) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT email FROM ui_sessions").fetchall(),
+                [("anna@example.com",)])
+
+    def test_a_refused_sign_in_does_not_turn_it_on(self) -> None:
+        self.turn("mcp")
+        for tenant, params, reason in (
+                ("wrong", {}, "The tenant is wrong."),
+                ("new", {"code": "guest"},
+                 "Guest <b>accounts</b> cannot open this Codee."),
+                ("new", {"error": "access_denied", "error_description":
+                         "AADSTS65004: no"}, "Select Accept.")):
+            with self.subTest(reason=reason):
+                answer = self.back(self.http, self.go(tenant), **params)
+                self.assertEqual(self.message(answer), ("error", reason))
+                self.assertFalse(self.is_on())
+                self.assertNotIn("set-cookie", answer.headers)
+
+    def test_a_wrong_save_changes_nothing(self) -> None:
+        boris = self.browser()
+        self.sign_in()
+        self.sign_in(boris)
+        before = self.file()
+        for tenant, code in (("wrong", "anna@example.com"), ("new", "guest")):
+            state = self.go(tenant)
+            self.assertEqual(self.file(), before)
+            self.assertEqual(
+                self.message(self.back(self.http, state, code))[0], "error")
+            self.assertEqual(self.file(), before)
+            self.assertEqual(self.status(self.http), 200)
+            self.assertEqual(self.status(boris), 200)
+
+    def test_a_correct_save_ends_all_other_sessions(self) -> None:
+        boris = self.browser()
+        self.sign_in()
+        for tenant in ("new", "new"):  # The second save has no change.
+            self.sign_in(boris)
+            boris_before = self.status(boris)
+            self.assertEqual(
+                self.message(self.back(self.http, self.go(tenant)))[0], "ok")
+            self.assertEqual(self.tenant(), "new")
+            self.assertEqual(self.status(self.http), 200)
+            self.assertEqual((boris_before, self.status(boris)), (200, 401))
+            boris = self.browser()
+
+    def test_a_different_card_saves_after_that(self) -> None:
+        self.turn("mcp")
+        self.back(self.http, self.go())
+        self.page.save_plugin_settings("files", {"container": "c"})
+        self.assertTrue(self.is_on())
+        self.assertEqual(self.tenant(), "new")
+
+    def test_codee_restarted_during_the_sign_in(self) -> None:
+        self.sign_in()
+        before, state = self.file(), self.go()
+        admin_service._settings_in_test.clear()
+        self.assertEqual(self.message(self.back(self.http, state)), (
+            "error",
+            "Codee restarted during the sign-in. Save the settings again."))
+        self.assertEqual(self.file(), before)
+
+        # While the plugin is off, the file has the values of the admin.
+        self.turn("mcp")
+        state = self.go()
+        admin_service._settings_in_test.clear()
+        self.assertEqual(self.message(self.back(self.http, state))[0], "ok")
+        self.assertEqual(self.tenant(), "new")
+
+    def test_a_stranger_cannot_finish_a_test(self) -> None:
+        self.sign_in()
+        before, state = self.file(), self.go()
+        self.assertEqual(self.back(self.browser(), state).status_code, 401)
+        self.assertEqual(self.file(), before)
+
+    def test_an_older_test_ends_when_the_plugin_turns_on_or_off(self) -> None:
+        self.turn("mcp")
+        stranger = self.go("stranger")
+        self.back(self.http, self.go())
+        before = self.file()
+        self.assertEqual(self.message(self.back(self.http, stranger)), (
+            "error", admin_service.SIGN_IN_USED))
+        self.assertEqual(self.file(), before)
+
+        state = self.go("later")
+        self.page.turn_off_sign_in("microsoft")
+        self.assertEqual(self.message(self.back(self.http, state)), (
+            "error", admin_service.SIGN_IN_USED))
+        self.assertFalse(self.is_on())
+
+    def test_turn_off_ends_all_sessions_and_keeps_the_values(self) -> None:
+        self.sign_in()
+        self.page.turn_off_sign_in("microsoft")
+        self.assertFalse(self.is_on())
+        self.assertEqual(self.tenant(), "t")
+        self.assertEqual(self.status(self.browser()), 200)
+        self.turn("microsoft")
+        self.assertEqual(self.status(self.http), 401)
+
+    def test_an_address_where_nobody_could_sign_in(self) -> None:
+        https = ("The address of this Codee is {}. Microsoft sign-in needs HTTPS. "
+                 "Set CODEE_ADMIN_BASE_URL to the HTTPS address and restart Codee.")
+        other = ("Open Codee at {} to do this. If its address is different, set "
+                 "CODEE_ADMIN_BASE_URL and restart Codee.")
+        for base, page, problem in (
+                ("http://codee.example.com", "http://codee.example.com", https),
+                ("http://127.0.0.1:8501", "http://127.0.0.1:8501", https),
+                ("http://localhost.example.com", "http://localhost.example.com",
+                 https),
+                ("http://localhost:8501", "http://127.0.0.1:8501", other),
+                (BASE, "http://localhost:8501", other), (BASE, "", other),
+                ("http://localhost:8501", "http://localhost:8501", ""),
+                ("https://Codee.Example.com/", BASE, "")):
+            for on in (["mcp"], ["microsoft"]):
+                with self.subTest(base=base, page=page, on=on), \
+                        patch.dict("os.environ", {"CODEE_ADMIN_BASE_URL": base}):
+                    self.turn(*on)
+                    started, text = self.page.start_sign_in_test(
+                        "microsoft", {"tenant": "new"}, page)
+                    self.assertEqual(started, not problem)
+                    if problem:
+                        self.assertEqual(text, problem.format(base))
+                    self.assertEqual(self.is_on(), on == ["microsoft"])
+
+    def test_settings_that_are_not_complete_do_not_start(self) -> None:
+        self.assertEqual(
+            self.page.start_sign_in_test("microsoft", {}, self.base),
+            (False, "Fill in the tenant first."))
+        self.assertFalse(self.page.start_sign_in_test("mcp", {}, self.base)[0])
 
 
 class LocalhostTest(Case):

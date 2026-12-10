@@ -56,3 +56,9 @@ def delete(context: CodeeMainContext, token: str) -> None:
     with closing(_connect(context)) as conn, conn:
         conn.execute("DELETE FROM ui_sessions WHERE hash = ? AND kind = ?",
                      (_hash(token), SESSION))
+
+
+def delete_all(context: CodeeMainContext) -> None:
+    """End the sessions of all people."""
+    with closing(_connect(context)) as conn, conn:
+        conn.execute("DELETE FROM ui_sessions")

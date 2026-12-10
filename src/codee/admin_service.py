@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 import yaml
 from dotenv import load_dotenv
 
-from codee_database import claude_code_accounts, oauth_tokens
+from codee_database import claude_code_accounts, oauth_tokens, ui_sessions
 from codee_tasks_azure_devops import oauth as azure_oauth
 from codee_agent_abstract.provider import AbstractCodingAgent, AgentModel
 from codee_agent_claude_code import credentials as claude_credentials
@@ -250,6 +250,18 @@ MCP_CHECK_SUMMARY = "Codee MCP connection check"
 # The OAuth redirect URI is built from it, and Entra ID matches redirect URIs
 # exactly — including the port — so both have to agree on one value.
 DEFAULT_ADMIN_PORT = 8501
+
+# Added to the sign-in address of a plugin that signs users in. Without the
+# account list, the provider sends a person who was refused back with the same
+# account.
+CHOOSE_ACCOUNT = "&prompt=select_account"
+
+SIGN_IN_USED = "That sign-in link was already used or expired. Sign in again."
+
+# The settings that a started sign-in tests, by its state. In the module, because
+# the page and the callback use different AdminService objects.
+# ponytail: only in memory. After a restart the admin saves again.
+_settings_in_test: dict[str, dict[str, str]] = {}
 
 
 def public_base_url() -> str:
@@ -2558,7 +2570,7 @@ class AdminService:
         sources, _ = plugin_skill_sources(self.plugins)
         return [{
             "name": plugin.NAME,
-            "label": plugin.DISPLAY_NAME or plugin.NAME,
+            "label": self.plugin_label(plugin.NAME),
             "package": self.plugins.packages.get(plugin.NAME, ("", ""))[0],
             "version": self.plugins.packages.get(plugin.NAME, ("", ""))[1],
             "enabled": plugin.NAME not in disabled,
@@ -2574,6 +2586,7 @@ class AdminService:
             "description": self._plugin_description(
                 plugin, stored.get(plugin.NAME, {})),
             "supports_sign_in": plugin.SUPPORTS_SIGN_IN,
+            "signs_in_users": plugin.SIGNS_IN_USERS,
             "signed_in_as": self._signed_in_as(plugin),
             "redirect_uri": (self.plugin_redirect_uri(plugin.NAME)
                              if plugin.SUPPORTS_SIGN_IN else ""),
@@ -2623,19 +2636,23 @@ class AdminService:
         plugin = self._plugin(name)
         if plugin is None or not plugin.SUPPORTS_SIGN_IN:
             return False, f"{name} has no sign-in"
-        state = secrets.token_urlsafe(32)
-        code_verifier = secrets.token_urlsafe(64)
-        redirect_uri = self.plugin_redirect_uri(name)
         settings = load_settings(self.data_dir).plugin_settings.get(name, {})
         try:
-            url = plugin.sign_in_url(settings, redirect_uri, state,
-                                     code_verifier)
+            return True, self._open_sign_in(plugin, settings)[0]
         except SignInError as exc:
             return False, str(exc)
+
+    def _open_sign_in(self, plugin: AbstractCodeePlugin,
+                      settings: dict[str, str]) -> tuple[str, str]:
+        """The address of a new sign-in and its state. Raises SignInError."""
+        state = secrets.token_urlsafe(32)
+        code_verifier = secrets.token_urlsafe(64)
+        redirect_uri = self.plugin_redirect_uri(plugin.NAME)
+        url = plugin.sign_in_url(settings, redirect_uri, state, code_verifier)
         oauth_tokens.create_pending(
-            f"plugin:{name}", state, code_verifier, redirect_uri,
+            f"plugin:{plugin.NAME}", state, code_verifier, redirect_uri,
             main_context=self.context)
-        return True, url
+        return url, state
 
     def complete_plugin_sign_in(self, name: str, code: str,
                                 state: str) -> tuple[bool, str]:
@@ -2646,8 +2663,7 @@ class AdminService:
         pending = oauth_tokens.consume_pending(
             f"plugin:{name}", state, main_context=self.context)
         if pending is None:
-            return False, ("That sign-in link was already used or expired. "
-                           "Sign in again.")
+            return False, SIGN_IN_USED
         # Read from disk: this runs on the callback request, not on the
         # session that started the sign-in.
         settings = load_settings(self.data_dir).plugin_settings.get(name, {})
@@ -2659,6 +2675,95 @@ class AdminService:
             return False, str(exc)
         return True, f"{name}: signed in as {account}" if account \
             else f"{name}: signed in"
+
+    def plugin_label(self, name: str) -> str:
+        plugin = self._plugin(name)
+        return plugin.DISPLAY_NAME if plugin and plugin.DISPLAY_NAME else name
+
+    def signs_in_users(self, name: str) -> bool:
+        plugin = self._plugin(name)
+        return plugin is not None and plugin.SIGNS_IN_USERS
+
+    def plugin_refusal(self, name: str, answer: str) -> str:
+        """The text for a user that the provider sent back with an error."""
+        plugin = self._plugin(name)
+        return plugin.refusal(answer) if plugin else answer.splitlines()[0]
+
+    def _address_problem(self, label: str, page_origin: str) -> str:
+        """Why nobody could sign in at this address, or ""."""
+        own = self.admin_origin()
+        if not own.startswith("https://") \
+                and urlparse(own).hostname != "localhost":
+            return (f"The address of this Codee is {own}. {label} needs HTTPS. "
+                    "Set CODEE_ADMIN_BASE_URL to the HTTPS address and restart "
+                    "Codee.")
+        if page_origin != own:
+            return (f"Open Codee at {own} to do this. If its address is "
+                    "different, set CODEE_ADMIN_BASE_URL and restart Codee.")
+        return ""
+
+    def start_sign_in_test(self, name: str, values: dict[str, str],
+                           page_origin: str) -> tuple[bool, str]:
+        """Test new settings of a plugin that signs users in, with a sign-in.
+
+        Returns (True, url) or (False, error message). Wrong settings would lock
+        everyone out. So Codee uses them only after the sign-in, in
+        :meth:`complete_sign_in_test`.
+        """
+        plugin = self._plugin(name)
+        if plugin is None or not plugin.SIGNS_IN_USERS:
+            return False, f"{name} does not sign users in"
+        values = {key: value.strip() for key, value in values.items()}
+        if self.plugin_http_target(name) is None:
+            # Nothing uses them while the plugin is off.
+            self.save_plugin_settings(name, values)
+        problem = self._address_problem(self.plugin_label(name), page_origin)
+        if problem:
+            return False, problem
+        try:
+            url, state = self._open_sign_in(plugin, values)
+        except SignInError as exc:
+            return False, str(exc)
+        _settings_in_test[state] = values
+        return True, url + CHOOSE_ACCOUNT
+
+    def complete_sign_in_test(self, name: str, code: str, state: str) -> str:
+        """Finish the sign-in. If it is correct, save its settings and turn the
+        plugin on.
+
+        Returns the email. Raises SignInError or SettingsError, and then nothing
+        changed.
+        """
+        plugin = self._plugin(name)
+        values = _settings_in_test.pop(state, None)
+        pending = oauth_tokens.consume_pending(
+            f"plugin:{name}", state, main_context=self.context)
+        if pending is None:
+            raise SignInError(SIGN_IN_USED)
+        if values is None:
+            if self.plugin_http_target(name) is not None:
+                # The file has the old settings. A test of them says nothing.
+                raise SignInError("Codee restarted during the sign-in. Save the "
+                                  "settings again.")
+            values = read_settings(self.data_dir).plugin_settings.get(name, {})
+        email = plugin.complete_sign_in(
+            values, pending["redirect_uri"], code, pending["code_verifier"])
+        self.save_plugin_settings(name, values)
+        self.set_plugin_enabled(name, True)
+        # A stranger could start a test before the plugin was on, and then send
+        # the link of the callback to an admin.
+        self._forget_sign_in_tests(name)
+        return email.strip().lower()
+
+    def _forget_sign_in_tests(self, name: str) -> None:
+        oauth_tokens.delete_pending(f"plugin:{name}", main_context=self.context)
+
+    def turn_off_sign_in(self, name: str) -> None:
+        """Turn off a plugin that signs users in, and end all sessions."""
+        self.set_plugin_enabled(name, False)
+        # A test that is still open would turn the plugin on again.
+        self._forget_sign_in_tests(name)
+        ui_sessions.delete_all(self.context)
 
     def plugin_http_target(
             self, name: str) -> tuple[AbstractCodeePlugin, dict[str, str]] | None:
@@ -3284,6 +3389,11 @@ class AdminService:
         port = urlparse(os.environ.get(
             "REFLEX_API_URL", "")).port or DEFAULT_ADMIN_PORT
         return f"http://localhost:{port}"
+
+    def admin_origin(self) -> str:
+        """The address above as a browser sends it in ``Origin``."""
+        base = urlparse(self.admin_base_url())
+        return f"{base.scheme}://{base.netloc.lower()}"
 
     def azure_redirect_uri(self) -> str:
         """The redirect URI to register on the Entra app, and to send to Entra."""

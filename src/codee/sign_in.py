@@ -11,7 +11,7 @@ import json
 import secrets
 import sqlite3
 import time
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode
 
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import HTTPConnection, Request
@@ -20,7 +20,8 @@ from starlette.responses import (
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
-from codee.admin_service import PLUGIN_CALLBACK_PATH, AdminService
+from codee.admin_service import (
+    CHOOSE_ACCOUNT, PLUGIN_CALLBACK_PATH, AdminService)
 from codee.lib.plugins import active_plugins, disabled_plugin_names
 from codee_database import ui_sessions
 from codee_main_context.context import read_settings
@@ -150,7 +151,7 @@ def check(scope: Scope) -> Scope | Response:
 def _check_websocket(connection: HTTPConnection) -> Scope | Response:
     # A websocket has no CORS: each site can open it with the cookie of the user.
     # A browser always sends the origin here, so "no origin" is refused too.
-    if connection.headers.get("origin") == _own_origin():
+    if connection.headers.get("origin") == _service.admin_origin():
         email = ui_sessions.email(_service.context,
                                   _cookie(connection, SESSION_COOKIE))
         if email:
@@ -207,9 +208,7 @@ def _start(plugin: AbstractCodeePlugin, values: dict[str, str], address: str,
     except SignInError as error:
         return sign_in_page(address, str(error), setup=True)
     if choose_account:
-        # Without the list, the provider sends a person who was refused back
-        # with the same account.
-        url += "&prompt=select_account"
+        url += CHOOSE_ACCOUNT
     response = RedirectResponse(url, 303)
     started = json.dumps({"state": state, "verifier": verifier,
                           "address": address, "time": time.time()})
@@ -251,15 +250,25 @@ def _complete(plugin: AbstractCodeePlugin, values: dict[str, str],
                 params.get("code", ""), started["verifier"])
             # The address starts with a slash and comes after our own origin, so
             # it cannot open a different site.
-            response = RedirectResponse(_own_origin() + address, 303)
-            _set_cookie(response, SESSION_COOKIE, ui_sessions.create(
-                _service.context, email.strip().lower(), SESSION_SECONDS),
-                SESSION_COOKIE_SECONDS)
+            response = RedirectResponse(_service.admin_origin() + address, 303)
+            _start_session(response, email.strip().lower())
         except SignInError as error:
             response = sign_in_page(address, str(error),
                                     setup=isinstance(error, SignInSetupError))
     _set_cookie(response, STARTED_COOKIE + started["state"][:12], "", 0)
     return response
+
+
+def _start_session(response: Response, email: str) -> None:
+    _set_cookie(response, SESSION_COOKIE,
+                ui_sessions.create(_service.context, email, SESSION_SECONDS),
+                SESSION_COOKIE_SECONDS)
+
+
+def replace_all_sessions(response: Response, email: str) -> None:
+    """Only the browser that gets ``response`` is signed in after this."""
+    ui_sessions.delete_all(_service.context)
+    _start_session(response, email)
 
 
 def _with_user(scope: Scope, email: str | None) -> Scope:
@@ -296,17 +305,12 @@ def _from_own_page(request: Request) -> bool:
     cookie also for other hosts of the same domain.
     """
     origin = request.headers.get("origin", "")
-    return (origin in ("", _own_origin())
+    return (origin in ("", _service.admin_origin())
             or origin.startswith("chrome-extension://"))
 
 
-def _own_origin() -> str:
-    base = urlsplit(_service.admin_base_url())
-    return f"{base.scheme}://{base.netloc.lower()}"
-
-
 def _is_https() -> bool:
-    return _own_origin().startswith("https://")
+    return _service.admin_origin().startswith("https://")
 
 
 def _address(scope: Scope) -> str:
@@ -429,7 +433,7 @@ def sign_in_page(address: str, error: str = "", setup: bool = False) -> Response
 
     # With our own origin: the provider sends the user back there, and the
     # cookie of the started sign-in must be there too.
-    link = f"{_own_origin()}{SIGN_IN_PATH}?{urlencode({'next': address})}"
+    link = f"{_service.admin_origin()}{SIGN_IN_PATH}?{urlencode({'next': address})}"
     problem = ""
     if error:
         problem = f'<p class="error" role="alert">{html.escape(error)}</p>'

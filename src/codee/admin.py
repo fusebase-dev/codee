@@ -251,6 +251,10 @@ class PluginLogEntry(BaseModel):
     detail: str = ""
 
 
+# The reason tells what to correct. 4 seconds, the default, are too short for it.
+SIGN_IN_ERROR_MS = 15_000
+
+
 class PluginSection(BaseModel):
     """One installed plugin on the Plugins page."""
     name: str
@@ -267,6 +271,8 @@ class PluginSection(BaseModel):
     download_url: str = ""
     description: str = ""
     supports_sign_in: bool = False
+    # The plugin signs people in to Codee: see SIGNS_IN_USERS.
+    signs_in_users: bool = False
     signed_in_as: str = ""
     redirect_uri: str = ""
     triggers: str = ""
@@ -619,6 +625,11 @@ class AdminState(rx.State):
     plugin_log_entries: list[PluginLogEntry] = []
     plugin_log_loading: bool = False
     plugin_log_error: str = ""
+    # The question before a plugin that signs users in is turned off.
+    turn_off_open: bool = False
+    turn_off_name: str = ""
+    turn_off_label: str = ""
+    turn_off_address: str = ""
 
     agent_models: list[ModelOption] = []
     model_query: str = ""
@@ -1834,11 +1845,14 @@ class AdminState(rx.State):
         # The outcome a plugin's sign-in callback passed back in the URL.
         params = self.router.url.query_parameters
         outcome, message = params.get("sign_in", ""), params.get("message", "")
-        if outcome == "ok":
-            return rx.toast.success(message or "Signed in")
-        if outcome == "error":
-            return rx.toast.error(message or "Could not sign in")
-        return None
+        if outcome not in ("ok", "error"):
+            return None
+        toast = (rx.toast.success(message or "Signed in") if outcome == "ok"
+                 else rx.toast.error(message or "Could not sign in",
+                                     duration=SIGN_IN_ERROR_MS))
+        # Only once: after a reload, "is on" is possibly not true any more.
+        return [toast, rx.call_script(
+            "history.replaceState(history.state, '', location.pathname)")]
 
     def start_plugin_action(self, name: str, key: str) -> Any:
         self.plugin_action_running = f"{name}:{key}"
@@ -1905,7 +1919,43 @@ class AdminState(rx.State):
         self.load_plugins_page()
         return rx.toast.success(message)
 
+    def _users_sign_in(self, name: str) -> PluginSection | None:
+        """The card ``name``, if its plugin signs people in to Codee."""
+        return next((section for section in self.plugin_sections
+                     if section.name == name and section.signs_in_users), None)
+
+    def _test_sign_in(self, section: PluginSection) -> Any:
+        """Go to the provider. Codee uses the card's values after the sign-in."""
+        try:
+            started, result = SERVICE.start_sign_in_test(
+                section.name, {item.key: item.value for item in section.fields},
+                self.router.url.origin)
+        except SettingsError as error:
+            started, result = False, str(error)
+        return (rx.redirect(result) if started
+                else rx.toast.error(result, duration=SIGN_IN_ERROR_MS))
+
+    def set_turn_off_open(self, opened: bool) -> None:
+        self.turn_off_open = opened
+
+    def turn_off_sign_in(self) -> Any:
+        self.turn_off_open = False
+        try:
+            SERVICE.turn_off_sign_in(self.turn_off_name)
+        except SettingsError as error:
+            return rx.toast.error(str(error))
+        self.load_plugins_page()
+        return rx.toast.success(f"{self.turn_off_label} is off")
+
     def set_plugin_enabled(self, name: str, enabled: bool) -> Any:
+        section = self._users_sign_in(name)
+        if section and enabled:
+            return self._test_sign_in(section)
+        if section:
+            self.turn_off_name, self.turn_off_label = name, section.label
+            self.turn_off_address = SERVICE.admin_origin()
+            self.turn_off_open = True
+            return None
         try:
             message = SERVICE.set_plugin_enabled(name, enabled)
         except SettingsError as error:
@@ -1927,6 +1977,10 @@ class AdminState(rx.State):
         return ""
 
     def save_plugin_settings(self, name: str) -> Any:
+        section = self._users_sign_in(name)
+        # Ask the service: this page can be older than the last change.
+        if section and SERVICE.plugin_http_target(name):
+            return self._test_sign_in(section)
         error = self._persist_plugin_settings(name)
         return (rx.toast.error(error) if error
                 else rx.toast.success(f"Saved {name} settings"))
@@ -5259,7 +5313,12 @@ def plugin_card(section: PluginSection) -> rx.Component:
             rx.spacer(),
             rx.cond(section.log_label != "",
                     rx.button(rx.icon("scroll-text", size=15),
-                              section.log_label, variant="soft",
+                              # Only the icon fits on a phone.
+                              rx.el.span(section.log_label,
+                                         display=rx.breakpoints(
+                                             initial="none", xs="inline")),
+                              aria_label=section.log_label,
+                              title=section.log_label, variant="soft",
                               color_scheme="gray", size="1",
                               margin_right="0.75rem",
                               on_click=AdminState.open_plugin_log(
@@ -5282,6 +5341,7 @@ def plugin_card(section: PluginSection) -> rx.Component:
             rx.switch(checked=section.enabled,
                       on_change=lambda value: AdminState.set_plugin_enabled(
                           section.name, value),
+                      id="switch-" + section.name,
                       aria_label="Turn the plugin on or off"),
             spacing="2", align="center", width="100%"),
         plugin_detail("Package", rx.cond(
@@ -5304,13 +5364,16 @@ def plugin_card(section: PluginSection) -> rx.Component:
                               spacing="2", align="center"),
                     cursor="pointer", class_name="markdown-panel-summary"),
                 rx.vstack(
-                    # Open while a plugin that signs in has nobody signed in, which is
-                    # when its setup steps are still ahead; collapsed after that.
+                    # Open while a plugin that signs in has nobody signed in, or one
+                    # that signs users in is off, which is when its setup steps are
+                    # still ahead; collapsed after that.
                     rx.cond(section.description != "",
                             markdown_panel("How to set it up", section.description,
                                            icon="book-open",
-                                           open_=section.supports_sign_in
-                                           & (section.signed_in_as == ""))),
+                                           open_=(section.supports_sign_in
+                                                  & (section.signed_in_as == ""))
+                                           | (section.signs_in_users
+                                              & ~section.enabled))),
                     rx.cond(section.supports_sign_in, plugin_sign_in(section)),
                     rx.cond(
                         section.fields.length() > 0,
@@ -5323,6 +5386,11 @@ def plugin_card(section: PluginSection) -> rx.Component:
                             rx.button(rx.icon("save", size=16), "Save settings",
                                       variant="outline",
                                       on_click=AdminState.save_plugin_settings(section.name)),
+                            rx.cond(section.signs_in_users & section.enabled,
+                                    rx.text("Codee tests the values with a sign-in "
+                                            "first. Then all other people must "
+                                            "sign in again.",
+                                            color=MUTED, font_size="0.82rem")),
                             spacing="3", align="start", width="100%",
                             padding_top="0.75rem", border_top=BORDER)),
                     # A plugin with actions but no settings still gets its buttons.
@@ -5389,6 +5457,30 @@ def plugin_log_dialog() -> rx.Component:
         on_open_change=AdminState.set_plugin_log_open)
 
 
+def turn_off_sign_in_dialog() -> rx.Component:
+    return rx.alert_dialog.root(
+        rx.alert_dialog.content(
+            rx.alert_dialog.title("Turn off ", AdminState.turn_off_label, "?"),
+            rx.alert_dialog.description(
+                "Codee will not ask anyone to sign in. Everyone who can reach ",
+                rx.text.strong(AdminState.turn_off_address),
+                " can open this Codee and run agents on its host."),
+            rx.hstack(
+                rx.alert_dialog.cancel(rx.button("Cancel", variant="soft",
+                                                 color_scheme="gray")),
+                rx.alert_dialog.action(rx.button(
+                    "Turn off", color_scheme="red",
+                    on_click=AdminState.turn_off_sign_in)),
+                spacing="3", justify="end", margin_top="1.25rem", width="100%"),
+            # Radix gives the focus back only to a trigger inside the dialog root.
+            on_close_auto_focus=rx.call_script(
+                "document.getElementById('switch-"
+                f"{AdminState.turn_off_name}')?.focus()"),
+            max_width="28rem", overflow_wrap="anywhere"),
+        open=AdminState.turn_off_open,
+        on_open_change=AdminState.set_turn_off_open)
+
+
 def plugins_page() -> rx.Component:
     return shell(rx.vstack(
         page_header("Plugins", ""),
@@ -5397,6 +5489,7 @@ def plugins_page() -> rx.Component:
                                             color_scheme="red", size="1",
                                             width="100%")),
         plugin_log_dialog(),
+        turn_off_sign_in_dialog(),
         rx.cond(AdminState.plugin_sections.length() > 0,
                 rx.vstack(rx.foreach(AdminState.plugin_sections, plugin_card),
                           spacing="4", width="100%"),
