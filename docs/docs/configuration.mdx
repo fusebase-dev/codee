@@ -195,3 +195,26 @@ provider as well as read from it.
 
 When you have set up a task provider you will have button `Setup MCP Server` activated. In order to work for Codee you should also click
 this button. That will configure mcp server for the selected provider in `.mcp.json` file.
+
+## Advanced
+
+### Keep history for
+
+How many days Codee keeps the [Task history](./task-history) and the run records. The
+default is 365 days. Enter a whole number from 1 to 3650.
+
+Once a day Codee deletes older runs and the history of tasks with no moves in this time.
+Jira or Azure DevOps is not changed. The history of a task with its subtasks is deleted as
+a whole, and only when no agent works on it. **Total runs** on the Dashboard still counts
+the deleted runs.
+
+When a shorter period deletes something, Codee asks first: **Delete older history?** shows
+how many runs and tasks it will delete. You cannot undo this. Click **Save and delete** to
+continue.
+
+:::note
+
+Before this setting existed, Codee did not delete run records. So the first deletion after
+the update can also delete many old runs: all runs that are older than the period.
+
+:::
