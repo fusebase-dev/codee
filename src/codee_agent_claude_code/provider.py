@@ -81,6 +81,8 @@ _NARROW_WINDOW_MODEL = re.compile(
 # The CLI's own notices are saved as assistant turns of this "model", with
 # usage all zero; they say nothing about the window.
 SYNTHETIC_MODEL = "<synthetic>"
+# What it writes there when a stopped session continues. Nobody said it.
+NO_RESPONSE = "No response requested."
 # Written to the transcript, as a system line, each time the session is
 # compacted.
 COMPACT_BOUNDARY = "compact_boundary"
@@ -339,7 +341,8 @@ def _entries(record: dict) -> list[PeepEntry]:
     """
     if record.get("type") != "assistant":
         return []
-    content = (record.get("message") or {}).get("content")
+    message = record.get("message") or {}
+    content = message.get("content")
     if not isinstance(content, list):
         return []
     timestamp = str(record.get("timestamp") or "")
@@ -351,6 +354,9 @@ def _entries(record: dict) -> list[PeepEntry]:
         if kind == "thinking" and str(block.get("thinking") or "").strip():
             entries.append(PeepEntry("thinking", clip(block["thinking"]),
                                      timestamp))
+        elif (message.get("model") == SYNTHETIC_MODEL
+              and block.get("text") == NO_RESPONSE):
+            continue
         elif kind == "text" and str(block.get("text") or "").strip():
             entries.append(PeepEntry("text", clip(block["text"]), timestamp))
         elif kind == "tool_use":

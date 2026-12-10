@@ -11,7 +11,6 @@ the same on the older revisions the SDK also serves.
 """
 import json
 import logging
-import re
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -46,7 +45,6 @@ WAIT_SECONDS = 45
 PROGRESS_SECONDS = 15
 # How many of a working agent's last steps a call tells.
 STEPS = 5
-_MODEL = re.compile(r"[A-Za-z0-9][\w.:/@\[\]-]{0,199}")
 
 INSTRUCTIONS = (
     "Codee is a coding agent on its own host, with its own repositories and "
@@ -186,7 +184,8 @@ def check_arguments(arguments: dict) -> dict[str, str]:
     providers = [agent.value for agent in CODING_AGENTS]
     if values["provider"] and values["provider"] not in providers:
         raise ToolError(f"provider must be one of {', '.join(providers)}")
-    if values["model"] and not _MODEL.fullmatch(values["model"]):
+    if values["model"] and not agent_requests.MODEL_CODE.fullmatch(
+            values["model"]):
         raise ToolError("model is not a model id")
     return values
 

@@ -780,6 +780,20 @@ class ClaudeCodePeepTest(unittest.TestCase):
         self.assertEqual([step.text for step in steps],
                          [f"step {n}" for n in range(5, 15)])
 
+    def test_leaves_out_the_note_after_a_stop(self) -> None:
+        lines = [self._assistant({"type": "text", "text": text})
+                 for text in ("No response requested.", "API Error: 529")]
+        for line in lines:
+            line["message"]["model"] = "<synthetic>"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = Path(temporary_directory)
+            self._write(config, "-srv-codee-my-repo", lines)
+            with patch.dict(os.environ,
+                            {credentials.CONFIG_DIR_ENV: str(config)}):
+                steps = ClaudeCodeAgent.peep(SESSION, self.CWD)
+
+        self.assertEqual([step.text for step in steps], ["API Error: 529"])
+
     def test_finds_the_session_filed_under_another_folder(self) -> None:
         # A long or symlinked cwd is filed under a name Codee can't predict.
         with tempfile.TemporaryDirectory() as temporary_directory:

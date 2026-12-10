@@ -9,7 +9,11 @@ stay connected meanwhile, so ``expire`` enforces the time limits.
 A conversation belongs to whoever started it. ``agent_conversations`` is the
 record of that, and the only sessions a caller may continue: every other
 session on this host (issue runs, people's own) is out of reach.
+
+The chat of the admin UI uses the same queue, see ``chats``. Its messages are
+kept, and its sessions are not in ``agent_conversations``.
 """
+import re
 import sqlite3
 import threading
 import time
@@ -33,6 +37,8 @@ log = get_logger(__name__)
 
 QUEUED, RUNNING = "queued", "running"
 SUCCEEDED, FAILED, CANCELLED = "succeeded", "failed", "cancelled"
+# The ``source`` of a chat message.
+CHAT = "chat"
 KEEP_FINISHED = timedelta(days=1)
 WORKER_POLL_SECONDS = 0.5
 # How long a message may wait for a free agent, and for its answer at all.
@@ -41,6 +47,7 @@ ANSWER_LIMIT = timedelta(hours=3)
 STEP_CHARS = 300
 # How many of a session's last entries are searched for a message's steps.
 STEP_ENTRIES = 1000
+MODEL_CODE = re.compile(r"[A-Za-z0-9][\w.:/@\[\]-]{0,199}")
 
 
 class RequestError(Exception):
@@ -63,9 +70,19 @@ class AgentRequest:
     created_at: str = ""
     # What sent it; the run is recorded under this trigger type.
     source: str = "mcp"
+    # The id of the chat's first message, empty for MCP and the Chrome panel.
+    chat_id: str = ""
+    # JSON list of the attached files: name, path, type, size.
+    files: str = "[]"
+    # When the worker took it and when it ended, empty before that.
+    started_at: str = ""
+    finished_at: str = ""
 
 
 _COLUMNS = ", ".join(AgentRequest.__dataclass_fields__)
+# Columns that a database of an earlier version does not have.
+_NEW_COLUMNS = {"source": "'mcp'", "chat_id": "''", "files": "'[]'",
+                "started_at": "''", "finished_at": "''"}
 
 
 def init(context: CodeeMainContext) -> None:
@@ -83,19 +100,34 @@ def init(context: CodeeMainContext) -> None:
                 response TEXT NOT NULL DEFAULT '',
                 error TEXT NOT NULL DEFAULT '',
                 job_id INTEGER,
-                created_at TEXT NOT NULL,
-                source TEXT NOT NULL DEFAULT 'mcp'
+                created_at TEXT NOT NULL
             )""")
         columns = [row[1] for row in conn.execute(
             "PRAGMA table_info(agent_requests)")]
-        if "source" not in columns:
-            conn.execute("ALTER TABLE agent_requests"
-                         " ADD COLUMN source TEXT NOT NULL DEFAULT 'mcp'")
+        for name, default in _NEW_COLUMNS.items():
+            if name not in columns:
+                _add_column(conn, name, default)
         # One turn at a time per conversation, whoever else is asking.
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_requests_open"
             " ON agent_requests(session_id)"
             " WHERE status IN ('queued', 'running')")
+        # The same for a chat: its session can change during a message.
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_requests_open_chat"
+            " ON agent_requests(chat_id)"
+            " WHERE status IN ('queued', 'running') AND chat_id != ''")
+        # Chats are never deleted, so no regular query may read all rows: the
+        # worker looks for open messages, and the open pages read the chats.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_requests_status"
+            " ON agent_requests(status, created_at)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_requests_chat"
+            " ON agent_requests(chat_id, created_at)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_agent_requests_owner"
+            " ON agent_requests(owner, chat_id, created_at)")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS agent_conversations (
                 session_id TEXT PRIMARY KEY,
@@ -103,6 +135,16 @@ def init(context: CodeeMainContext) -> None:
                 provider TEXT NOT NULL,
                 model TEXT NOT NULL
             )""")
+
+
+def _add_column(conn: sqlite3.Connection, name: str, default: str) -> None:
+    try:
+        conn.execute(f"ALTER TABLE agent_requests ADD COLUMN {name} TEXT"
+                     f" NOT NULL DEFAULT {default}")
+    except sqlite3.OperationalError as exc:
+        # The admin UI and the executor start together: the other one added it.
+        if "duplicate column name" not in str(exc):
+            raise
 
 
 def submit(context: CodeeMainContext, owner: str, message: str,
@@ -118,7 +160,7 @@ def submit(context: CodeeMainContext, owner: str, message: str,
     request_id = str(uuid.uuid4())
     with closing(get_db_connection(context)) as conn, conn:
         conn.execute(
-            "DELETE FROM agent_requests WHERE created_at < ?"
+            "DELETE FROM agent_requests WHERE chat_id = '' AND created_at < ?"
             " AND status NOT IN ('queued', 'running')",
             ((now - KEEP_FINISHED).isoformat(),))
         if session_id:
@@ -164,6 +206,17 @@ def get(context: CodeeMainContext, request_id: str) -> AgentRequest | None:
     return _request(row) if row else None
 
 
+def chat_messages(context: CodeeMainContext,
+                  chat_id: str) -> list[AgentRequest]:
+    """The messages of a chat, oldest first."""
+    with closing(get_db_connection(context)) as conn:
+        rows = conn.execute(
+            f"SELECT {_COLUMNS} FROM agent_requests"
+            " WHERE chat_id = ? AND source = ? ORDER BY created_at, rowid",
+            (chat_id, CHAT)).fetchall()
+    return [_request(row) for row in rows]
+
+
 def cancel(context: CodeeMainContext, request_id: str,
            error: str = "Cancelled") -> bool:
     """Drop a queued request, or stop a running one's agent.
@@ -172,9 +225,10 @@ def cancel(context: CodeeMainContext, request_id: str,
     """
     with closing(get_db_connection(context)) as conn, conn:
         done = conn.execute(
-            "UPDATE agent_requests SET status = ?, error = ?"
+            "UPDATE agent_requests SET status = ?, error = ?, finished_at = ?"
             " WHERE id = ? AND status IN (?, ?)",
-            (CANCELLED, error, request_id, QUEUED, RUNNING)).rowcount
+            (CANCELLED, error, now_iso(), request_id,
+             QUEUED, RUNNING)).rowcount
         job = conn.execute("SELECT job_id FROM agent_requests WHERE id = ?",
                            (request_id,)).fetchone()
     if done and job[0] is not None:
@@ -191,11 +245,11 @@ def expire(context: CodeeMainContext) -> None:
     now = datetime.now(timezone.utc)
     with closing(get_db_connection(context)) as conn, conn:
         conn.execute(
-            "UPDATE agent_requests SET status = ?, error = ?"
+            "UPDATE agent_requests SET status = ?, error = ?, finished_at = ?"
             " WHERE status = ? AND created_at < ?",
             (FAILED, "No agent became free. Codee is busy, paused or not "
                      "running; try again later.",
-             QUEUED, (now - QUEUE_LIMIT).isoformat()))
+             now.isoformat(), QUEUED, (now - QUEUE_LIMIT).isoformat()))
         overdue = conn.execute(
             "SELECT id FROM agent_requests WHERE status = ?"
             " AND created_at < ?",
@@ -214,15 +268,28 @@ def steps(request: AgentRequest, since: datetime,
     messages, which the transcript holds too: ``since`` and ``until`` are when
     the work on this one started and ended. Leave ``until`` out while it runs.
     """
+    return steps_between(
+        session_entries(request.provider, request.session_id, entries),
+        since, until)
+
+
+def session_entries(provider: str, session_id: str,
+                    entries: int = STEP_ENTRIES) -> list[PeepEntry]:
+    """The last entries of a session, or [] if they can't be read."""
     try:
-        agent = CODING_AGENTS[CodingAgent(request.provider)]
-        found = agent.peep(request.session_id, project_root(), entries)
+        agent = CODING_AGENTS[CodingAgent(provider)]
+        return agent.peep(session_id, project_root(), entries) or []
     except Exception as exc:
         # Progress is a courtesy; the answer must not depend on it.
-        log.warning("No progress for %s: %s", request.id, exc)
+        log.warning("No progress for session %s: %s", session_id, exc)
         return []
+
+
+def steps_between(entries: list[PeepEntry], since: datetime,
+                  until: datetime | None) -> list[PeepEntry]:
+    """``steps`` out of entries that are already read."""
     return [replace(entry, text=clip(entry.text, STEP_CHARS))
-            for entry in found or []
+            for entry in entries
             if entry.kind != "thinking" and entry.text.strip()
             and _is_between(entry.timestamp, since, until)]
 
@@ -237,6 +304,10 @@ def _is_between(timestamp: str, since: datetime,
     if logged.tzinfo is None:
         logged = logged.replace(tzinfo=timezone.utc)
     return since <= logged and (until is None or logged <= until)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _request(row: tuple) -> AgentRequest:
@@ -258,17 +329,18 @@ class RequestWorker:
         self.context = context
         self.paused = paused
         self.limit = limit
-        self._running: set[str] = set()
+        # The id and the chat id of each request whose agent has not ended.
+        self._running: dict[str, str] = {}
         self._lock = threading.Lock()
 
     def start(self) -> None:
         init(self.context)
         with closing(get_db_connection(self.context)) as conn, conn:
             conn.execute(
-                "UPDATE agent_requests SET status = ?, error = ?"
-                " WHERE status IN (?, ?)",
+                "UPDATE agent_requests SET status = ?, error = ?,"
+                " finished_at = ? WHERE status IN (?, ?)",
                 (FAILED, "Codee restarted before this message was answered.",
-                 QUEUED, RUNNING))
+                 now_iso(), QUEUED, RUNNING))
         threading.Thread(target=self._run_forever, name="agent-requests",
                          daemon=True).start()
 
@@ -290,21 +362,29 @@ class RequestWorker:
             if request is None:
                 return
             with self._lock:
-                self._running.add(request.id)
+                self._running[request.id] = request.chat_id
             threading.Thread(target=self._run, args=(request,),
                              name=f"agent-request-{request.id}").start()
 
     def _claim(self) -> AgentRequest | None:
+        # A stopped agent can work for some more seconds. The next message of
+        # its chat waits for its end: two agents cannot share a session.
+        with self._lock:
+            busy_chats = [chat for chat in self._running.values() if chat]
+        marks = ", ".join("?" for _ in busy_chats)
         with closing(get_db_connection(self.context)) as conn, conn:
             row = conn.execute(
-                "UPDATE agent_requests SET status = ? WHERE id = ("
-                "SELECT id FROM agent_requests WHERE status = ?"
+                "UPDATE agent_requests SET status = ?, started_at = ?"
+                " WHERE id = (SELECT id FROM agent_requests WHERE status = ?"
+                f" AND chat_id NOT IN ({marks})"
                 " ORDER BY created_at, rowid LIMIT 1)"
-                f" RETURNING {_COLUMNS}", (RUNNING, QUEUED)).fetchone()
+                f" RETURNING {_COLUMNS}",
+                (RUNNING, now_iso(), QUEUED, *busy_chats)).fetchone()
         return _request(row) if row else None
 
     def _run(self, request: AgentRequest) -> None:
-        started_at = datetime.now(timezone.utc).isoformat()
+        # What the agent gets. A chat adds to the text of the user.
+        prompt = request.message
         session_id = request.session_id
 
         def on_job(job_id: int | None) -> None:
@@ -322,17 +402,21 @@ class RequestWorker:
         def record(status: str, **outcome) -> None:
             runs_db.record_run(
                 "send_message", request.source, request.session_id, status,
-                started_at=started_at, message=request.message,
-                user_message=request.message, main_context=self.context,
-                **outcome)
+                started_at=request.started_at, message=request.message,
+                user_message=prompt, main_context=self.context, **outcome)
 
-        # The agents' CLIs take the message as an argument; one starting with
-        # a dash would be read as an option.
-        message = request.message
-        if message.startswith("-"):
-            message = "\n" + message
-        log.info("Message from %s, session %s", request.owner, session_id)
         try:
+            if request.source == CHAT:
+                # Here, because chats imports this module.
+                from codee.lib import chats
+                request, prompt = chats.prepare(self.context, request)
+                session_id = request.session_id
+                self._update(request.id, session_id=session_id,
+                             resume=request.resume)
+            log.info("Message from %s, session %s", request.owner, session_id)
+            # The agents' CLIs take the message as an argument; one starting
+            # with a dash would be read as an option.
+            message = "\n" + prompt if prompt.startswith("-") else prompt
             response = self.run_agent(
                 message, request.session_id, request.model, request.provider,
                 label=request.message, resume=request.resume, on_job=on_job,
@@ -350,9 +434,12 @@ class RequestWorker:
             self._finish(request.id, SUCCEEDED, response=str(response))
         finally:
             with self._lock:
-                self._running.discard(request.id)
+                self._running.pop(request.id, None)
 
     def _remember(self, request: AgentRequest, session_id: str) -> None:
+        if request.source == CHAT:
+            # MCP and the Chrome panel must not continue a chat.
+            return
         # Never re-owned: the first owner of a session keeps it.
         with closing(get_db_connection(self.context)) as conn, conn:
             conn.execute(
@@ -371,6 +458,6 @@ class RequestWorker:
         # A cancelled request stays cancelled.
         with closing(get_db_connection(self.context)) as conn, conn:
             conn.execute(
-                "UPDATE agent_requests SET status = ?, response = ?, error = ?"
-                " WHERE id = ? AND status = ?",
-                (status, response, error, request_id, RUNNING))
+                "UPDATE agent_requests SET status = ?, response = ?,"
+                " error = ?, finished_at = ? WHERE id = ? AND status = ?",
+                (status, response, error, now_iso(), request_id, RUNNING))
