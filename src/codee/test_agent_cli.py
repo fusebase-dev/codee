@@ -1,12 +1,20 @@
 import io
 import os
+import re
+import sqlite3
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from codee import agent_cli
+from codee_database import ui_sessions
+from codee_main_context.context import (
+    CodeeMainContext, Settings, save_settings)
 
 
 class AgentCliTest(unittest.TestCase):
@@ -138,6 +146,132 @@ class AgentCliTest(unittest.TestCase):
                     self.assertEqual(self._init(["init"]), 130)
             finally:
                 os.chdir(original_directory)
+
+
+class SignInLinkTest(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.data = self.root / ".codee"
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.root)
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("CODEE_ADMIN_BASE_URL", "CODEE_PROJECT_ROOT",
+                     "CODEE_DATA_DIR"):
+            os.environ.pop(name, None)
+        agent_cli.load_plugins.cache_clear()
+        self.addCleanup(agent_cli.load_plugins.cache_clear)
+
+    def project(self, *on: str) -> None:
+        self.data.mkdir(exist_ok=True)
+        save_settings(self.data, Settings(enabled_plugins=list(on)))
+
+    def run_command(self, *argv: str) -> tuple[int, str, str]:
+        output, errors = io.StringIO(), io.StringIO()
+        with patch("sys.argv", ["codee-agent", "sign-in-link", *argv]), \
+                redirect_stdout(output), redirect_stderr(errors):
+            code = agent_cli.main()
+        return code, output.getvalue(), errors.getvalue()
+
+    def files(self) -> list[Path]:
+        return sorted(self.root.rglob("*"))
+
+    def test_it_prints_a_link_that_works_one_time(self) -> None:
+        self.project("microsoft")
+        code, output, errors = self.run_command()
+        self.assertEqual((code, errors), (0, ""))
+        link = re.fullmatch(
+            r"Open this link in your browser:\n\n"
+            r"http://localhost:8501/sign-in/link\?token=([\w-]{43})\n\n"
+            r"It works one time, for 10 minutes, and opens Codee for 1 hour\. "
+            r"Do not send it to other people\.\n", output)
+        self.assertIsNotNone(link, output)
+        token = link[1]
+        self.assertNotIn(token.encode(), (self.data / "codee.db").read_bytes())
+        with sqlite3.connect(self.data / "codee.db") as conn:
+            (expires,), = conn.execute("SELECT expires FROM ui_sessions")
+        self.assertAlmostEqual(expires, time.time() + 600, delta=30)
+        context = CodeeMainContext(self.data)
+        self.assertIsNone(ui_sessions.email(context, token))
+        self.assertEqual(ui_sessions.take_link(context, token), "local")
+        self.assertIsNone(ui_sessions.take_link(context, token))
+
+    def test_the_address(self) -> None:
+        self.project("microsoft")
+        self.assertIn("\nhttp://localhost:9000/sign-in/link?token=",
+                      self.run_command("--port", "9000")[1])
+        os.environ["CODEE_ADMIN_BASE_URL"] = "https://codee.example.com/"
+        for argv in ([], ["--port", "9000"]):
+            self.assertIn("\nhttps://codee.example.com/sign-in/link?token=",
+                          self.run_command(*argv)[1])
+
+    def test_the_address_from_the_env_file_of_the_project(self) -> None:
+        self.project("microsoft")
+        (self.root / ".env").write_text(
+            "CODEE_ADMIN_BASE_URL=https://env.example.com\n")
+        # As uv installs Codee: in the .venv of the project.
+        packages = self.root / ".venv" / "site-packages"
+        packages.parent.mkdir()
+        packages.symlink_to(Path(agent_cli.__file__).parents[1])
+        done = subprocess.run(
+            [sys.executable, "-m", "codee.agent_cli", "sign-in-link"],
+            env=os.environ | {"PYTHONPATH": str(packages)},
+            capture_output=True, text=True, timeout=60)
+        self.assertIn("\nhttps://env.example.com/sign-in/link?token=",
+                      done.stdout, done.stderr)
+
+    def test_plugin_off(self) -> None:
+        self.project("mcp")
+        before = self.files()
+        self.assertEqual(self.run_command("--port", "9000"), (
+            0, "Codee does not ask for a sign-in. Open http://localhost:9000.\n",
+            ""))
+        self.assertEqual(self.files(), before)
+
+    def test_it_tells_why_it_cannot_make_a_link(self) -> None:
+        def damaged() -> None:
+            self.data.mkdir()
+            (self.data / "settings.json").write_text('{"credentials": {')
+
+        for prepare, reason in (
+                (lambda: None, f"There is no Codee project in {self.root}. Run "
+                 "this command in the project folder of Codee.\n"),
+                (damaged, "Codee cannot read its settings. Correct "
+                 ".codee/settings.json on the Codee host.\n")):
+            with self.subTest(reason=reason):
+                prepare()
+                before = self.files()
+                self.assertEqual(self.run_command(), (1, "", reason))
+                self.assertEqual(self.files(), before)
+
+    def test_the_plugin_is_on_but_did_not_load(self) -> None:
+        self.project("microsoft")
+        before = self.files()
+        # None: Python raises ImportError for this module.
+        with patch.dict("sys.modules", {"codee_microsoft.plugin": None}), \
+                self.assertLogs("codee.lib.plugins", "ERROR") as logs:
+            code, output, errors = self.run_command()
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("its sign-in plugin did not load", errors)
+        self.assertIn("codee_microsoft", logs.output[0])
+        self.assertEqual(self.files(), before)
+
+    def test_a_busy_database(self) -> None:
+        self.project("microsoft")
+        busy = sqlite3.OperationalError("database is locked")
+        with patch.object(ui_sessions, "create", side_effect=busy):
+            self.assertEqual(self.run_command(), (
+                1, "", "Codee cannot use its database: database is locked\n"))
+
+    def test_the_help_lists_both_commands(self) -> None:
+        output = io.StringIO()
+        with patch("sys.argv", ["codee-agent", "--help"]), \
+                redirect_stdout(output), self.assertRaises(SystemExit):
+            agent_cli.main()
+        self.assertRegex(output.getvalue(), r"(?s)\n    init .*\n    sign-in-link ")
 
 
 if __name__ == "__main__":

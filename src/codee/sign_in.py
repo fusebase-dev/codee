@@ -21,8 +21,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
 from codee.admin_service import (
-    CHOOSE_ACCOUNT, PLUGIN_CALLBACK_PATH, AdminService)
-from codee.lib.plugins import active_plugins, disabled_plugin_names
+    CHOOSE_ACCOUNT, PLUGIN_CALLBACK_PATH, SIGN_IN_LINK_PATH, AdminService)
+from codee.lib.plugins import (
+    SignInNotLoadedError, active_plugins, active_sign_in_plugin,
+    disabled_plugin_names)
 from codee_database import ui_sessions
 from codee_main_context.context import read_settings
 from codee_main_context.logging import get_logger
@@ -37,15 +39,14 @@ USER_HEADER = b"x-forwarded-email"
 # For the sidebar. A proxy sends the header above also while the plugin is off,
 # and then there is no session that "Sign out" could end.
 OWN_USER_HEADER = b"x-codee-user"
-# The built-in plugin that signs users in. If it is on but did not load, Codee
-# cannot ask it for SIGNS_IN_USERS, so the name is here too.
-SIGN_IN_PLUGIN = "microsoft"
 
 # From the sign-in. Use of Codee does not make it longer.
 SESSION_SECONDS = 7 * 24 * 3600
 # Longer than the session: a browser that still has the cookie did not sign out,
 # so it goes to the provider without a click.
 SESSION_COOKIE_SECONDS = 30 * 24 * 3600
+# For an admin who came in with a link: the time to correct the settings.
+LINK_SESSION_SECONDS = 3600
 STARTED_SECONDS = 10 * 60
 # Longer than the time for the sign-in: a person who is too late still comes
 # back to the address that they opened. Not a day: many large cookies make a
@@ -59,10 +60,9 @@ STARTED_COOKIE = "codee-sign-in-"
 
 CLOSED = ("Codee is closed, because it cannot read its settings. Correct "
           ".codee/settings.json on the Codee host.")
-NOT_LOADED = ("Codee is closed, because its sign-in plugin did not load. The log "
-              "on the Codee host has the reason.")
 NO_DATABASE = "Codee cannot use its database now. Try again in some minutes."
 TOO_LONG = "The sign-in took too long. Sign in again."
+LINK_ENDED = "This link was already used or has expired."
 
 # Its own service instance, as in admin_api: it runs outside any Reflex session.
 _service = AdminService()
@@ -125,16 +125,15 @@ def check(scope: Scope) -> Scope | Response:
         # Not load_settings(): for a damaged file it gives the defaults. There
         # the plugin is off, so Codee would be open to everyone.
         settings = read_settings(_service.data_dir)
-        off = disabled_plugin_names(_service.plugins, settings)
-        active = active_plugins(_service.plugins, off).plugins
-        plugin = next((item for item in active if item.SIGNS_IN_USERS), None)
+        plugin = active_sign_in_plugin(_service.plugins, settings)
         if plugin is None:
-            if SIGN_IN_PLUGIN in settings.enabled_plugins \
-                    and SIGN_IN_PLUGIN not in off:
-                return PlainTextResponse(NOT_LOADED, 503)
             return scope
         values = dict(settings.plugin_settings.get(plugin.NAME, {}))
-        public = {path for item in active for path in item.PUBLIC_PATHS}
+        off = disabled_plugin_names(_service.plugins, settings)
+        public = {path for item in active_plugins(_service.plugins, off).plugins
+                  for path in item.PUBLIC_PATHS}
+    except SignInNotLoadedError as error:
+        return PlainTextResponse(str(error), 503)
     except Exception as error:
         log.error("Codee UI is closed: %r", error)
         return PlainTextResponse(CLOSED, 503)
@@ -165,6 +164,8 @@ def _check_user(request: Request, plugin: AbstractCodeePlugin,
     if path == SIGN_IN_PATH:
         return _start(plugin, values, request.query_params.get("next", "/"),
                       choose_account=True)
+    if path == SIGN_IN_LINK_PATH and request.method == "GET":
+        return _open_link(request.query_params.get("token", ""))
 
     callback = path == PLUGIN_CALLBACK_PATH.format(name=plugin.NAME)
     if callback:
@@ -259,10 +260,25 @@ def _complete(plugin: AbstractCodeePlugin, values: dict[str, str],
     return response
 
 
-def _start_session(response: Response, email: str) -> None:
+def _open_link(token: str) -> Response:
+    """Let an admin in with a link from the host, to correct the settings."""
+    user = ui_sessions.take_link(_service.context, token)
+    if user is None:
+        return sign_in_page("/plugins", LINK_ENDED, setup=True)
+    log.warning("A person opened Codee UI with a link of codee-agent sign-in-link")
+    response = RedirectResponse(_service.admin_origin() + "/plugins", 303)
+    # The cookie ends with the session. After that, the browser shows the sign-in
+    # page and does not go to the provider, where the sign-in possibly fails.
+    _start_session(response, user, LINK_SESSION_SECONDS, LINK_SESSION_SECONDS)
+    return response
+
+
+def _start_session(response: Response, email: str,
+                   seconds: int = SESSION_SECONDS,
+                   cookie_seconds: int = SESSION_COOKIE_SECONDS) -> None:
     _set_cookie(response, SESSION_COOKIE,
-                ui_sessions.create(_service.context, email, SESSION_SECONDS),
-                SESSION_COOKIE_SECONDS)
+                ui_sessions.create(_service.context, email, seconds),
+                cookie_seconds)
 
 
 def replace_all_sessions(response: Response, email: str) -> None:

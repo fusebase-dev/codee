@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import requests
 
-from codee import sign_in
+from codee.lib.plugins import SIGN_IN_PLUGIN
 from codee_microsoft import plugin as microsoft
 from codee_microsoft.plugin import MicrosoftPlugin
 from codee_plugin_abstract.plugin import SignInError, SignInSetupError
@@ -204,4 +204,4 @@ class PluginTest(unittest.TestCase):
 
     def test_the_check_knows_the_name(self) -> None:
         # With a different name, Codee would be open when the plugin does not load.
-        self.assertEqual(MicrosoftPlugin.NAME, sign_in.SIGN_IN_PLUGIN)
+        self.assertEqual(MicrosoftPlugin.NAME, SIGN_IN_PLUGIN)

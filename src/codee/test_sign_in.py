@@ -37,6 +37,7 @@ FORGED = {"X-Forwarded-Email": "eve@example.com"}
 COOKIE = "__Host-codee"
 DAY = 24 * 3600
 LINK = "a" * 20
+NOT_LOADED = str(plugins.SignInNotLoadedError())
 
 PUBLIC = [("POST", "/mcp"), ("POST", "/mcp/oauth/token"),
           ("POST", "/mcp/oauth/register"),
@@ -226,7 +227,7 @@ class ClosedTest(Case):
             with self.subTest(path=path):
                 answer = self.http.get(path, headers=PAGE)
                 self.assertEqual(answer.status_code, 503)
-                self.assertEqual(answer.text, sign_in.NOT_LOADED)
+                self.assertEqual(answer.text, NOT_LOADED)
         self.turn("mcp")
         self.assertEqual(self.http.get("/").status_code, 200)
 
@@ -546,13 +547,12 @@ class WebsocketTest(Case):
             self.assert_closed(page)
             self.assert_refused()
             # With this start, PAGE_SCRIPT loads the page that has the reason.
-            for text in (sign_in.CLOSED, sign_in.NOT_LOADED):
+            for text in (sign_in.CLOSED, NOT_LOADED):
                 self.assertTrue(text.startswith("Codee is closed"))
             self.assertFalse(sign_in.NO_DATABASE.startswith("Codee is closed"))
 
 
-class SettingsOnThePageTest(Case):
-    """An admin turns the plugin on, saves new settings, and turns it off."""
+class SettingsOnTheCardCase(Case):
 
     def setUp(self) -> None:
         super().setUp()
@@ -588,6 +588,10 @@ class SettingsOnThePageTest(Case):
 
     def status(self, http) -> int:
         return http.get("/ping").status_code
+
+
+class SettingsOnThePageTest(SettingsOnTheCardCase):
+    """An admin turns the plugin on, saves new settings, and turns it off."""
 
     def test_the_plugin_turns_on_only_after_a_correct_sign_in(self) -> None:
         self.turn("mcp")
@@ -732,6 +736,82 @@ class SettingsOnThePageTest(Case):
             self.page.start_sign_in_test("microsoft", {}, self.base),
             (False, "Fill in the tenant first."))
         self.assertFalse(self.page.start_sign_in_test("mcp", {}, self.base)[0])
+
+
+class LinkTest(SettingsOnTheCardCase):
+    """The link that ``codee-agent sign-in-link`` prints."""
+
+    def link(self) -> str:
+        return "/sign-in/link?token=" + ui_sessions.create(
+            self.service.context, "local", 600, ui_sessions.LINK)
+
+    def open(self, http, link: str):
+        return http.get(link, headers=PAGE)
+
+    def assert_ended(self, answer) -> None:
+        self.assertEqual(answer.status_code, 401)
+        self.assertIn(sign_in.LINK_ENDED, answer.text)
+        self.assertIn("uv run codee-agent sign-in-link", answer.text)
+        self.assertNotIn("set-cookie", answer.headers)
+
+    def test_the_link_works_one_time(self) -> None:
+        link = self.link()
+        with self.assertLogs(sign_in.log, "WARNING") as logs:
+            done = self.open(self.http, link)
+        self.assertEqual(done.status_code, 303)
+        self.assertEqual(done.headers["location"], BASE + "/plugins")
+        self.assertIn("Max-Age=3600", done.headers["set-cookie"])
+        self.assertEqual(len(logs.output), 1)
+        self.assertNotIn(link.partition("=")[2], logs.output[0])
+        self.assertEqual(self.status(self.http), 200)
+        self.assertEqual(self.users(self.seen[-1]), ["local", "local"])
+        eve = self.browser()
+        self.assert_ended(self.open(eve, link))
+        self.assertEqual(self.status(eve), 401)
+        self.assertEqual(self.status(self.http), 200)
+
+    def test_the_times(self) -> None:
+        early, late = self.link(), self.link()
+        now = time.time()
+        with patch.object(ui_sessions.time, "time") as clock:
+            clock.return_value = now + 9 * 60
+            self.assertEqual(self.open(self.http, early).status_code, 303)
+            # Sent by hand: the browser itself drops the cookie after 1 hour.
+            cookie = {"Cookie": f"{COOKIE}={self.http.cookies[COOKIE]}"}
+            clock.return_value = now + 11 * 60
+            self.assert_ended(self.open(self.browser(), late))
+            for seconds, status in ((3599, 200), (3601, 401)):
+                clock.return_value = now + 9 * 60 + seconds
+                self.assertEqual(self.browser().get(
+                    "/ping", headers=cookie).status_code, status)
+
+    def test_a_link_is_not_a_session_and_a_session_is_not_a_link(self) -> None:
+        link = self.link()
+        token = link.partition("=")[2]
+        self.assertEqual(self.browser().get("/ping", headers={
+            "Cookie": f"{COOKIE}={token}"}).status_code, 401)
+        self.sign_in()
+        session = self.http.cookies[COOKIE]
+        for wrong in (session, "", "x", ui_sessions._hash(token)):
+            self.assert_ended(self.open(
+                self.browser(), f"/sign-in/link?token={wrong}"))
+        # None of these, and no HEAD request, used the link.
+        self.assertEqual(self.http.head(link).status_code, 200)
+        self.assertEqual(self.open(self.browser(), link).status_code, 303)
+
+    def test_an_admin_corrects_an_expired_secret(self) -> None:
+        page = self.back(self.http, self.start(self.http, "/"), "expired-secret")
+        self.assertIn("sign-in-link", page.text)
+        self.open(self.http, self.link())
+        unused = self.link()
+        result = self.message(self.back(self.http, self.go("new")))
+        self.assertEqual(result, (
+            "ok", "Microsoft sign-in is on. You are anna@example.com."))
+        self.assertEqual(self.tenant(), "new")
+        self.http.get("/ping")
+        self.assertEqual(self.users(self.seen[-1]), ["anna@example.com"] * 2)
+        # All old sessions and links end after a save.
+        self.assert_ended(self.open(self.browser(), unused))
 
 
 class LocalhostTest(Case):

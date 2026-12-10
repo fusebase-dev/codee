@@ -14,6 +14,8 @@ from codee_database.database import get_db_connection
 from codee_main_context.context import CodeeMainContext
 
 SESSION = "session"
+# The one-time link of ``codee-agent sign-in-link``. It is not a session.
+LINK = "link"
 
 
 def _hash(token: str) -> str:
@@ -28,14 +30,15 @@ def _connect(context: CodeeMainContext) -> Connection:
     return conn
 
 
-def create(context: CodeeMainContext, email: str, seconds: int) -> str:
-    """Start a session and return its token."""
+def create(context: CodeeMainContext, email: str, seconds: int,
+           kind: str = SESSION) -> str:
+    """Start a session, or make a link, and return its token."""
     token = secrets.token_urlsafe(32)
     now = time.time()
     with closing(_connect(context)) as conn, conn:
         conn.execute("DELETE FROM ui_sessions WHERE expires <= ?", (now,))
         conn.execute("INSERT INTO ui_sessions VALUES (?, ?, ?, ?)",
-                     (_hash(token), SESSION, email, now + seconds))
+                     (_hash(token), kind, email, now + seconds))
     return token
 
 
@@ -51,6 +54,17 @@ def email(context: CodeeMainContext, token: str) -> str | None:
     return row[0] if row else None
 
 
+def take_link(context: CodeeMainContext, token: str) -> str | None:
+    """The user of a link that has not ended, or None. It works one time."""
+    with closing(_connect(context)) as conn, conn:
+        # One statement: two requests at the same time cannot both get the row.
+        row = conn.execute(
+            "DELETE FROM ui_sessions"
+            " WHERE hash = ? AND kind = ? AND expires > ? RETURNING email",
+            (_hash(token), LINK, time.time())).fetchone()
+    return row[0] if row else None
+
+
 def delete(context: CodeeMainContext, token: str) -> None:
     """End a session."""
     with closing(_connect(context)) as conn, conn:
@@ -59,6 +73,6 @@ def delete(context: CodeeMainContext, token: str) -> None:
 
 
 def delete_all(context: CodeeMainContext) -> None:
-    """End the sessions of all people."""
+    """End the sessions of all people, and all links."""
     with closing(_connect(context)) as conn, conn:
         conn.execute("DELETE FROM ui_sessions")

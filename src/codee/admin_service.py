@@ -115,6 +115,8 @@ for _plugin, _trigger in PLUGINS.triggers.values():
 AGENTS_FILE = "AGENTS.md"
 # Where a plugin's sign-in comes back to; register it on the OAuth app.
 PLUGIN_CALLBACK_PATH = "/api/oauth/plugins/{name}/callback"
+# The link that ``codee-agent sign-in-link`` prints.
+SIGN_IN_LINK_PATH = "/sign-in/link"
 # Layout the coding agents are told to expect (see the AGENTS.md template):
 # `repositories/<repo>/.bare` holds the bare clone, `repositories/<repo>/.git`
 # points git at it, and every branch is checked out as its own worktree
