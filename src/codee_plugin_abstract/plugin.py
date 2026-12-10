@@ -226,6 +226,10 @@ class AbstractCodeePlugin(ABC):
     ACTIONS: list[PluginAction] = []
     # Set to put a button by this name on the card that opens ``read_log``.
     LOG_LABEL: str = ""
+    # Set both to put a download button on the card while the plugin is on.
+    # ``{ADMIN_URL}`` in the URL is replaced as in DESCRIPTION.
+    DOWNLOAD_LABEL: str = ""
+    DOWNLOAD_URL: str = ""
 
     # A directory of the plugin's own, for tokens and whatever it has to
     # remember between ticks. Set by Codee before the plugin is used; created

@@ -260,6 +260,9 @@ class PluginSection(BaseModel):
     actions: list[FieldOptionModel] = []
     # The label of the card's log button, empty for a plugin without a log.
     log_label: str = ""
+    # The card's download button, empty for a plugin without one.
+    download_label: str = ""
+    download_url: str = ""
     description: str = ""
     supports_sign_in: bool = False
     signed_in_as: str = ""
@@ -5202,6 +5205,18 @@ def plugin_card(section: PluginSection) -> rx.Component:
                               margin_right="0.75rem",
                               on_click=AdminState.open_plugin_log(
                                   section.name, section.log_label))),
+            rx.cond(section.enabled & (section.download_label != ""),
+                    # Not a link: Reflex would open its URL as a page of this app.
+                    rx.button(rx.icon("download", size=15),
+                              # Only the icon fits on a phone.
+                              rx.el.span(section.download_label,
+                                         display=rx.breakpoints(
+                                             initial="none", xs="inline")),
+                              aria_label=section.download_label,
+                              title=section.download_label, variant="soft",
+                              color_scheme="gray", size="1",
+                              margin_right="0.75rem",
+                              on_click=rx.download(url=section.download_url))),
             rx.cond(section.enabled,
                     rx.badge("on", color_scheme="green", variant="soft"),
                     rx.badge("off", color_scheme="gray", variant="soft")),

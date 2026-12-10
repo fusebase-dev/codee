@@ -2558,6 +2558,9 @@ class AdminService:
             "actions": [{"value": action.key, "label": action.label}
                         for action in plugin.ACTIONS],
             "log_label": plugin.LOG_LABEL,
+            "download_label": plugin.DOWNLOAD_LABEL,
+            "download_url": plugin.DOWNLOAD_URL.replace(
+                "{ADMIN_URL}", self.admin_base_url()),
             "description": self._plugin_description(
                 plugin, stored.get(plugin.NAME, {})),
             "supports_sign_in": plugin.SUPPORTS_SIGN_IN,

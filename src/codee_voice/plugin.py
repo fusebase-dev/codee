@@ -46,6 +46,8 @@ class VoicePlugin(AbstractCodeePlugin):
                     hint="Added to every voice message, after the built-in "
                          "voice instructions."),
     ]
+    DOWNLOAD_LABEL = "Download extension"
+    DOWNLOAD_URL = "{ADMIN_URL}/p/voice/" + ZIP_NAME
     DESCRIPTION = """\
 Talk to Codee in a Chrome side panel about the page you have open. Codee can
 take a screenshot, read the console and network requests, read the page and
