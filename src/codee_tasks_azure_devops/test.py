@@ -1,3 +1,4 @@
+import re
 import tempfile
 import unittest
 from contextlib import closing
@@ -14,6 +15,7 @@ from codee_main_context.context import CodeeMainContext, Settings, TasksProvider
 from codee_tasks_azure_devops import oauth
 from codee_tasks_azure_devops.oauth import (
     AzureDevOpsAuth, AzureDevOpsAuthError, OAuthConfig, is_expired)
+from codee_tasks_abstract.history import ChangedTask, TaskComment, TaskMove
 from codee_tasks_abstract.provider import TasksProviderError
 from codee_tasks_azure_devops.provider import AzureDevOpsTasksProvider
 
@@ -1043,6 +1045,301 @@ class AzureDevOpsWorkItemUrlTest(unittest.TestCase):
 
     def test_no_organization_means_no_link(self) -> None:
         self.assertEqual(self._provider("").task_url("41337"), "")
+
+
+class AzureDevOpsHistoryTest(unittest.TestCase):
+    """The history of a work item, read from a small copy of the REST API."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.context = CodeeMainContext(data_dir=Path(temporary.name))
+        self.provider = AzureDevOpsTasksProvider(
+            _settings(organization_url="https://dev.azure.com/acme",
+                      client_id="client-1", client_secret="secret-1"),
+            self.context)
+        oauth_tokens.save_tokens(
+            oauth.PROVIDER, access_token="at", refresh_token="rt",
+            expires_at=_iso(timedelta(hours=1)), account="dev@example.com",
+            main_context=self.context)
+        self.azure = _FakeAzureDevOps()
+        request = patch("codee_tasks_azure_devops.provider.requests.request",
+                        side_effect=self.azure.request)
+        self.request = request.start()
+        self.addCleanup(request.stop)
+
+    def test_a_work_item_that_never_moved_has_only_its_creation(self) -> None:
+        self.azure.add(7, state="New")
+
+        keys, (task,) = self.provider.read_history("7", {})
+
+        self.assertEqual(keys, ["7"])
+        self.assertEqual((task.key, task.title, task.type, task.status),
+                         ("7", "Title of 7", "User Story", "New"))
+        self.assertEqual((task.parent_key, task.parent_title), ("", ""))
+        self.assertEqual(task.updated, "2026-03-01T15:00:00.250000+00:00")
+        self.assertEqual(task.moves, [TaskMove(
+            "2026-03-01T14:00:00.600000+00:00", "New", "Anna Example", None)])
+
+    def test_only_a_new_state_is_a_move(self) -> None:
+        self.azure.add(7, state="Closed", updates=[
+            _update(1, {"System.Title": {"oldValue": "a", "newValue": "b"}}),
+            _state_update(2, "New", "Active", "Boris Example"),
+            # A new link has no fields at all.
+            {"id": 4, "rev": 3, "revisedBy": {"displayName": "Anna Example"},
+             "revisedDate": "2026-03-01T14:03:00Z", "relations": {"added": []}},
+            _state_update(4, "Active", "Closed", "Anna Example")])
+
+        _, (task,) = self.provider.read_history("7", {})
+
+        self.assertEqual(task.moves[1:], [
+            TaskMove("2026-03-01T14:02:00+00:00", "Active", "Boris Example",
+                     None),
+            TaskMove("2026-03-01T14:04:00+00:00", "Closed", "Anna Example",
+                     None)])
+        self.assertEqual(task.moves[0].to_status, "New")
+
+    def test_a_large_work_item_is_complete(self) -> None:
+        self.azure.add(1000, state="S449", updates=[
+            _state_update(n, f"S{n - 1}", f"S{n}") for n in range(1, 450)],
+            comments=[_comment(n, f"<p>Comment <b>{n}</b></p>")
+                      for n in range(1, 251)])
+        for item_id in range(1, 251):
+            self.azure.add(item_id, parent=1000)
+
+        keys, histories = self.provider.read_history("1000", {})
+
+        self.assertEqual(len(keys), 251)
+        tasks = {task.key: task for task in histories}
+        self.assertEqual(set(tasks), set(keys))
+        story = tasks["1000"]
+        self.assertEqual([move.to_status for move in story.moves],
+                         [f"S{n}" for n in range(450)])
+        self.assertEqual([comment.summary for comment in story.comments],
+                         [f"Comment {n}" for n in range(1, 251)])
+        self.assertEqual(tasks["250"].parent_key, "1000")
+        self.assertEqual(tasks["250"].parent_title, "Title of 1000")
+
+    def test_a_comment_has_its_author_and_markdown(self) -> None:
+        # The project is part of the address, and its name can have a space.
+        self.azure.add(7, project="Web Shop", comments=[
+            _comment(5, "<div>Too <b>small</b></div>")])
+
+        _, (task,) = self.provider.read_history("7", {})
+
+        self.assertEqual(task.comments, [TaskComment(
+            "5", "2026-03-01T14:05:00+00:00", "Anna Example", None,
+            "Too small", "Too **small**")])
+        self.assertIn("Web%20Shop/_apis/wit/workItems/7/comments",
+                      self.azure.calls)
+
+    def test_the_title_of_a_parent_outside_the_family_is_read(self) -> None:
+        self.azure.add(1)
+        self.azure.add(2, parent=1)
+        # The account has no access to the parent of this one.
+        self.azure.add(3, parent=99)
+
+        _, (task,) = self.provider.read_history("2", {})
+        _, (hidden,) = self.provider.read_history("3", {})
+
+        self.assertEqual((task.parent_key, task.parent_title),
+                         ("1", "Title of 1"))
+        self.assertEqual((hidden.parent_key, hidden.parent_title), ("99", ""))
+
+    def test_only_a_changed_work_item_is_read_in_full(self) -> None:
+        self.azure.add(1)
+        self.azure.add(2, parent=1)
+        _, histories = self.provider.read_history("1", {})
+        saved = {task.key: task.updated for task in histories}
+        self.azure.calls.clear()
+
+        self.assertEqual(self.provider.read_history("1", saved),
+                         (["1", "2"], []))
+        self.assertEqual(self.azure.calls,
+                         ["_apis/wit/wiql", "_apis/wit/workitemsbatch"])
+
+        saved["2"] = "2026-01-01T00:00:00+00:00"
+        _, (changed,) = self.provider.read_history("1", saved)
+
+        self.assertEqual((changed.key, changed.parent_title),
+                         ("2", "Title of 1"))
+
+    def test_an_unknown_work_item_is_empty(self) -> None:
+        self.azure.add(8, parent=9)
+
+        self.assertEqual(self.provider.read_history("7", {}), ([], []))
+        self.assertEqual(self.provider.read_history("9", {}), ([], []))
+
+    def test_a_key_of_another_provider_is_empty_without_a_request(self) -> None:
+        for key in ("DEMO-1", "", "-7", "7.5", "\u00b2"):
+            with self.subTest(key):
+                self.assertEqual(self.provider.read_history(key, {}), ([], []))
+        self.request.assert_not_called()
+
+    def test_changed_tasks_asks_for_a_little_more_time(self) -> None:
+        self.azure.add(1)
+        self.azure.add(2, parent=1)
+
+        changed = self.provider.changed_tasks("2026-03-01T16:30:00.5+02:00")
+
+        self.assertEqual(changed, [
+            ChangedTask("1", "", "2026-03-01T15:00:00.250000+00:00"),
+            ChangedTask("2", "1", "2026-03-01T15:00:00.250000+00:00")])
+        self.assertIn("[System.ChangedDate] >= '2026-03-01T14:28:00Z'",
+                      self.azure.last_query)
+
+    def test_changed_tasks_reads_every_page(self) -> None:
+        for item_id in range(1, 451):
+            self.azure.add(item_id)
+
+        with patch("codee_tasks_azure_devops.provider._QUERY_PAGE", 225):
+            changed = self.provider.changed_tasks("2026-03-01T12:00:00+00:00")
+
+        self.assertEqual([task.key for task in changed],
+                         [str(item_id) for item_id in range(1, 451)])
+
+    def test_a_sign_in_that_expired_is_not_an_unknown_work_item(self) -> None:
+        oauth_tokens.delete_tokens(oauth.PROVIDER, main_context=self.context)
+
+        with self.assertRaisesRegex(TasksProviderError, "sign-in failed"):
+            self.provider.read_history("7", {})
+        with self.assertRaisesRegex(TasksProviderError, "sign-in failed"):
+            self.provider.changed_tasks("2026-03-01T12:00:00+00:00")
+        self.request.assert_not_called()
+
+    def test_a_failure_says_what_azure_devops_said(self) -> None:
+        refused = _response({"message": "TF400733: The request was canceled."},
+                            status_code=429)
+        refused.raise_for_status.side_effect = requests.HTTPError(
+            "429", response=refused)
+        # A token that is not valid can give a sign-in page with status 203.
+        page = _response({}, status_code=203)
+        page.json.side_effect = requests.JSONDecodeError("no JSON", "<html>", 0)
+        for answer, text in (
+                ([refused], "HTTP 429: TF400733"),
+                ([page], "not JSON"),
+                (requests.Timeout("no answer after 30 s"), "no answer")):
+            with self.subTest(text):
+                self.request.side_effect = answer
+                with self.assertRaisesRegex(TasksProviderError, text):
+                    self.provider.read_history("7", {})
+                self.assertEqual(self.request.call_args.kwargs["timeout"], 30)
+
+
+def _time(minute: int) -> str:
+    at = datetime(2026, 3, 1, 14, tzinfo=timezone.utc) + timedelta(minutes=minute)
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _update(minute: int, fields: dict, author: str = "Anna Example") -> dict:
+    return {"id": minute + 1, "rev": minute + 1,
+            "revisedBy": {"displayName": author},
+            # The time of the next update. The last update has this one.
+            "revisedDate": "9999-01-01T00:00:00Z",
+            "fields": {**fields, "System.ChangedDate": {
+                "oldValue": _time(minute - 1), "newValue": _time(minute)}}}
+
+
+def _state_update(minute: int, old: str, new: str,
+                  author: str = "Anna Example") -> dict:
+    return _update(minute, {
+        "System.State": {"oldValue": old, "newValue": new}}, author)
+
+
+def _comment(minute: int, html: str) -> dict:
+    return {"id": minute, "version": 1, "text": "as it was written",
+            "renderedText": html, "createdDate": _time(minute),
+            "createdBy": {"displayName": "Anna Example"}}
+
+
+class _FakeAzureDevOps:
+    """Answers as the Microsoft documentation of the REST API 7.1 says."""
+
+    def __init__(self) -> None:
+        self.items: dict[int, dict] = {}
+        self.updates: dict[int, list[dict]] = {}
+        self.comments: dict[int, list[dict]] = {}
+        self.calls: list[str] = []
+        self.last_query = ""
+
+    def add(self, item_id: int, state: str = "New", parent: int | None = None,
+            project: str = "Shop", updates: list[dict] | None = None,
+            comments: list[dict] | None = None) -> None:
+        self.items[item_id] = {
+            "System.Title": f"Title of {item_id}",
+            "System.State": state,
+            "System.WorkItemType": "Task" if parent else "User Story",
+            "System.TeamProject": project,
+            "System.CreatedDate": "2026-03-01T14:00:00.6Z",
+            "System.CreatedBy": {"displayName": "Anna Example"},
+            "System.ChangedDate": "2026-03-01T15:00:00.25Z"}
+        # A work item without a parent does not have this field.
+        if parent:
+            self.items[item_id]["System.Parent"] = parent
+        first_state = next(
+            (update["fields"]["System.State"]["oldValue"]
+             for update in updates or []
+             if "System.State" in update.get("fields", {})), state)
+        created = _update(0, {"System.State": {"newValue": first_state},
+                              "System.AssignedTo": {}})
+        self.updates[item_id] = [created, *(updates or [])]
+        self.comments[item_id] = comments or []
+
+    def request(self, method: str, url: str, params: dict, json: dict | None,
+                **_options) -> Mock:
+        path = url.removeprefix("https://dev.azure.com/acme/")
+        self.calls.append(path)
+        if path.endswith("/comments"):
+            assert params["api-version"] == "7.1-preview.4"
+            assert params["$expand"] == "renderedText"
+        else:
+            assert params["api-version"] == "7.1"
+        if (method, path) == ("POST", "_apis/wit/wiql"):
+            return _response(self._query(params, json["query"]))
+        if (method, path) == ("POST", "_apis/wit/workitemsbatch"):
+            return _response(self._batch(json))
+        assert method == "GET"
+        item_id = int(path.split("/")[-2])
+        if path == f"_apis/wit/workItems/{item_id}/updates":
+            # Smaller pages than asked for: no largest page is documented.
+            start = params["$skip"]
+            page = self.updates[item_id][start:start + min(params["$top"], 150)]
+            return _response({"count": len(page), "value": page})
+        return _response(self._comment_page(item_id, params))
+
+    def _query(self, params: dict, query: str) -> dict:
+        self.last_query = query
+        last_id = int(re.search(r"\[System.Id\] > (\d+)", query)[1])
+        found = [item_id for item_id in sorted(self.items) if item_id > last_id]
+        family = re.search(
+            r"\(\[System.Id\] = (\d+) OR \[System.Parent\] = \1\)", query)
+        if family:
+            found = [item_id for item_id in found if int(family[1]) in (
+                item_id, self.items[item_id].get("System.Parent"))]
+        else:
+            # Without this, WIQL refuses a time after the date.
+            assert params["timePrecision"] == "true"
+        return {"queryType": "flat", "workItems": [
+            {"id": item_id} for item_id in found[:params["$top"]]]}
+
+    def _batch(self, payload: dict) -> dict:
+        assert 0 < len(payload["ids"]) <= 200
+        assert payload["errorPolicy"] == "Omit"
+        value = [{"id": item_id, "fields": {
+            name: self.items[item_id][name] for name in payload["fields"]
+            if name in self.items[item_id]}} if item_id in self.items else None
+            for item_id in payload["ids"]]
+        return {"count": len(value), "value": value}
+
+    def _comment_page(self, item_id: int, params: dict) -> dict:
+        # The newest comment comes first.
+        comments = self.comments[item_id][::-1]
+        start = int(params.get("continuationToken", 0))
+        end = start + min(params["$top"], 100)
+        page = {"totalCount": len(comments), "comments": comments[start:end]}
+        if end < len(comments):
+            page["continuationToken"] = str(end)
+        return page
 
 
 def main():

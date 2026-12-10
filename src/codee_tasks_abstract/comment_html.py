@@ -6,7 +6,7 @@ the page: the text is escaped, and only the tags below become markdown.
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 SUMMARY_LENGTH = 300
 
@@ -213,7 +213,9 @@ def _image_name(attrs: dict[str, str]) -> str:
     name = attrs.get("data-attachment-name") or attrs.get("alt")
     if name or "alt" in attrs:
         return name or ""
-    file_name = re.split(r"[?#]", attrs.get("src", ""))[0].rsplit("/", 1)[-1]
+    path, _, query = attrs.get("src", "").partition("#")[0].partition("?")
+    # Azure DevOps has the name in the query, and only an id in the path.
+    file_name = (parse_qs(query).get("fileName") or [path.rsplit("/", 1)[-1]])[0]
     return file_name if "." in file_name else "image"
 
 

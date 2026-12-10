@@ -54,6 +54,9 @@ class CommentHtmlTest(unittest.TestCase):
             "one\\.png")
         self.assertEqual(_body('<img src="https://example.com/a/two.png?x=1">'),
                          "two\\.png")
+        self.assertEqual(
+            _body('<img src="https://example.com/attachments/0a1b'
+                  '?fileName=my%20screen.png&amp;v=1">'), "my screen\\.png")
         self.assertEqual(_body('<img src="/icon.gif" alt="">'), "")
 
     def test_an_attached_video_is_not_an_empty_comment(self) -> None:
