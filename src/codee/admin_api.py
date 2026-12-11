@@ -17,10 +17,12 @@ from starlette.responses import PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from codee import chat_api
+from codee import chat_api, sign_in
 from codee.admin_service import PLUGIN_CALLBACK_PATH, AdminService
+from codee_main_context.context import SettingsError
 from codee_main_context.logging import get_logger
-from codee_plugin_abstract.plugin import AbstractCodeePlugin, PluginHost
+from codee_plugin_abstract.plugin import (
+    AbstractCodeePlugin, PluginHost, SignInError)
 from codee_tasks_azure_devops.oauth import CALLBACK_PATH
 
 log = get_logger(__name__)
@@ -73,16 +75,32 @@ def plugin_sign_in_callback(request: Request) -> RedirectResponse:
     name = request.path_params["name"]
     params = request.query_params
     if params.get("error"):
-        description = params.get("error_description") or params["error"]
-        connected, message = False, description.splitlines()[0]
-    elif not params.get("code") or not params.get("state"):
-        connected, message = False, "No authorization code came back."
-    else:
-        connected, message = _service.complete_plugin_sign_in(
-            name, params["code"], params["state"])
+        return _back_to_plugins(False, _service.plugin_refusal(
+            name, params.get("error_description") or params["error"]))
+    if not params.get("code") or not params.get("state"):
+        return _back_to_plugins(False, "No authorization code came back.")
+    if _service.signs_in_users(name):
+        return _complete_sign_in_test(name, params["code"], params["state"])
+    return _back_to_plugins(*_service.complete_plugin_sign_in(
+        name, params["code"], params["state"]))
+
+
+def _back_to_plugins(connected: bool, message: str) -> RedirectResponse:
     query = urlencode({"sign_in": "ok" if connected else "error",
                        "message": message})
     return RedirectResponse(f"{PLUGINS_PATH}?{query}", status_code=303)
+
+
+def _complete_sign_in_test(name: str, code: str, state: str) -> RedirectResponse:
+    """An admin tested the settings of a plugin that signs users in."""
+    try:
+        email = _service.complete_sign_in_test(name, code, state)
+    except (SignInError, SettingsError) as error:
+        return _back_to_plugins(False, str(error))
+    response = _back_to_plugins(
+        True, f"{_service.plugin_label(name)} is on. You are {email}.")
+    sign_in.replace_all_sessions(response, email)
+    return response
 
 
 def plugin_http(request: Request) -> Response:

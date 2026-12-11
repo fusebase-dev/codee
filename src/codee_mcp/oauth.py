@@ -31,7 +31,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.routing import Route, request_response
 
-from codee_plugin_abstract.plugin import PluginHost
+from codee_plugin_abstract.plugin import USER_SCOPE_KEY, PluginHost
 
 from codee_mcp.plugin import DEFAULT_USER_HEADER
 from codee_mcp.store import ACCESS_TTL, Store, StoreFull
@@ -75,6 +75,9 @@ class OAuthServer:
         return self.issuer + MCP_PATH
 
     def user(self, request: Request) -> str:
+        # First: without a proxy, a client can send the header below.
+        if name := request.scope.get(USER_SCOPE_KEY):
+            return name
         header = (self.host.settings().get("user_header", "").strip()
                   or DEFAULT_USER_HEADER)
         if name := request.headers.get(header, "").strip().lower():

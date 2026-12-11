@@ -1,5 +1,6 @@
 """Dashboard UI event tests."""
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,6 +10,7 @@ from starlette.websockets import WebSocketDisconnect
 from codee.admin import (EFFORT_DEFAULT, AdminState, ModelOption, PeepStep,
                          _context_summary, _highlight_parts, _run_preview,
                          app, running_panel)
+from codee_main_context.context import SettingsError
 
 
 def test_pause_with_running_agents_explains_they_will_finish() -> None:
@@ -409,6 +411,92 @@ def test_choosing_a_workflow_model_saves_it_for_the_agent_shown() -> None:
     save.assert_called_once_with("codex", "gpt-6-astra")
     state._show_workflow_model.assert_called_once_with()
     assert state.workflow_model_query == ""
+
+
+def test_a_damaged_settings_file_is_an_error_on_each_page_that_saves() -> None:
+    section = SimpleNamespace(name="teams", fields=[])
+    state = SimpleNamespace(
+        workflow_agent="codex", workflow_model_query="", plugin_sections=[section],
+        max_parallel_agents="3", work_items=[], tasks_provider="jira",
+        coding_agent="codex", claude_code_rotate_keys=False,
+        github_copilot_prompt_prefix="", _credentials=dict, _task_filter=str)
+    state._users_sign_in = lambda name: None
+    state._persist_settings = lambda: AdminState._persist_settings(state)
+    state._persist_plugin_settings = (
+        lambda name: AdminState._persist_plugin_settings(state, name))
+    clicks = {
+        "save_workflow_model": lambda: AdminState.choose_workflow_model.fn(state, "m"),
+        "save_settings": lambda: AdminState.save_settings.fn(state),
+        "set_plugin_enabled":
+            lambda: AdminState.set_plugin_enabled.fn(state, "teams", True),
+        "save_plugin_settings":
+            lambda: AdminState.save_plugin_settings.fn(state, "teams"),
+    }
+    for save, click in clicks.items():
+        with patch(f"codee.admin.SERVICE.{save}", side_effect=SettingsError), \
+                patch("codee.admin.normalize_work_items", return_value=({}, {}, "")), \
+                patch("codee.admin.rx.toast.success") as success, \
+                patch("codee.admin.rx.toast.error") as error:
+            click()
+        success.assert_not_called()
+        error.assert_called_once_with(
+            "Codee cannot read its settings. Correct .codee/settings.json "
+            "on the Codee host.")
+
+    # The sign-in of a plugin saves first, so it must not go on either.
+    with patch("codee.admin.SERVICE.save_plugin_settings", side_effect=SettingsError), \
+            patch("codee.admin.SERVICE.start_plugin_sign_in") as start, \
+            patch("codee.admin.rx.toast.error") as error:
+        AdminState.start_plugin_sign_in.fn(state, "teams")
+    start.assert_not_called()
+    error.assert_called_once()
+
+
+def test_a_plugin_that_signs_users_in_is_tested_or_asked_about_first() -> None:
+    section = SimpleNamespace(
+        name="microsoft", label="Microsoft sign-in", signs_in_users=True,
+        fields=[SimpleNamespace(key="tenant", value="t")])
+    state = SimpleNamespace(
+        plugin_sections=[section], turn_off_open=False,
+        load_plugins_page=Mock(), router=SimpleNamespace(
+            url=SimpleNamespace(origin="https://codee.test")))
+    for name in ("_users_sign_in", "_test_sign_in", "_persist_plugin_settings"):
+        setattr(state, name, partial(getattr(AdminState, name), state))
+
+    with patch("codee.admin.SERVICE") as service, \
+            patch("codee.admin.rx") as rx:
+        service.start_sign_in_test.return_value = (True, "https://login.test")
+        service.plugin_http_target.return_value = None
+        AdminState.save_plugin_settings.fn(state, "microsoft")
+        service.save_plugin_settings.assert_called_once_with(
+            "microsoft", {"tenant": "t"})
+        service.start_sign_in_test.assert_not_called()
+
+        # The card still shows "off", but a different admin turned it on.
+        service.plugin_http_target.return_value = (section, {})
+        for click in (lambda: AdminState.save_plugin_settings.fn(state, "microsoft"),
+                      lambda: AdminState.set_plugin_enabled.fn(
+                          state, "microsoft", True)):
+            service.start_sign_in_test.reset_mock()
+            assert click() is rx.redirect.return_value
+            service.start_sign_in_test.assert_called_once_with(
+                "microsoft", {"tenant": "t"}, "https://codee.test")
+        service.start_sign_in_test.return_value = (False, "Use HTTPS.")
+        assert click() is rx.toast.error.return_value
+        rx.toast.error.assert_called_once_with("Use HTTPS.", duration=15_000)
+        service.save_plugin_settings.assert_called_once()
+
+        service.admin_origin.return_value = "https://codee.test"
+        AdminState.set_plugin_enabled.fn(state, "microsoft", False)
+        assert (state.turn_off_open, state.turn_off_label,
+                state.turn_off_address) == (
+                    True, "Microsoft sign-in", "https://codee.test")
+        service.turn_off_sign_in.assert_not_called()
+        AdminState.turn_off_sign_in.fn(state)
+        service.turn_off_sign_in.assert_called_once_with("microsoft")
+        service.set_plugin_enabled.assert_not_called()
+        assert not state.turn_off_open
+        rx.toast.success.assert_called_with("Microsoft sign-in is off")
 
 
 def test_the_workflow_model_hint_lists_what_is_tried_in_order() -> None:

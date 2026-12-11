@@ -143,6 +143,13 @@ def consume_pending(
     return dict(zip(_PENDING_COLUMNS, row)) if row else None
 
 
+def delete_pending(provider: str, main_context: CodeeMainContext = None) -> None:
+    """Forget the started authorizations of a provider: their callbacks are refused."""
+    init(main_context)
+    with closing(get_db_connection(main_context)) as conn, conn:
+        conn.execute("DELETE FROM oauth_pending WHERE provider = ?", (provider,))
+
+
 def _purge_expired_pending(conn) -> None:
     cutoff = (datetime.now(timezone.utc) - PENDING_TTL).isoformat()
     conn.execute("DELETE FROM oauth_pending WHERE created_at < ?", (cutoff,))

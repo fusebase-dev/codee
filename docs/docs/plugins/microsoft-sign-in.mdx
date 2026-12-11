@@ -1,0 +1,335 @@
+---
+sidebar_position: 1.5
+---
+
+# Microsoft sign-in
+
+With this plugin, people sign in with their Microsoft work account before they can open Codee
+UI. You don't need a separate sign-in proxy. The plugin ships with Codee, so there is nothing to
+install. It is **off until you turn it on**.
+
+- **Who can open Codee:** members of one Microsoft organization, yours. Guest accounts and
+  people from other organizations cannot.
+- **How long a sign-in lasts:** 7 days. After that, the browser goes to Microsoft and comes back,
+  usually without a click.
+- **What is closed:** all pages, files, the API and the routes of other plugins. Only the
+  addresses that [MCP](#mcp-connections) clients need stay open, and they check the client
+  themselves.
+
+:::warning[Each person who signs in can do everything]
+
+Codee has no roles. Each person who signs in can change the settings and run agents, which have
+every permission on the host. If this is too many people, [let only some people
+in](#let-only-some-people-in).
+
+:::
+
+## Before you start
+
+You need:
+
+- **A person who can register an app in Microsoft Entra ID.** The role *Application Developer*
+  is sufficient. For step 4, you need a *Cloud Application Administrator* or a higher role.
+- **An HTTPS address for Codee**, such as `https://codee.example.com`, if people open it from
+  other computers. Microsoft accepts an address without HTTPS only for `localhost`. Step 6 shows
+  how to make one with Caddy.
+- **Access to the Codee host** with SSH.
+
+Codee itself must be able to reach `https://login.microsoftonline.com`. Microsoft does not
+connect to Codee, so the address can be in a private network.
+
+Which steps do you need?
+
+| Your Codee | Steps |
+| --- | --- |
+| New, or only open at `localhost` until now | All steps, in this order. Codee is then never open to other people without a sign-in. |
+| Already has an HTTPS address, without a sign-in | Everyone who can reach it can run agents now, so close it first: stop the HTTPS server and remove `CODEE_ADMIN_BASE_URL` from the settings of Codee. Then do all steps, and read [MCP connections](#mcp-connections). |
+| Already behind a sign-in proxy | [Replace a sign-in proxy](#replace-a-sign-in-proxy) |
+| Only for you, at `localhost` | Steps 1 to 5, with only the `localhost` address in step 2 |
+
+The examples on this page use `https://codee.example.com` and port 8501. Use your own address and
+port.
+
+## Set it up
+
+### 1. Register an app
+
+1. Open the [Microsoft Entra admin center](https://entra.microsoft.com) and go to **Entra ID** →
+   **App registrations** → **New registration**.
+2. Enter a name, such as `Codee`. People see it when they sign in.
+3. Under **Supported account types**, choose the single-tenant option. Its name starts with
+   *Single tenant only* or *Accounts in this organizational directory only*.
+4. Click **Register**.
+
+### 2. Add the redirect addresses
+
+Microsoft sends people back only to addresses that the app knows. Add two: one for the first
+sign-in on the host, and one for everyone.
+
+1. In the app, go to **Authentication** → **Add Redirect URI** and choose **Web**.
+2. Enter this address and click **Configure**:
+
+   ```
+   http://localhost:8501/api/oauth/plugins/microsoft/callback
+   ```
+3. Do the same with your HTTPS address:
+
+   ```
+   https://codee.example.com/api/oauth/plugins/microsoft/callback
+   ```
+
+### 3. Copy the IDs and create a secret
+
+1. On the app's **Overview**, copy **Application (client) ID** and **Directory (tenant) ID**.
+2. Go to **Certificates & secrets** → **Client secrets** → **New client secret**. Choose when it
+   expires and click **Add**.
+3. Copy the secret's **Value**, not the *Secret ID*. Microsoft shows it only once.
+
+:::tip[Put the end date in your calendar]
+
+A client secret lasts 24 months at most. After that, nobody can sign in until you [save a new
+one](#change-the-values-later).
+
+:::
+
+### 4. Approve the app for your organization
+
+Codee asks Microsoft only for the name and email of the person who signs in. In many
+organizations, each person can accept this at their first sign-in, and you can skip this step.
+Do it if people see **Need admin approval**, or if you want to [let only some people
+in](#let-only-some-people-in).
+
+1. In the app, go to **API permissions** → **Add a permission** → **Microsoft Graph** →
+   **Delegated permissions**.
+2. Select `email`, `openid` and `profile`, and click **Add permissions**.
+3. Click **Grant admin consent** and confirm.
+
+### 5. Turn the plugin on
+
+Do this before other people can reach Codee.
+
+1. On the Codee host, start Codee so that only this host can reach it:
+
+   ```bash
+   uv run codee-start --backend-host 127.0.0.1
+   ```
+
+   Without `--backend-host 127.0.0.1`, other computers in the network can open port 8501.
+2. If the host is a different computer, open an SSH tunnel from your own computer and keep it
+   open:
+
+   ```bash
+   ssh -L 8501:127.0.0.1:8501 me@codee-host
+   ```
+3. Open `http://localhost:8501`, go to **Plugins**, find the **Microsoft sign-in** card and open
+   **Settings**.
+4. Fill in **Directory (tenant) ID**, **Application (client) ID** and **Client secret**.
+5. Turn on the switch at the top of the card. Codee sends you to Microsoft. Sign in with your
+   work account.
+
+You come back to the Plugins page and see *Microsoft sign-in is on*, with your email. If the
+sign-in fails, the plugin stays off and you see the reason. See [Problems](#problems).
+
+This is the card of a Codee that already has an HTTPS address. Yours shows the `localhost` address
+in this step.
+
+<p align="center">
+  <img src={require('./img/microsoft_sign_in_card.png').default} alt="The Microsoft sign-in card with the three fields filled in. The switch is at the top right." />
+</p>
+
+### 6. Give Codee its HTTPS address
+
+1. In the project folder of Codee, add the address to the file `.env`. Make the file if it is not
+   there:
+
+   ```bash
+   CODEE_ADMIN_BASE_URL=https://codee.example.com
+   ```
+2. Restart Codee, again with `--backend-host 127.0.0.1`.
+3. Put an HTTPS server in front of it. With [Caddy](https://caddyserver.com) on the same host,
+   this is the full `Caddyfile`. Caddy gets the certificate itself if the name points to the host
+   and ports 80 and 443 are open to the internet:
+
+   ```
+   codee.example.com {
+   	reverse_proxy 127.0.0.1:8501
+   }
+   ```
+4. Start Caddy.
+
+From now on, everyone uses the HTTPS address, you too. At `http://localhost:8501`, the sign-in
+button also goes to the HTTPS address.
+
+### 7. Check that it works
+
+1. Open `https://codee.example.com` in a private window. You must see the sign-in page.
+2. Sign in. Your email is at the bottom of the sidebar. The button next to it signs you out of
+   Codee, but not of Microsoft.
+3. Ask a colleague to sign in. If you have a guest account, try it too: it must see *Guest
+   accounts cannot open this Codee.*
+
+<p align="center">
+  <img src={require('./img/microsoft_sign_in_page.png').default} alt="The sign-in page of Codee with the button Sign in with Microsoft" width="450" />
+</p>
+
+## Let only some people in
+
+By default, each member of your organization can sign in. To choose the people in Microsoft
+Entra:
+
+1. Do [step 4](#4-approve-the-app-for-your-organization) first. With the setting below, people
+   cannot accept the app themselves.
+2. Go to **Entra ID** → **Enterprise apps** → **All applications** and open the app.
+3. Under **Properties**, set **Assignment required?** to **Yes** and click **Save**.
+4. Under **Users and groups**, click **Add user/group**, select the people or groups and click
+   **Assign**.
+
+People who are not on the list get the error `AADSTS50105`. A Global Administrator can always sign
+in. Other people who are already signed in stay in for a maximum of 7 days, or until you [sign out
+everyone](#sign-out-everyone).
+
+## Guests with a password of your organization
+
+Most guests sign in with an account from a different place, and Codee always refuses them. Some
+organizations also make guest accounts that have a password of the organization itself. Codee
+finds these only if Microsoft tells it the account type. If you have such accounts:
+
+1. In **App registrations**, open the app and go to **Token configuration** → **Add optional
+   claim**.
+2. Choose the token type **ID**, select `acct` and click **Add**.
+
+## Change the values later
+
+For example, before the client secret expires:
+
+1. In Microsoft Entra, create a new client secret. The old one continues to work until it expires
+   or you delete it.
+2. On the **Microsoft sign-in** card, replace **Client secret** and click **Save settings**.
+3. Codee tests the new values with a sign-in. If it is correct, Codee uses them. If not, the old
+   values stay and you see the reason.
+
+After a correct save, all other people must sign in again. Text that they did not save is lost.
+
+If the address of Codee changes, add the new redirect address to the app first, as in [step
+2](#2-add-the-redirect-addresses). Then change `CODEE_ADMIN_BASE_URL` and restart Codee.
+
+## Sign out everyone
+
+Do this, for example, when a person leaves the company. First block their account in Microsoft
+Entra, or remove them from the app. Then click **Save settings** on the **Microsoft sign-in** card,
+also without a change, and sign in.
+
+All other sign-ins end. People who are still permitted come back through Microsoft, usually without
+a click. If you do nothing, the person can use Codee until their sign-in ends, for a maximum of 7
+days.
+
+Then end the [MCP connections](#mcp-connections) too.
+
+## MCP connections
+
+MCP clients that people connected to Codee do not end with the sign-in. A connection lasts 30
+days. To end all of them, click **Revoke all access** on the **MCP server** card.
+
+Do this when a person leaves. Do it also if the MCP server was on while Codee was open without a
+sign-in: a stranger could have connected a client.
+
+The MCP server needs no setup for Microsoft sign-in. The addresses that its clients use stay open.
+
+## Locked out
+
+If nobody can sign in, for example because the client secret expired, run this on the Codee host,
+in the project folder:
+
+```bash
+uv run codee-agent sign-in-link
+```
+
+Open the link that it prints. It works one time, for 10 minutes, and opens Codee for 1 hour. Correct
+the values on the **Microsoft sign-in** card and click **Save settings**. Do not send the link to
+other people.
+
+The link must have the address at which you open Codee:
+
+- The command reads `CODEE_ADMIN_BASE_URL` from `.env`, as Codee does. If you set it in a different
+  place, such as a systemd or Docker file, give it to the command too:
+
+  ```bash
+  CODEE_ADMIN_BASE_URL=https://codee.example.com uv run codee-agent sign-in-link
+  ```
+- If Codee has no `CODEE_ADMIN_BASE_URL` and its port is not 8501, add the port:
+  `uv run codee-agent sign-in-link --port 9000`.
+
+## Turn the plugin off
+
+:::danger[Close the address first]
+
+Without the plugin, Codee does not ask anyone to sign in. Everyone who can reach its address can
+open it and run agents on its host.
+
+:::
+
+If a sign-in proxy replaces the plugin, put the proxy in front of Codee first. Then turn off the
+switch on the card and confirm.
+
+If nothing replaces it:
+
+1. Stop the HTTPS server.
+2. Remove `CODEE_ADMIN_BASE_URL` from `.env` and start Codee again with
+   `--backend-host 127.0.0.1`.
+3. Open `http://localhost:8501`, through the SSH tunnel if necessary, as in [step
+   5](#5-turn-the-plugin-on). Sign in.
+4. Turn off the switch on the card and confirm.
+
+All sign-ins end. The values stay on the card.
+
+**An older Codee version** that does not have this plugin ignores the setting, and is open to
+everyone who can reach it. Before you install one, put a proxy in front of Codee, or do steps 1
+and 2.
+
+## Replace a sign-in proxy
+
+If a proxy such as oauth2-proxy signs people in now, the proxy stays in front until the plugin
+works. Codee is never open in between.
+
+1. **Add the redirect address.** You can use the app of the proxy if it is a single-tenant app. Add
+   `https://codee.example.com/api/oauth/plugins/microsoft/callback` as in [step
+   2](#2-add-the-redirect-addresses) and keep the addresses that are there. For a new app, do steps
+   1 to 4.
+2. **Turn the plugin on.** Open Codee through the proxy at its usual address, which must also be in
+   `CODEE_ADMIN_BASE_URL`. Fill in the card and turn on the switch. Until step 4, people sign in two
+   times.
+3. **Check** that a colleague can sign in.
+4. **Send the traffic directly to Codee.** In Caddy, replace the full block of this address, with the
+   rules for the MCP paths, by the block in [step 6](#6-give-codee-its-https-address). Restart Caddy.
+5. **Check** in a private window that you see the sign-in page of Codee. MCP connections
+   continue.
+6. **Clean up.** Stop the proxy and remove its redirect address from the app.
+
+**To go back after step 4,** put the proxy in front again first, and only then turn the plugin off.
+In the other order, Codee is open to everyone who can reach it.
+
+## Problems
+
+The errors that start with `AADSTS` come from Microsoft. Some of them show on a page of Microsoft,
+and you do not come back to Codee by yourself. Nothing changed in Codee then: go back in the browser.
+
+| What you see | Cause | What to do |
+| --- | --- | --- |
+| `AADSTS50011` or `AADSTS500113` | The app does not know the redirect address. | Copy the address from **How to set it up** on the card and add it to the app, on the platform **Web**. It must be the same, character by character. See [step 2](#2-add-the-redirect-addresses). |
+| `AADSTS700016` | There is no app with this client ID in your organization. | Copy **Application (client) ID** and **Directory (tenant) ID** again, both from the **Overview** of the same app. |
+| `AADSTS90002` | There is no organization with this tenant ID. | Copy **Directory (tenant) ID** again from the app's **Overview**. |
+| `AADSTS50020`, or *This account is from a different organization.* | The account is not in your organization. | Sign in again and choose your work account. |
+| `AADSTS50105` | **Assignment required?** is on, and the person is not on the list. | Add the person or their group. See [Let only some people in](#let-only-some-people-in). |
+| **Need admin approval**, or *Your organization must approve this app first.* (`AADSTS90094`) | People in your organization cannot accept apps themselves. | Ask a Microsoft admin to do [step 4](#4-approve-the-app-for-your-organization). |
+| *Microsoft did not accept the client secret of Codee.* (`AADSTS7000215`) | The secret is wrong. Often it is the *Secret ID*. | Copy the **Value**. If you don't have it any more, create a new secret. Then [save it](#change-the-values-later). If you cannot sign in, see [Locked out](#locked-out). |
+| *The client secret of Codee has expired.* (`AADSTS7000222`) | The end date of the secret is in the past. | Create a new secret in Microsoft Entra. Open Codee as in [Locked out](#locked-out) and save it. |
+| *Guest accounts cannot open this Codee.* | The person is a guest in your organization. | Use a member account. Guests cannot get access. |
+| *Codee cannot reach Microsoft.* | The Codee host has no connection to Microsoft. | Make sure that the host can open `login.microsoftonline.com` with HTTPS. |
+| *Microsoft sign-in needs HTTPS.* | The address of Codee has no HTTPS and is not `localhost`. | Set `CODEE_ADMIN_BASE_URL` to the HTTPS address and restart Codee. See [step 6](#6-give-codee-its-https-address). |
+| *Open Codee at ... to do this.* | You opened Codee at a different address than the one that it knows. | Open the address in the message. If that address is wrong, correct `CODEE_ADMIN_BASE_URL` and restart Codee. |
+| *This link was already used or has expired.* | A link of `sign-in-link` works one time, for 10 minutes. | Run the command again. |
+| A 503 page: *Codee is closed, because it cannot read its settings.* | `.codee/settings.json` is damaged. Codee stays closed, because it cannot know if the sign-in is on. | Correct the file on the Codee host, then reload the page. The command `sign-in-link` does not help here. |
+| A 503 page: *Codee is closed, because its sign-in plugin did not load.* | The plugin is on, but its code has an error or is missing. | Read the reason in the log of Codee on the host and correct it. Then restart Codee. The command `sign-in-link` does not help here. |
+
+The values, also the client secret, are stored as plain text in `.codee/settings.json`, which Git
+ignores.
