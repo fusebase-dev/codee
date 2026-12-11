@@ -10,6 +10,8 @@ import reflex as rx
 from pydantic import BaseModel
 
 from codee.admin_api import api_app
+from codee.sign_in import (
+    OWN_USER_HEADER, PAGE_SCRIPT, SIGN_OUT_PATH, SignInGate)
 from codee.admin_service import (
     AGENTS_FILE, TASKS_CHECKS, WORKFLOW_HIGHLIGHT_GROUPS, AdminService,
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
@@ -21,7 +23,8 @@ from codee.task_history_ui import (
     runs_url, task_history_view)
 from codee.workflow_graph import workflow_graph
 from codee_main_context.context import (
-    DEFAULT_ISSUE_TYPES, HISTORY_DAYS_MAX, TasksProvider, credential_field)
+    DEFAULT_ISSUE_TYPES, HISTORY_DAYS_MAX, SettingsError, TasksProvider,
+    credential_field)
 from codee_plugin_abstract.plugin import (
     FieldOption, format_field_options, parse_field_options)
 
@@ -257,6 +260,10 @@ class PluginLogEntry(BaseModel):
     detail: str = ""
 
 
+# The reason tells what to correct. 4 seconds, the default, are too short for it.
+SIGN_IN_ERROR_MS = 15_000
+
+
 class PluginSection(BaseModel):
     """One installed plugin on the Plugins page."""
     name: str
@@ -273,6 +280,8 @@ class PluginSection(BaseModel):
     download_url: str = ""
     description: str = ""
     supports_sign_in: bool = False
+    # The plugin signs people in to Codee: see SIGNS_IN_USERS.
+    signs_in_users: bool = False
     signed_in_as: str = ""
     redirect_uri: str = ""
     triggers: str = ""
@@ -611,6 +620,11 @@ class AdminState(rx.State):
     plugin_log_entries: list[PluginLogEntry] = []
     plugin_log_loading: bool = False
     plugin_log_error: str = ""
+    # The question before a plugin that signs users in is turned off.
+    turn_off_open: bool = False
+    turn_off_name: str = ""
+    turn_off_label: str = ""
+    turn_off_address: str = ""
 
     agent_models: list[ModelOption] = []
     model_query: str = ""
@@ -960,6 +974,11 @@ class AdminState(rx.State):
     @rx.var
     def active_route(self) -> str:
         return self.router.url.path.rstrip("/") or "/"
+
+    @rx.var
+    def signed_in_user(self) -> str:
+        """The email for the sidebar, or "" while no plugin signs users in."""
+        return self.router.headers.raw_headers.get(OWN_USER_HEADER.decode(), "")
 
     def set_skill_query(self, value: str) -> None:
         self.skill_query = value
@@ -1678,6 +1697,8 @@ class AdminState(rx.State):
         self.workflow_model_query = ""
         try:
             SERVICE.save_workflow_model(self.workflow_agent, model_id.strip())
+        except SettingsError as error:
+            return rx.toast.error(str(error))
         except OSError as error:
             return rx.toast.error(f"Could not save the model: {error}")
         self._show_workflow_model()
@@ -1838,11 +1859,14 @@ class AdminState(rx.State):
         # The outcome a plugin's sign-in callback passed back in the URL.
         params = self.router.url.query_parameters
         outcome, message = params.get("sign_in", ""), params.get("message", "")
-        if outcome == "ok":
-            return rx.toast.success(message or "Signed in")
-        if outcome == "error":
-            return rx.toast.error(message or "Could not sign in")
-        return None
+        if outcome not in ("ok", "error"):
+            return None
+        toast = (rx.toast.success(message or "Signed in") if outcome == "ok"
+                 else rx.toast.error(message or "Could not sign in",
+                                     duration=SIGN_IN_ERROR_MS))
+        # Only once: after a reload, "is on" is possibly not true any more.
+        return [toast, rx.call_script(
+            "history.replaceState(history.state, '', location.pathname)")]
 
     def start_plugin_action(self, name: str, key: str) -> Any:
         self.plugin_action_running = f"{name}:{key}"
@@ -1895,7 +1919,9 @@ class AdminState(rx.State):
     def start_plugin_sign_in(self, name: str) -> Any:
         # Unsaved settings would be what the sign-in needs (tenant, client),
         # so they are saved first.
-        self.save_plugin_settings(name)
+        error = self._persist_plugin_settings(name)
+        if error:
+            return rx.toast.error(error)
         started, result = SERVICE.start_plugin_sign_in(name)
         if not started:
             return rx.toast.error(result)
@@ -1907,19 +1933,71 @@ class AdminState(rx.State):
         self.load_plugins_page()
         return rx.toast.success(message)
 
+    def _users_sign_in(self, name: str) -> PluginSection | None:
+        """The card ``name``, if its plugin signs people in to Codee."""
+        return next((section for section in self.plugin_sections
+                     if section.name == name and section.signs_in_users), None)
+
+    def _test_sign_in(self, section: PluginSection) -> Any:
+        """Go to the provider. Codee uses the card's values after the sign-in."""
+        try:
+            started, result = SERVICE.start_sign_in_test(
+                section.name, {item.key: item.value for item in section.fields},
+                self.router.url.origin)
+        except SettingsError as error:
+            started, result = False, str(error)
+        return (rx.redirect(result) if started
+                else rx.toast.error(result, duration=SIGN_IN_ERROR_MS))
+
+    def set_turn_off_open(self, opened: bool) -> None:
+        self.turn_off_open = opened
+
+    def turn_off_sign_in(self) -> Any:
+        self.turn_off_open = False
+        try:
+            SERVICE.turn_off_sign_in(self.turn_off_name)
+        except SettingsError as error:
+            return rx.toast.error(str(error))
+        self.load_plugins_page()
+        return rx.toast.success(f"{self.turn_off_label} is off")
+
     def set_plugin_enabled(self, name: str, enabled: bool) -> Any:
-        message = SERVICE.set_plugin_enabled(name, enabled)
+        section = self._users_sign_in(name)
+        if section and enabled:
+            return self._test_sign_in(section)
+        if section:
+            self.turn_off_name, self.turn_off_label = name, section.label
+            self.turn_off_address = SERVICE.admin_origin()
+            self.turn_off_open = True
+            return None
+        try:
+            message = SERVICE.set_plugin_enabled(name, enabled)
+        except SettingsError as error:
+            return rx.toast.error(str(error))
         self.load_plugins_page()
         # Its skills just came or went, and with them any conflicts.
         self.load_skill_conflicts()
         return rx.toast.success(message)
 
+    def _persist_plugin_settings(self, name: str) -> str:
+        """Write the settings of a card. Returns an error message, or '' when saved."""
+        try:
+            for section in self.plugin_sections:
+                if section.name == name:
+                    SERVICE.save_plugin_settings(
+                        name, {item.key: item.value for item in section.fields})
+        except SettingsError as error:
+            return str(error)
+        return ""
+
     def save_plugin_settings(self, name: str) -> Any:
-        for section in self.plugin_sections:
-            if section.name == name:
-                SERVICE.save_plugin_settings(
-                    name, {item.key: item.value for item in section.fields})
-        return rx.toast.success(f"Saved {name} settings")
+        section = self._users_sign_in(name)
+        # Ask the service: this page can be older than the last change.
+        if section and SERVICE.plugin_http_target(name):
+            return self._test_sign_in(section)
+        error = self._persist_plugin_settings(name)
+        return (rx.toast.error(error) if error
+                else rx.toast.success(f"Saved {name} settings"))
 
     def set_plugin_setting(self, plugin: str, key: str, value: str) -> None:
         self.plugin_sections = [
@@ -2485,18 +2563,21 @@ class AdminState(rx.State):
              for item in self.work_items])
         if error:
             return error
-        SERVICE.save_settings(
-            self.tasks_provider,
-            self.coding_agent,
-            parallel_agents,
-            self._credentials(),
-            work_items,
-            work_item_queries,
-            self._task_filter(),
-            self.claude_code_rotate_keys,
-            self.github_copilot_prompt_prefix,
-            history_days,
-        )
+        try:
+            SERVICE.save_settings(
+                self.tasks_provider,
+                self.coding_agent,
+                parallel_agents,
+                self._credentials(),
+                work_items,
+                work_item_queries,
+                self._task_filter(),
+                self.claude_code_rotate_keys,
+                self.github_copilot_prompt_prefix,
+                history_days,
+            )
+        except SettingsError as error:
+            return str(error)
         # Saving is what picks the first account when rotation has just been
         # switched on, so the badge has to be redrawn from what that decided.
         self.load_claude_code_accounts()
@@ -2684,6 +2765,34 @@ def nav_link(label: str, icon: str, href: str,
     )
 
 
+def user_block() -> rx.Component:
+    """Who is signed in, and "Sign out". Nothing while no plugin signs users in."""
+    return rx.cond(
+        AdminState.signed_in_user != "",
+        rx.hstack(
+            rx.icon("circle-user-round", size=17, color=SUBTLE_ICON,
+                    flex_shrink="0"),
+            rx.text(AdminState.signed_in_user, title=AdminState.signed_in_user,
+                    font_size="0.82rem", color=MUTED, overflow="hidden",
+                    text_overflow="ellipsis", white_space="nowrap",
+                    min_width="0", flex="1"),
+            rx.tooltip(
+                # Not a form: Reflex stops the normal submit of each form.
+                rx.icon_button(
+                    rx.icon("log-out", size=16),
+                    on_click=rx.call_script(
+                        f"fetch('{SIGN_OUT_PATH}', {{method: 'POST'}})"
+                        ".finally(() => location.assign('/'))"),
+                    variant="ghost", color=TEXT, margin="0",
+                    aria_label="Sign out"),
+                content="Sign out"),
+            spacing="2", align="center", width="100%",
+            # At the bottom of the window, also on a long page.
+            margin_top=rx.breakpoints(initial="0", lg="auto"),
+            position=rx.breakpoints(initial="static", lg="sticky"),
+            bottom="1.5rem", background=NAV_BACKGROUND))
+
+
 def footer_link(label: str, href: str) -> rx.Component:
     return rx.link(label, href=href, is_external=True, color=MUTED,
                    text_decoration="underline", text_underline_offset="2px",
@@ -2792,10 +2901,15 @@ def shell(content: rx.Component, full_height: bool = False) -> rx.Component:
                         gap="0.2rem",
                         width="100%",
                     ),
+                    user_block(),
                     spacing="6",
                     align="start",
                     width="100%",
                 ),
+                # The list gets the full height, so the user is at the bottom.
+                display="flex",
+                # A long email must not make the page wider.
+                min_width="0",
                 padding=rx.breakpoints(initial="1rem", lg="1.5rem"),
                 border_right=rx.breakpoints(initial="none", lg=BORDER),
                 border_bottom=rx.breakpoints(initial=BORDER, lg="none"),
@@ -5249,7 +5363,12 @@ def plugin_card(section: PluginSection) -> rx.Component:
             rx.spacer(),
             rx.cond(section.log_label != "",
                     rx.button(rx.icon("scroll-text", size=15),
-                              section.log_label, variant="soft",
+                              # Only the icon fits on a phone.
+                              rx.el.span(section.log_label,
+                                         display=rx.breakpoints(
+                                             initial="none", xs="inline")),
+                              aria_label=section.log_label,
+                              title=section.log_label, variant="soft",
                               color_scheme="gray", size="1",
                               margin_right="0.75rem",
                               on_click=AdminState.open_plugin_log(
@@ -5272,6 +5391,7 @@ def plugin_card(section: PluginSection) -> rx.Component:
             rx.switch(checked=section.enabled,
                       on_change=lambda value: AdminState.set_plugin_enabled(
                           section.name, value),
+                      id="switch-" + section.name,
                       aria_label="Turn the plugin on or off"),
             spacing="2", align="center", width="100%"),
         plugin_detail("Package", rx.cond(
@@ -5294,13 +5414,16 @@ def plugin_card(section: PluginSection) -> rx.Component:
                               spacing="2", align="center"),
                     cursor="pointer", class_name="markdown-panel-summary"),
                 rx.vstack(
-                    # Open while a plugin that signs in has nobody signed in, which is
-                    # when its setup steps are still ahead; collapsed after that.
+                    # Open while a plugin that signs in has nobody signed in, or one
+                    # that signs users in is off, which is when its setup steps are
+                    # still ahead; collapsed after that.
                     rx.cond(section.description != "",
                             markdown_panel("How to set it up", section.description,
                                            icon="book-open",
-                                           open_=section.supports_sign_in
-                                           & (section.signed_in_as == ""))),
+                                           open_=(section.supports_sign_in
+                                                  & (section.signed_in_as == ""))
+                                           | (section.signs_in_users
+                                              & ~section.enabled))),
                     rx.cond(section.supports_sign_in, plugin_sign_in(section)),
                     rx.cond(
                         section.fields.length() > 0,
@@ -5313,6 +5436,11 @@ def plugin_card(section: PluginSection) -> rx.Component:
                             rx.button(rx.icon("save", size=16), "Save settings",
                                       variant="outline",
                                       on_click=AdminState.save_plugin_settings(section.name)),
+                            rx.cond(section.signs_in_users & section.enabled,
+                                    rx.text("Codee tests the values with a sign-in "
+                                            "first. Then all other people must "
+                                            "sign in again.",
+                                            color=MUTED, font_size="0.82rem")),
                             spacing="3", align="start", width="100%",
                             padding_top="0.75rem", border_top=BORDER)),
                     # A plugin with actions but no settings still gets its buttons.
@@ -5379,6 +5507,30 @@ def plugin_log_dialog() -> rx.Component:
         on_open_change=AdminState.set_plugin_log_open)
 
 
+def turn_off_sign_in_dialog() -> rx.Component:
+    return rx.alert_dialog.root(
+        rx.alert_dialog.content(
+            rx.alert_dialog.title("Turn off ", AdminState.turn_off_label, "?"),
+            rx.alert_dialog.description(
+                "Codee will not ask anyone to sign in. Everyone who can reach ",
+                rx.text.strong(AdminState.turn_off_address),
+                " can open this Codee and run agents on its host."),
+            rx.hstack(
+                rx.alert_dialog.cancel(rx.button("Cancel", variant="soft",
+                                                 color_scheme="gray")),
+                rx.alert_dialog.action(rx.button(
+                    "Turn off", color_scheme="red",
+                    on_click=AdminState.turn_off_sign_in)),
+                spacing="3", justify="end", margin_top="1.25rem", width="100%"),
+            # Radix gives the focus back only to a trigger inside the dialog root.
+            on_close_auto_focus=rx.call_script(
+                "document.getElementById('switch-"
+                f"{AdminState.turn_off_name}')?.focus()"),
+            max_width="28rem", overflow_wrap="anywhere"),
+        open=AdminState.turn_off_open,
+        on_open_change=AdminState.set_turn_off_open)
+
+
 def plugins_page() -> rx.Component:
     return shell(rx.vstack(
         page_header("Plugins", ""),
@@ -5387,6 +5539,7 @@ def plugins_page() -> rx.Component:
                                             color_scheme="red", size="1",
                                             width="100%")),
         plugin_log_dialog(),
+        turn_off_sign_in_dialog(),
         rx.cond(AdminState.plugin_sections.length() > 0,
                 rx.vstack(rx.foreach(AdminState.plugin_sections, plugin_card),
                           spacing="4", width="100%"),
@@ -5733,10 +5886,12 @@ app = rx.App(
     ],
     head_components=[
         rx.el.link(rel="icon", type="image/svg+xml", href=FAVICON),
+        rx.el.script(PAGE_SCRIPT),
     ],
     # Serves the OAuth callback route on the same origin as the UI; Reflex
     # mounts itself underneath, so every other path still reaches the pages.
-    api_transformer=api_app,
+    # The last item gets the complete app, so SignInGate sees each request.
+    api_transformer=[api_app, SignInGate],
 )
 # By default, Reflex accepts a live connection from each web site.
 app.sio.eio.cors_allowed_origins = (

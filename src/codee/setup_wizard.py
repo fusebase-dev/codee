@@ -29,8 +29,11 @@ from urllib.parse import urlparse
 from codee_main_context.context import (
     CodingAgent,
     CredentialField,
+    SettingsError,
     TASKS_PROVIDER_FIELDS,
     TasksProvider,
+    data_dir,
+    read_settings,
 )
 
 from codee.coding_agents import CODING_AGENTS, installed_coding_agents
@@ -516,6 +519,13 @@ def run(destination: Path, port: int) -> int:
     # Imported here rather than at module scope: it pulls in the whole admin
     # stack, which the scaffolding half of `codee-agent init` has no use for.
     from codee.admin_service import AdminService
+
+    try:
+        read_settings(data_dir())
+    except SettingsError as error:
+        # Before the questions: a save would refuse the answers.
+        wrapped(str(error))
+        return 1
 
     service = AdminService()
     coding_agent = choose_coding_agent()

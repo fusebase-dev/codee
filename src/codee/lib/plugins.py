@@ -63,7 +63,10 @@ class LoadedPlugins:
 # still plugins (a card on the Plugins page, settings, on/off). An old copy
 # installed on its own (codee-teams, codee-voice before they moved here) is
 # left out.
-BUILT_IN_PLUGINS = ("teams", "files", "mcp", "voice", "knowledge")
+BUILT_IN_PLUGINS = ("microsoft", "teams", "files", "mcp", "voice", "knowledge")
+# The built-in plugin that signs users in. If it is on but did not load, Codee
+# cannot ask it for SIGNS_IN_USERS, so the name is here too.
+SIGN_IN_PLUGIN = "microsoft"
 
 
 def _built_in_sources() -> list[PluginSource]:
@@ -73,6 +76,10 @@ def _built_in_sources() -> list[PluginSource]:
         version = metadata.version("codee-agent")
     except metadata.PackageNotFoundError:
         version = ""
+
+    def microsoft():
+        from codee_microsoft.plugin import MicrosoftPlugin
+        return MicrosoftPlugin
 
     def teams():
         from codee_teams.plugin import TeamsPlugin
@@ -95,7 +102,7 @@ def _built_in_sources() -> list[PluginSource]:
         return KnowledgePlugin
 
     return [PluginSource(load, "codee-agent", version)
-            for load in (teams, files, mcp, voice, knowledge)]
+            for load in (microsoft, teams, files, mcp, voice, knowledge)]
 
 
 @lru_cache(maxsize=1)
@@ -195,6 +202,26 @@ def active_plugins(plugins: LoadedPlugins,
         triggers={kind: entry for kind, entry in plugins.triggers.items()
                   if entry[0].NAME not in off},
         errors=plugins.errors)
+
+
+class SignInNotLoadedError(Exception):
+    """The sign-in plugin is on, but it did not load. The text is for the user."""
+
+    def __init__(self) -> None:
+        super().__init__("Codee is closed, because its sign-in plugin did not "
+                         "load. The log on the Codee host has the reason.")
+
+
+def active_sign_in_plugin(plugins: LoadedPlugins,
+                          settings) -> AbstractCodeePlugin | None:
+    """The plugin that signs users in, or None if Codee asks for no sign-in."""
+    off = disabled_plugin_names(plugins, settings)
+    for plugin in active_plugins(plugins, off).plugins:
+        if plugin.SIGNS_IN_USERS:
+            return plugin
+    if SIGN_IN_PLUGIN in settings.enabled_plugins and SIGN_IN_PLUGIN not in off:
+        raise SignInNotLoadedError
+    return None
 
 
 def plugin_skill_sources(
