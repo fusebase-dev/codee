@@ -5,10 +5,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from codee.admin import (EFFORT_DEFAULT, SERVICE, AdminState, ModelOption,
                          PeepStep, _active_job, _context_summary, _highlight_parts,
-                         _run_preview, _run_record, running_panel)
+                         _run_preview, _run_record, app, running_panel)
 from codee.lib import runs_db
 from codee_main_context.context import CodeeMainContext
 
@@ -508,3 +510,24 @@ def test_a_new_search_is_in_the_address(search, address) -> None:
     with patch("codee.admin.rx.call_script") as call_script:
         AdminState.search_runs.fn(state, search)
     assert call_script.call_args.args[0].endswith(f", {address})")
+def test_only_own_pages_open_a_live_connection() -> None:
+    """Through the real app: a new Reflex version can ignore the setting."""
+    client = TestClient(app._api)
+
+    def connects(origin: str) -> bool:
+        try:
+            with client.websocket_connect(
+                    "/_event/?EIO=4&transport=websocket",
+                    headers={"Origin": origin,
+                             "Upgrade": "websocket"}) as connection:
+                return connection.receive_text().startswith("0{")
+        except WebSocketDisconnect:
+            return False
+
+    with patch.dict("os.environ",
+                    CODEE_ADMIN_BASE_URL="https://codee.example.com"):
+        assert connects("http://testserver")
+        assert connects("https://codee.example.com")
+        assert not connects("https://evil.example")
+        assert not connects("http://testserver:3000")
+        assert not connects("null")

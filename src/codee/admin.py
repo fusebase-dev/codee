@@ -13,6 +13,9 @@ from codee.admin_api import api_app
 from codee.admin_service import (
     AGENTS_FILE, TASKS_CHECKS, WORKFLOW_HIGHLIGHT_GROUPS, AdminService,
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
+from codee.chat_ui import CHAT_ROUTE, ChatState, chat_view, dashboard_chat
+from codee.lib.web_access import is_own_origin
+from codee.model_select import ModelOption, model_select
 from codee.task_history_ui import (
     TASK_HISTORY_ROUTE, TaskHistoryState, history_button, open_task_form,
     runs_url, task_history_view)
@@ -275,25 +278,6 @@ class PluginSection(BaseModel):
     triggers: str = ""
     skills: str = ""
     fields: list[PluginSettingField] = []
-
-
-class ModelOption(BaseModel):
-    """One entry in the skill editor's model picker: code plus friendly name.
-
-    ``efforts`` are the reasoning effort levels the model takes, empty when it
-    has none, and ``default_effort`` the one it runs at when the skill sets
-    none, empty when the agent doesn't say. ``effort_label`` names levels that
-    aren't a reasoning effort (Copilot Auto's tiers), empty otherwise.
-    ``context_tiers`` are ``[value, label]`` pairs for the context windows the
-    model offers, the default first, and empty when there is no choice.
-    """
-
-    id: str
-    name: str
-    efforts: list[str] = []
-    default_effort: str = ""
-    effort_label: str = ""
-    context_tiers: list[list[str]] = []
 
 
 class ConversationMessage(BaseModel):
@@ -2723,7 +2707,22 @@ def footer() -> rx.Component:
     )
 
 
-def shell(content: rx.Component) -> rx.Component:
+def shell(content: rx.Component, full_height: bool = False) -> rx.Component:
+    """The menu and the page next to it.
+
+    ``full_height`` is for a page that scrolls inside itself: it has the height
+    of the window and no footer.
+    """
+    if full_height:
+        # On a small screen the menu is the first row. In a very low window the
+        # page keeps a usable height, and the window scrolls.
+        size = {"height": "100dvh", "rows": rx.breakpoints(
+            initial="auto minmax(20rem, 1fr)", lg="minmax(20rem, 1fr)")}
+        body = [rx.box(content, flex="1", width="100%", min_height="0",
+                       display="flex")]
+    else:
+        size = {"min_height": "100vh"}
+        body = [rx.box(content, flex="1", width="100%"), footer()]
     return rx.box(
         rx.grid(
             rx.box(
@@ -2745,7 +2744,7 @@ def shell(content: rx.Component) -> rx.Component:
                             rx.tooltip(
                                 rx.link(
                                     rx.icon_button(
-                                        rx.icon("message-square", size=18),
+                                        rx.icon("square-terminal", size=18),
                                         variant="ghost",
                                         color=TEXT,
                                         # Ghost buttons carry negative margins
@@ -2774,6 +2773,7 @@ def shell(content: rx.Component) -> rx.Component:
                     ),
                     rx.flex(
                         nav_link("Dashboard", "layout-dashboard", "/"),
+                        nav_link("Chat", "message-square", CHAT_ROUTE),
                         nav_link("Skills", "blocks", "/skills", rx.cond(
                             AdminState.skill_conflict_count > 0,
                             rx.badge(AdminState.skill_conflict_count,
@@ -2802,13 +2802,13 @@ def shell(content: rx.Component) -> rx.Component:
                 background=NAV_BACKGROUND,
                 min_height=rx.breakpoints(initial="auto", lg="100vh"),
             ),
-            rx.box(rx.box(content, flex="1", width="100%"), footer(),
+            rx.box(*body,
                    padding=rx.breakpoints(
                        initial="1.25rem", md="2rem", xl="3rem"),
                    display="flex", flex_direction="column", gap="3rem",
                    min_width="0", max_width="1440px", width="100%"),
             columns=rx.breakpoints(initial="1fr", lg="230px minmax(0, 1fr)"),
-            min_height="100vh",
+            **size,
         ),
         background=PAGE_BACKGROUND,
         color=TEXT,
@@ -2828,6 +2828,7 @@ def shell(content: rx.Component) -> rx.Component:
             "--codee-active": rx.color_mode_cond("#e0eafb", "#272824"),
             "--codee-grid": rx.color_mode_cond("#e2e7f1", "#262724"),
             "--codee-subtle-icon": rx.color_mode_cond("#8e99b0", "#6c6e67"),
+            "--codee-error": rx.color_mode_cond("#b42318", "#ff9592"),
             "--codee-warning-background": rx.color_mode_cond("#fff5ed", "#33200f"),
             "--codee-warning-border": rx.color_mode_cond("#e26128", "#f5854a"),
             # Yellow marks the statuses waiting on a person rather than on
@@ -3424,8 +3425,9 @@ def dashboard_page() -> rx.Component:
     return shell(rx.vstack(
         page_header(
             "Dashboard", "Run activity and live agent sessions."),
-        # First, because it is the only part of this page that answers "what is
-        # happening right now"; the counts and the chart are history.
+        dashboard_chat(),
+        # Before the rest, because it is the only part of this page that answers
+        # "what is happening right now"; the counts and the chart are history.
         running_panel(),
         rx.cond(AdminState.claude_code_rotate_keys,
                 claude_accounts_panel(), rx.fragment()),
@@ -3455,6 +3457,10 @@ def dashboard_page() -> rx.Component:
             padding="1.25rem", background=SURFACE, border=BORDER, width="100%"),
         spacing="5", align="start", width="100%",
     ))
+
+
+def chat_page() -> rx.Component:
+    return shell(chat_view(), full_height=True)
 
 
 def skill_card(skill: SkillSummary) -> rx.Component:
@@ -3550,90 +3556,6 @@ def field(label: str, control: rx.Component, hint: rx.Component | None = None) -
     if hint is not None:
         children.append(hint)
     return rx.vstack(*children, spacing="2", align="start", width="100%")
-
-
-def model_menu_item(button: rx.Component) -> rx.Component:
-    """Make a picker row dismiss the popover while staying clickable end to end.
-
-    ``rx.popover.close`` wraps any child carrying an ``on_click`` in a Flex of
-    its own, and that wrapper hugs its content — so a full-width button inside
-    it is still only clickable across the text. The width has to be restated at
-    every level to give the row a full-width hit area.
-    """
-    return rx.popover.close(rx.flex(button, width="100%"), width="100%")
-
-
-def _model_option_row(option: ModelOption, choose_model: Any) -> rx.Component:
-    """One row of the model picker: friendly name left, model code right."""
-    return model_menu_item(
-        rx.button(
-            # No spacer between the two: pinning the code to the right edge ran
-            # it under the scroll bar.
-            rx.hstack(rx.text(option.name, font_size="0.85rem"),
-                      rx.code(option.id, font_size="0.72rem",
-                              color_scheme="gray"),
-                      align="center", spacing="2", width="100%"),
-            variant="ghost", color_scheme="gray", width="100%",
-            justify_content="start", padding="0.45rem 0.6rem",
-            on_click=choose_model(option.id)))
-
-
-def model_select(*, label: Any, query: Any, set_query: Any, custom_query: Any,
-                 choose: Any, options: Any, loading: Any,
-                 default_label: str = "Agent default",
-                 width: str = "100%") -> rx.Component:
-    """Searchable model select that also accepts a model code typed by hand.
-
-    The agent's own catalog is only a convenience: anything typed here is used
-    verbatim, so a model the agent gained after the list was built still works.
-    """
-    return rx.popover.root(
-        rx.popover.trigger(
-            rx.button(
-                rx.hstack(rx.text(label), rx.spacer(),
-                          rx.icon("chevrons-up-down", size=14),
-                          align="center", width="100%"),
-                variant="surface", color_scheme="gray", width=width,
-                type="button")),
-        rx.popover.content(
-            rx.vstack(
-                rx.input(placeholder="Search models, or type a model code",
-                         value=query, on_change=set_query,
-                         auto_focus=True, width="100%"),
-                rx.cond(
-                    custom_query != "",
-                    model_menu_item(
-                        rx.button(
-                            rx.hstack(rx.icon("plus", size=14),
-                                      rx.text("Use "), rx.code(custom_query),
-                                      align="center", spacing="2"),
-                            variant="soft", width="100%",
-                            justify_content="start",
-                            padding="0.45rem 0.6rem",
-                            on_click=choose(custom_query)))),
-                rx.scroll_area(
-                    rx.vstack(
-                        model_menu_item(
-                            rx.button(
-                                default_label, variant="ghost",
-                                color_scheme="gray", width="100%",
-                                justify_content="start",
-                                padding="0.45rem 0.6rem",
-                                on_click=choose(""))),
-                        rx.foreach(
-                            options,
-                            lambda option: _model_option_row(option, choose)),
-                        rx.cond(
-                            loading,
-                            rx.text("Loading models from the coding agent…",
-                                    color=MUTED, font_size="0.8rem",
-                                    padding="0.5rem")),
-                        spacing="1", width="100%"),
-                    type="auto", scrollbars="vertical",
-                    max_height="15rem", width="100%"),
-                spacing="2", width="100%"),
-            width="24rem", max_width="calc(100vw - 3rem)"),
-    )
 
 
 def agent_picker() -> rx.Component:
@@ -5816,9 +5738,14 @@ app = rx.App(
     # mounts itself underneath, so every other path still reaches the pages.
     api_transformer=api_app,
 )
+# By default, Reflex accepts a live connection from each web site.
+app.sio.eio.cors_allowed_origins = (
+    lambda origin, environ: is_own_origin(origin, environ.get("HTTP_HOST", "")))
 app.add_page(dashboard_page, route="/", title="Dashboard | Codee",
-             on_load=[AdminState.load_dashboard_page,
+             on_load=[AdminState.load_dashboard_page, ChatState.follow,
                       AdminState.load_skill_conflicts])
+app.add_page(chat_page, route=CHAT_ROUTE, title="Chat | Codee",
+             on_load=[ChatState.follow, AdminState.load_skill_conflicts])
 app.add_page(skills_page, route="/skills", title="Skills | Codee",
              on_load=[AdminState.load_skills, AdminState.load_agent_models])
 app.add_page(plugins_page, route="/plugins", title="Plugins | Codee",

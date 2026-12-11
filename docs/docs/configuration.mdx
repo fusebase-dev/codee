@@ -69,6 +69,33 @@ With this on, the Dashboard grows a **Claude accounts** panel: one row per conne
 account, with a meter for the session window and one for the week, and the account
 currently doing the work lit up.
 
+## Address of the Codee UI
+
+The Codee UI accepts browser connections only from its own address. Thus a different web site that
+you open cannot control your Codee. On `localhost` or on a network address of the machine, you do
+not have to set anything.
+
+### Public address
+
+If the Codee UI is behind a proxy with its own domain, set `CODEE_ADMIN_BASE_URL` to the address
+that people open, and restart Codee:
+
+```bash
+CODEE_ADMIN_BASE_URL=https://codee.example.com uv run codee-start
+```
+
+Without it, the page can open but not connect. It then shows **Cannot connect to server** and no
+data, and the Codee log can have the line `https://codee.example.com is not an accepted origin.`
+
+### Sign-in proxy
+
+The Codee UI has no sign-in of its own. If other people can reach it, put a proxy with a sign-in
+in front of it. The [chat](./chat) takes the user from the header `X-Forwarded-Email` that this
+proxy sets, and uses it to know whose chat it is. Without the header, all people are the same user.
+
+The proxy must replace an `X-Forwarded-Email` header that comes from the browser, and people must
+not be able to reach Codee without the proxy. If not, a person can use the email of someone else.
+
 ## Tasks provider configuration
 
 Jira and Azure Dev Ops currently supported. Choose one of them.

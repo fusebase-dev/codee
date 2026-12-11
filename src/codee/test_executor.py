@@ -273,6 +273,19 @@ class SkillPromptTest(unittest.TestCase):
             "instructions exactly. STORY_ID = 90939",
         )
 
+    def test_codex_gets_told_to_read_the_skill_file(self) -> None:
+        agent = CodexAgent(Settings(), Path("/repo"))
+        read = ("Read .claude/skills/story-code-reviewer/SKILL.md and follow "
+                "its instructions exactly.")
+
+        for arguments, wanted in (
+                ((), read),
+                (("90939", "STORY_ID"), f"{read} STORY_ID = 90939"),
+                (("90939",), f"{read} ARGUMENT = 90939")):
+            self.assertEqual(
+                agent.skill_prompt("story-code-reviewer", self.SKILL,
+                                   *arguments), wanted)
+
 
 class RunAgentSelectionTest(unittest.TestCase):
     """The agent a run lands on is the one the triggering skill asked for."""

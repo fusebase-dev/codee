@@ -14,7 +14,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
-from codee.lib import agent_requests, runs_db
+from codee.lib import agent_requests, attachments, runs_db
 from codee.lib.runtime_control import set_paused
 from codee_database.database import get_db_connection
 from codee_main_context.context import CodeeMainContext
@@ -231,7 +231,7 @@ class VoiceTest(Case):
                               data={"text": "x", "link": LINK},
                               files=[("files", ("a.png", png, "image/png"))] * 6)
         self.assertEqual(many.status_code, 400)
-        with mock.patch.object(api, "MAX_FILE", 100):
+        with mock.patch.object(attachments, "MAX_FILE", 100):
             big = self.http.post("/voice/api/messages", headers=ANN,
                                  data={"text": "x", "link": LINK},
                                  files=[("files", ("a.png", png, "image/png"))])

@@ -481,6 +481,16 @@ class GitHubCopilotPeepTest(unittest.TestCase):
 
         self.assertEqual([step.text for step in steps], ["Step 3", "Step 4"])
 
+    def test_has_a_session_when_it_has_an_events_log(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            self._write_events(home, {"type": "session.start", "data": {}})
+            with patch.dict(os.environ, {"COPILOT_HOME": home}):
+                self.assertTrue(
+                    GitHubCopilotAgent.has_session(SESSION, Path("/repo")))
+                for wrong in ("", "other", f"../session-state/{SESSION}"):
+                    self.assertFalse(GitHubCopilotAgent.has_session(
+                        wrong, Path("/repo")), wrong)
+
     def test_a_session_not_started_yet_has_no_steps(self) -> None:
         with tempfile.TemporaryDirectory() as home:
             with patch.dict(os.environ, {"COPILOT_HOME": home}):

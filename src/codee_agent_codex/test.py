@@ -383,6 +383,18 @@ class CodexPeepTest(unittest.TestCase):
              ("text", "Found it.")])
         self.assertEqual(steps[0].timestamp, "2026-10-01T10:00:00Z")
 
+    def test_has_a_session_when_the_thread_has_a_rollout(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            day = Path(temporary_directory) / "sessions" / "2026" / "10" / "01"
+            day.mkdir(parents=True)
+            (day / f"rollout-2026-10-01T10-00-00-{self.THREAD}.jsonl").touch()
+            with patch.dict(os.environ, {"CODEX_HOME": temporary_directory}):
+                self.assertTrue(
+                    CodexAgent.has_session(self.THREAD, Path("/repo")))
+                for wrong in ("", "other", "*", f"../01/{self.THREAD}"):
+                    self.assertFalse(
+                        CodexAgent.has_session(wrong, Path("/repo")), wrong)
+
     def test_a_thread_not_reported_yet_has_no_steps(self) -> None:
         # Until Codex names its thread, the job row holds Codee's session id.
         with tempfile.TemporaryDirectory() as temporary_directory:

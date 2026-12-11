@@ -10,7 +10,8 @@ from pathlib import Path
 
 from codee_agent_abstract import acp
 from codee_agent_abstract.provider import (
-    AbstractCodingAgent, AgentModel, AgentResponse, ContextUsage, PeepEntry)
+    AbstractCodingAgent, AgentModel, AgentResponse, ContextUsage, PeepEntry,
+    skill_file_prompt)
 from codee_agent_abstract.transcript import (
     clip, scan_jsonl, tail_jsonl, token_count, tool_summary)
 from codee_main_context.context import Settings
@@ -65,10 +66,6 @@ DEFAULT_MAX_AI_CREDITS = 1000
 # than a misconfigured cap, so a smaller override is raised to it instead.
 MIN_AI_CREDITS = 30
 
-# What to call the value an issue trigger passes when the skill's frontmatter
-# carries no ``argument-hint`` to name it.
-DEFAULT_ARGUMENT_NAME = "ARGUMENT"
-
 
 def _max_ai_credits() -> str:
     """The per-run credit cap, read fresh so a changed env applies to the next run."""
@@ -114,11 +111,7 @@ class GitHubCopilotAgent(AbstractCodingAgent):
         it to follow what's inside is the only way in. The path is relative to
         the working directory the run gets, which is where the CLI starts.
         """
-        prompt = (f"Read {_relative(path, self._cwd)} and follow its "
-                  "instructions exactly.")
-        if argument:
-            prompt += f" {argument_name or DEFAULT_ARGUMENT_NAME} = {argument}"
-        return prompt
+        return skill_file_prompt(path, self._cwd, argument, argument_name)
 
     @classmethod
     def list_models(cls) -> list[AgentModel]:
@@ -144,6 +137,10 @@ class GitHubCopilotAgent(AbstractCodingAgent):
                                 model.default_effort,
                                 context_tiers=windows.get(model.id, ()))
                 for model in models]
+
+    @classmethod
+    def has_session(cls, session_id: str, cwd: Path) -> bool:
+        return _events_file(session_id) is not None
 
     @classmethod
     def peep(cls, session_id: str, cwd: Path,
@@ -417,14 +414,6 @@ def _events_entries(record: dict) -> list[PeepEntry]:
             str(data.get("toolName") or "tool"), data.get("arguments")),
             timestamp)]
     return []
-
-
-def _relative(path: Path, cwd: Path) -> str:
-    """``path`` as the CLI will see it from ``cwd``, or absolute if it's outside."""
-    try:
-        return str(path.relative_to(cwd))
-    except ValueError:
-        return str(path)
 
 
 def _parse_events(stdout: str) -> tuple[str, dict | None, list[str]]:

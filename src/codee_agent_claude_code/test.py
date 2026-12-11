@@ -780,6 +780,20 @@ class ClaudeCodePeepTest(unittest.TestCase):
         self.assertEqual([step.text for step in steps],
                          [f"step {n}" for n in range(5, 15)])
 
+    def test_leaves_out_the_note_after_a_stop(self) -> None:
+        lines = [self._assistant({"type": "text", "text": text})
+                 for text in ("No response requested.", "API Error: 529")]
+        for line in lines:
+            line["message"]["model"] = "<synthetic>"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = Path(temporary_directory)
+            self._write(config, "-srv-codee-my-repo", lines)
+            with patch.dict(os.environ,
+                            {credentials.CONFIG_DIR_ENV: str(config)}):
+                steps = ClaudeCodeAgent.peep(SESSION, self.CWD)
+
+        self.assertEqual([step.text for step in steps], ["API Error: 529"])
+
     def test_finds_the_session_filed_under_another_folder(self) -> None:
         # A long or symlinked cwd is filed under a name Codee can't predict.
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -792,6 +806,26 @@ class ClaudeCodePeepTest(unittest.TestCase):
                 steps = ClaudeCodeAgent.peep(SESSION, self.CWD)
 
         self.assertEqual([step.text for step in steps], ["Hello"])
+
+    def test_has_a_session_once_it_holds_a_message(self) -> None:
+        # What the CLI writes before the message, which it can't resume from.
+        # The queued prompt shows that text in a message doesn't count.
+        start = [{"type": "session-owner"},
+                 {"type": "queue-operation", "content": '{"type": "user"}'}]
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = Path(temporary_directory)
+            with patch.dict(os.environ,
+                            {credentials.CONFIG_DIR_ENV: str(config)}):
+                self.assertFalse(ClaudeCodeAgent.has_session(SESSION, self.CWD))
+                self._write(config, "-srv-codee-my-repo", start)
+                self.assertFalse(ClaudeCodeAgent.has_session(SESSION, self.CWD))
+                path = config / "projects/-srv-codee-my-repo" / f"{SESSION}.jsonl"
+                with path.open("a", encoding="utf-8") as transcript:
+                    transcript.write('{"type":"user","message":{}}\n')
+                self.assertTrue(ClaudeCodeAgent.has_session(SESSION, self.CWD))
+                for wrong in ("", "other", f"../-srv-codee-my-repo/{SESSION}"):
+                    self.assertFalse(
+                        ClaudeCodeAgent.has_session(wrong, self.CWD), wrong)
 
     def test_a_session_not_written_yet_has_no_steps(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -863,3 +897,31 @@ class ClaudeCodeContextUsageTest(unittest.TestCase):
                             {credentials.CONFIG_DIR_ENV: temporary_directory}):
                 self.assertIsNone(
                     ClaudeCodeAgent.context_usage(SESSION, self.CWD))
+
+
+class ClaudeCodeDefaultModelTest(unittest.TestCase):
+    def test_the_settings_nearest_to_the_project_win(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cwd, home = Path(directory, "project"), Path(directory, "home")
+            (cwd / ".claude").mkdir(parents=True)
+            home.mkdir()
+            with patch.dict(os.environ, {
+                    credentials.CONFIG_DIR_ENV: str(home),
+                    "ANTHROPIC_MODEL": ""}):
+                def default() -> str:
+                    return ClaudeCodeAgent.default_model(cwd)
+
+                self.assertEqual(default(), "default")
+                (home / "settings.json").write_text('{"model": "opus"}')
+                self.assertEqual(default(), "opus")
+                project = cwd / ".claude" / "settings.json"
+                for broken in ("{", "[]", '{"env": {}}'):
+                    project.write_text(broken)
+                    self.assertEqual(default(), "opus", broken)
+                project.write_text('{"model": "sonnet"}')
+                self.assertEqual(default(), "sonnet")
+                (cwd / ".claude" / "settings.local.json").write_text(
+                    '{"model": "haiku"}')
+                self.assertEqual(default(), "haiku")
+                os.environ["ANTHROPIC_MODEL"] = "opus"
+                self.assertEqual(default(), "")
