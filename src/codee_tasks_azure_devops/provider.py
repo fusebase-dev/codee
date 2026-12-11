@@ -1,10 +1,12 @@
 """Read-only Azure DevOps tasks provider, authenticated through Entra ID.
 
 Every call here is a read: a WIQL query for the ids of the Codee work items in
-the states the skills trigger on, then a batch fetch of those work items. The WIQL endpoint is a POST,
+the states the skills trigger on, then a batch fetch of those work items. The
+history of a work item also reads its updates and comments. The WIQL endpoint is a POST,
 but it is a query — nothing in this module creates or modifies a work item.
 """
 from collections.abc import Iterable
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import requests
@@ -13,6 +15,9 @@ from codee_main_context.context import (
     WorkItemMapping, codee_work_items, data_dir, task_filter,
     work_item_mappings)
 from codee_main_context.logging import get_logger
+from codee_tasks_abstract.comment_html import convert_comment
+from codee_tasks_abstract.history import (
+    ChangedTask, TaskComment, TaskHistory, TaskMove)
 from codee_tasks_abstract.provider import (
     AbstractTasksProvider, McpServer, Task, TasksProviderError,
     merge_work_item_tasks)
@@ -65,6 +70,27 @@ _MAX_TYPE_PROJECTS = 25
 # Hard limit of the workitemsbatch endpoint.
 _BATCH_LIMIT = 200
 
+_HISTORY_FIELDS = [
+    "System.Title",
+    "System.State",
+    "System.WorkItemType",
+    "System.Parent",
+    "System.TeamProject",
+    "System.CreatedDate",
+    "System.CreatedBy",
+    "System.ChangedDate",
+]
+
+# The comments have no released API version yet.
+_COMMENTS_API_VERSION = "7.1-preview.4"
+
+# How many ids one history query asks for. Azure DevOps cuts a longer result
+# after 20,000 ids without an error.
+_QUERY_PAGE = 10_000
+
+# How many updates or comments one request asks for.
+_HISTORY_PAGE = 200
+
 _TIMEOUT = 30
 
 
@@ -96,6 +122,15 @@ def _describe_error(exc: requests.RequestException) -> str:
         detail = response.text.strip()
     return f"Azure DevOps returned HTTP {response.status_code}" + (
         f": {detail[:300]}" if detail else "")
+
+
+def _utc(value: str) -> str:
+    """A time of Azure DevOps as ISO 8601 in UTC."""
+    return datetime.fromisoformat(value).astimezone(timezone.utc).isoformat()
+
+
+def _name(identity: dict | None) -> str:
+    return (identity or {}).get("displayName") or "Unknown"
 
 
 class AzureDevOpsTasksProvider(AbstractTasksProvider):
@@ -552,6 +587,166 @@ class AzureDevOpsTasksProvider(AbstractTasksProvider):
             # looks one level up, and chasing the chain would cost a call per level.
             parent=self._to_task(parent, {}) if parent else None,
         )
+
+    def changed_tasks(self, since: str) -> list[ChangedTask]:
+        """Work items of the organization that changed after this time.
+
+        Two more minutes cover a small difference between the clocks.
+        """
+        start = (datetime.fromisoformat(since).astimezone(timezone.utc)
+                 - timedelta(minutes=2))
+        items = self._find_items(
+            f"[System.ChangedDate] >= '{start:%Y-%m-%dT%H:%M:%SZ}'",
+            ["System.Parent", "System.ChangedDate"])
+        return [ChangedTask(
+            key=str(item["id"]),
+            parent_key=str(item["fields"].get("System.Parent") or ""),
+            updated=_utc(item["fields"]["System.ChangedDate"]))
+            for item in items]
+
+    def read_history(self, key: str, saved: dict[str, str],
+                     ) -> tuple[list[str], list[TaskHistory]]:
+        """The work item with its child items. Only changed ones are read in full."""
+        if not (key.isascii() and key.isdigit()):
+            # The key of another provider. WIQL refuses it as an id.
+            return [], []
+        family = self._find_items(
+            f"[System.Id] = {key} OR [System.Parent] = {key}", _HISTORY_FIELDS)
+        keys = [str(item["id"]) for item in family]
+        if key not in keys:
+            return [], []
+        changed = [item for item in family if saved.get(str(item["id"]))
+                   != _utc(item["fields"]["System.ChangedDate"])]
+        titles = {item["id"]: item["fields"]["System.Title"] for item in family}
+        # Only the parent of the work item itself is not in the family.
+        parents = {item["fields"].get("System.Parent") for item in changed}
+        for parent in self._read_items(
+                sorted(parents - titles.keys() - {None}), ["System.Title"]):
+            titles[parent["id"]] = parent["fields"]["System.Title"]
+        return keys, [self._to_history(item, titles) for item in changed]
+
+    def _to_history(self, item: dict, titles: dict[int, str]) -> TaskHistory:
+        """One work item with its moves and comments.
+
+        ``is_codee`` stays empty: the agent can use the account of a person.
+        """
+        fields = item["fields"]
+        parent_id = fields.get("System.Parent")
+        status = fields["System.State"]
+        # The update that created the work item has no old state.
+        changes = [update for update in self._read_updates(item["id"])
+                   if update.get("fields", {}).get(
+                       "System.State", {}).get("oldValue")]
+        first_status = (changes[0]["fields"]["System.State"]["oldValue"]
+                        if changes else status)
+        moves = [TaskMove(_utc(fields["System.CreatedDate"]), first_status,
+                          _name(fields.get("System.CreatedBy")), None)]
+        # Not ``revisedDate``: this is when the next update came.
+        moves += [TaskMove(
+            _utc(update["fields"]["System.ChangedDate"]["newValue"]),
+            update["fields"]["System.State"]["newValue"],
+            _name(update.get("revisedBy")), None) for update in changes]
+        return TaskHistory(
+            key=str(item["id"]),
+            parent_key=str(parent_id or ""),
+            parent_title=titles.get(parent_id, ""),
+            title=fields["System.Title"],
+            type=fields["System.WorkItemType"],
+            status=status,
+            updated=_utc(fields["System.ChangedDate"]),
+            moves=moves,
+            comments=self._read_comments(
+                item["id"], fields["System.TeamProject"]))
+
+    def _read_updates(self, item_id: int) -> list[dict]:
+        """Every update of a work item, oldest first.
+
+        The largest page that Azure DevOps gives is not documented, so only an
+        empty page is the end.
+        """
+        updates: list[dict] = []
+        while True:
+            page = self._request(
+                "GET", f"_apis/wit/workItems/{item_id}/updates",
+                {"$top": _HISTORY_PAGE, "$skip": len(updates)})["value"]
+            if not page:
+                return updates
+            updates += page
+
+    def _read_comments(self, item_id: int, project: str) -> list[TaskComment]:
+        """Every comment of a work item, oldest first."""
+        params = {"api-version": _COMMENTS_API_VERSION,
+                  "$expand": "renderedText", "$top": _HISTORY_PAGE}
+        comments: list[TaskComment] = []
+        while True:
+            data = self._request(
+                "GET", f"{quote(project, safe='')}/_apis/wit/workItems/"
+                       f"{item_id}/comments", params)
+            for comment in data["comments"]:
+                summary, body = convert_comment(
+                    comment.get("renderedText") or comment.get("text") or "")
+                comments.append(TaskComment(
+                    # The documentation has both names for the id.
+                    id=str(comment.get("id") or comment["commentId"]),
+                    at=_utc(comment["createdDate"]),
+                    author=_name(comment.get("createdBy")), is_codee=None,
+                    summary=summary, body=body))
+            if not data.get("continuationToken"):
+                return sorted(comments, key=lambda comment: comment.at)
+            params["continuationToken"] = data["continuationToken"]
+
+    def _find_items(self, condition: str, fields: list[str]) -> list[dict]:
+        """Every work item that a WIQL condition finds, with these fields."""
+        ids: list[int] = []
+        while True:
+            last_id = ids[-1] if ids else 0
+            found = self._request(
+                "POST", "_apis/wit/wiql",
+                {"$top": _QUERY_PAGE, "timePrecision": "true"},
+                {"query": "SELECT [System.Id] FROM WorkItems"
+                          f" WHERE [System.Id] > {last_id} AND ({condition})"
+                          " ORDER BY [System.Id] ASC"})["workItems"]
+            ids += [item["id"] for item in found]
+            if len(found) < _QUERY_PAGE:
+                return self._read_items(ids, fields)
+
+    def _read_items(self, ids: list[int], fields: list[str]) -> list[dict]:
+        """These fields of the work items, without the ones that cannot be read."""
+        items: list[dict] = []
+        for start in range(0, len(ids), _BATCH_LIMIT):
+            data = self._request("POST", "_apis/wit/workitemsbatch", {}, {
+                "ids": ids[start:start + _BATCH_LIMIT], "fields": fields,
+                "errorPolicy": "Omit"})
+            # A work item that was left out is an empty entry.
+            items += [item for item in data["value"] if item]
+        return items
+
+    def _request(self, method: str, path: str, params: dict,
+                 json: dict | None = None) -> dict:
+        """One request for the history. Each failure is a ``TasksProviderError``.
+
+        The token is asked for each time: many requests can take longer than
+        the token is valid.
+        """
+        try:
+            token = self._auth.access_token()
+        except AzureDevOpsAuthError as exc:
+            raise TasksProviderError(
+                f"Azure DevOps sign-in failed: {exc}") from exc
+        try:
+            response = requests.request(
+                method, f"{self._config.organization_url}/{path}",
+                params={"api-version": API_VERSION, **params}, json=json,
+                headers=self._headers(token), timeout=_TIMEOUT)
+            response.raise_for_status()
+            return response.json()
+        except requests.JSONDecodeError as exc:
+            # The answer to a token that is not valid can be a sign-in page.
+            raise TasksProviderError(
+                "Azure DevOps returned something that is not JSON: "
+                f"{exc}") from exc
+        except requests.RequestException as exc:
+            raise TasksProviderError(_describe_error(exc)) from exc
 
 
 def _unique_ids(id_lists: Iterable[list[int]]) -> list[int]:

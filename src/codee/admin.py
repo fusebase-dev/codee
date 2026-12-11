@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import reflex as rx
@@ -17,9 +18,13 @@ from codee.admin_service import (
 from codee.chat_ui import CHAT_ROUTE, ChatState, chat_view, dashboard_chat
 from codee.lib.web_access import is_own_origin
 from codee.model_select import ModelOption, model_select
+from codee.task_history_ui import (
+    TASK_HISTORY_ROUTE, TaskHistoryState, history_button, open_task_form,
+    runs_url, task_history_view)
 from codee.workflow_graph import workflow_graph
 from codee_main_context.context import (
-    DEFAULT_ISSUE_TYPES, SettingsError, TasksProvider, credential_field)
+    DEFAULT_ISSUE_TYPES, HISTORY_DAYS_MAX, SettingsError, TasksProvider,
+    credential_field)
 from codee_plugin_abstract.plugin import (
     FieldOption, format_field_options, parse_field_options)
 
@@ -113,6 +118,7 @@ def _run_record(run: dict[str, Any], query: str) -> "RunRecord":
         task_url=url,
         preview_prefix=preview.rstrip()[:-len(key)] if linked else preview,
         preview_task_url=url if linked else "",
+        history_key=key if run["trigger_type"] == "issue" else "",
         preview_parts=_highlight_parts(preview, query),
         message_parts=_highlight_parts(message, query),
         user_message_parts=_highlight_parts(
@@ -346,6 +352,8 @@ class ActiveJob(BaseModel):
     # provider shows it. Both empty unless the provider can address it.
     task_key: str = ""
     task_url: str = ""
+    # The task whose history has this run, also if the provider has no link.
+    history_key: str = ""
     # Who is doing the work: the coding agent's display name, and the model the
     # triggering skill asked for. ``model`` is empty when the skill named none,
     # which the row reads as the agent running on its own default.
@@ -404,6 +412,7 @@ def _active_job(job: dict[str, Any]) -> ActiveJob:
         prompt_prefix=message.rstrip()[:-len(key)] if linked else message,
         task_key=key if linked else "",
         task_url=url if linked else "",
+        history_key=job.get("history_key") or "",
         elapsed_label=job["elapsed_label"],
         viewer_url=(SERVICE.session_viewer.format(session_id=job["session_id"])
                     if SERVICE.session_viewer and job.get("session_id") else ""),
@@ -542,6 +551,8 @@ class RunRecord(BaseModel):
     # link that key in place. ``preview_task_url`` is empty when it can't.
     preview_prefix: str = ""
     preview_task_url: str = ""
+    # The task whose history has this run, empty for a chat, a cron job etc.
+    history_key: str = ""
     preview_parts: list[RunTextPart] = []
     message_parts: list[RunTextPart] = []
     user_message_parts: list[RunTextPart] = []
@@ -712,6 +723,9 @@ class AdminState(rx.State):
     coding_agent: str = "claude_code"
     github_copilot_prompt_prefix: str = ""
     max_parallel_agents: str = "3"
+    history_days: str = "365"
+    # The question before a shorter period deletes something, empty if closed.
+    history_question: str = ""
     agent_test_open: bool = False
     agent_test_input: str = ""
     agent_test_session_id: str = ""
@@ -1415,6 +1429,13 @@ class AdminState(rx.State):
         self.run_detail = RunRecord(**run)
         self.run_detail_open = True
 
+    def open_run(self, run_id: int) -> Any:
+        run = SERVICE.run(run_id)
+        if run is None:
+            return rx.toast.error("This run does not exist any more.")
+        self.run_detail = _run_record(run, "")
+        self.run_detail_open = True
+
     def set_run_detail_open(self, is_open: bool) -> None:
         self.run_detail_open = is_open
 
@@ -1601,10 +1622,15 @@ class AdminState(rx.State):
         self.runs_loading = False
         self.runs = self._fetch_runs_page(0)
 
-    def search_runs(self, value: str) -> None:
+    def search_runs(self, value: str) -> Any:
         self.runs_query = value
         self.runs_loading = False
         self.runs = self._fetch_runs_page(0)
+        # Keep the address the same as the search, for Back and for a reload.
+        # The user can be on a different page already.
+        return rx.call_script(
+            "if (location.pathname.startsWith('/runs'))"
+            f" history.replaceState(history.state, '', '{runs_url(value)}')")
 
     def load_more_runs(self) -> None:
         if self.runs_loading or not self.runs_has_more:
@@ -1621,6 +1647,9 @@ class AdminState(rx.State):
         async with self:
             self.runs_watch += 1
             watch = self.runs_watch
+            # A link can open the page with a search.
+            self.runs_query = self.router.url.query_parameters.get(
+                "search", self.runs_query)
         while True:
             async with self:
                 if self.runs_watch != watch or self.active_route != "/runs":
@@ -1799,6 +1828,7 @@ class AdminState(rx.State):
         self.coding_agent = settings.coding_agent.value
         self.github_copilot_prompt_prefix = settings.github_copilot_prompt_prefix
         self.max_parallel_agents = str(settings.max_parallel_agents)
+        self.history_days = str(settings.history_days)
         self.claude_code_rotate_keys = settings.claude_code_rotate_keys
         self._cancel_claude_code_sign_in()
         self.load_claude_code_accounts()
@@ -2193,6 +2223,13 @@ class AdminState(rx.State):
     def set_max_parallel_agents(self, value: str) -> None:
         self.max_parallel_agents = value
 
+    def set_history_days(self, value: str) -> None:
+        self.history_days = value
+
+    def set_history_question_open(self, open_: bool) -> None:
+        if not open_:
+            self.history_question = ""
+
     def set_claude_code_rotate_keys(self, value: bool) -> None:
         self.claude_code_rotate_keys = value
 
@@ -2503,8 +2540,11 @@ class AdminState(rx.State):
             return self.jira_task_filter
         return self.azure_task_filter
 
-    def _persist_settings(self) -> str:
-        """Write the settings to disk. Returns an error message, or '' when saved."""
+    def _persist_settings(self, history_days: int | None = None) -> str:
+        """Write the settings to disk. Returns an error message, or '' when saved.
+
+        ``history_days`` is ``None`` to keep the saved period.
+        """
         try:
             parallel_agents = int(self.max_parallel_agents)
         except ValueError:
@@ -2534,6 +2574,7 @@ class AdminState(rx.State):
                 self._task_filter(),
                 self.claude_code_rotate_keys,
                 self.github_copilot_prompt_prefix,
+                history_days,
             )
         except SettingsError as error:
             return str(error)
@@ -2543,8 +2584,33 @@ class AdminState(rx.State):
         return ""
 
     def save_settings(self) -> Any:
-        error = self._persist_settings()
+        days = self._history_days()
+        if days is None:
+            return rx.toast.error(
+                f"Enter a whole number from 1 to {HISTORY_DAYS_MAX}.")
+        if days < SERVICE.load_settings().history_days:
+            runs, tasks = SERVICE.old_history(days)
+            if runs or tasks:
+                cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+                self.history_question = (
+                    f"Codee will delete {_count(runs, 'run')} and the history "
+                    f"of {_count(tasks, 'task')} that are older than "
+                    f"{cutoff.day} {cutoff:%b %Y}.")
+                return None
+        return self.save_settings_and_delete()
+
+    def save_settings_and_delete(self) -> Any:
+        """Save, also a shorter period. The executor then deletes the older rows."""
+        self.history_question = ""
+        error = self._persist_settings(self._history_days())
         return rx.toast.error(error) if error else rx.toast.success("Settings saved")
+
+    def _history_days(self) -> int | None:
+        try:
+            days = int(self.history_days.strip())
+        except ValueError:
+            return None
+        return days if 1 <= days <= HISTORY_DAYS_MAX else None
 
     def open_agent_test(self) -> Any:
         self.agent_test_input = ""
@@ -2984,7 +3050,7 @@ def active_prompt(job: ActiveJob) -> rx.Component:
                     color=ACCENT, text_decoration="underline"),
         ),
         font_weight="600", font_family=MONO, font_size="0.9rem",
-        width="100%", overflow="hidden", text_overflow="ellipsis",
+        max_width="100%", overflow="hidden", text_overflow="ellipsis",
         white_space="nowrap", custom_attrs={"title": job.message},
     )
 
@@ -2993,11 +3059,14 @@ def active_job_row(job: ActiveJob) -> rx.Component:
     return rx.flex(
         live_dot(),
         rx.vstack(
-            active_prompt(job),
+            rx.flex(active_prompt(job),
+                    history_button(job.history_key, variant="ghost", margin="0"),
+                    align="center", wrap="wrap", gap="0 0.5rem", width="100%"),
             running_agent_line(job),
             spacing="1",
             align="start",
-            flex="1",
+            # On a phone, the time and the buttons go below the prompt.
+            flex="1 1 12rem",
             min_width="0",
         ),
         elapsed_pill(job.elapsed_label),
@@ -3021,6 +3090,7 @@ def active_job_row(job: ActiveJob) -> rx.Component:
         ),
         gap="0.85rem",
         align="center",
+        wrap="wrap",
         padding="0.85rem 1rem",
         background=RUNNING_BACKGROUND,
         border=BORDER,
@@ -3028,6 +3098,46 @@ def active_job_row(job: ActiveJob) -> rx.Component:
         border_radius="4px",
         width="100%",
     )
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number:,} {noun}" + ("" if number == 1 else "s")
+
+
+def history_settings() -> rx.Component:
+    """Settings, Advanced: how long the history stays, and its question."""
+    provider = AdminState.mcp_provider_label
+    return rx.box(
+        rx.heading("Advanced", size="4", margin_bottom="1rem"),
+        field("Keep history for",
+              rx.hstack(
+                  rx.input(value=AdminState.history_days,
+                           on_change=AdminState.set_history_days,
+                           type="number", min=1, max=HISTORY_DAYS_MAX,
+                           step=1, width="7rem"),
+                  rx.text("days"),
+                  align="center", spacing="2"),
+              rx.text("Once a day Codee deletes older runs and the history of "
+                      "tasks with no moves in this time. ", provider,
+                      " is not changed.", color=MUTED, font_size="0.82rem")),
+        rx.alert_dialog.root(
+            rx.alert_dialog.content(
+                rx.alert_dialog.title("Delete older history?"),
+                rx.alert_dialog.description(AdminState.history_question),
+                rx.text("You cannot undo this. ", provider, " is not changed.",
+                        color=MUTED, font_size="0.85rem", margin_top="0.75rem"),
+                rx.hstack(
+                    rx.alert_dialog.cancel(rx.button(
+                        "Cancel", variant="soft", color_scheme="gray")),
+                    rx.alert_dialog.action(rx.button(
+                        "Save and delete", color_scheme="red",
+                        on_click=AdminState.save_settings_and_delete)),
+                    spacing="3", justify="end", margin_top="1.25rem",
+                    width="100%"),
+                max_width="27rem"),
+            open=AdminState.history_question != "",
+            on_open_change=AdminState.set_history_question_open),
+        padding="1.25rem", background=SURFACE, border=BORDER, width="100%")
 
 
 def kill_job_dialog() -> rx.Component:
@@ -3355,6 +3465,7 @@ def run_tile(run: RunRecord) -> rx.Component:
             rx.cond(has_details, rx.button(
                 rx.icon("info", size=14), "Run info", variant="soft",
                 size="1", on_click=AdminState.open_run_detail(run))),
+            history_button(run.history_key, variant="soft"),
             rx.spacer(),
             rx.cond(run.viewer_url != "", rx.link(
                 rx.icon("external-link", size=16), href=run.viewer_url,
@@ -3391,6 +3502,14 @@ def run_detail_dialog() -> rx.Component:
                                           color_scheme="gray")),
                 spacing="3", justify="end", margin_top="1.25rem",
                 width="100%"),
+            # The dialog has no trigger, so Radix does not know where the
+            # focus was.
+            custom_attrs={
+                "onOpenAutoFocus": rx.Var(
+                    "(event) => { event.target.opener = document.activeElement; }"),
+                "onCloseAutoFocus": rx.Var(
+                    "(event) => { event.preventDefault();"
+                    " event.target.opener?.focus(); }")},
             max_width="56rem"),
         open=AdminState.run_detail_open,
         on_open_change=AdminState.set_run_detail_open,
@@ -4190,6 +4309,8 @@ def run_row(run: RunRecord) -> rx.Component:
                           run.preview, run.preview_parts, color=MUTED),
                       rx.cond(run.error != "", rx.text(
                           run.error, color="#b42318", font_size="0.85rem")),
+                      history_button(run.history_key, variant="soft",
+                                     margin_bottom="0.75rem"),
                       spacing="2", align="start", flex="1"),
             rx.badge(run.trigger_type, variant="outline"),
             rx.cond(run.viewer_url != "", rx.link(rx.icon("external-link", size=16), href=run.viewer_url,
@@ -4232,6 +4353,11 @@ def runs_page() -> rx.Component:
                                                "search-x", "No runs match your search."),
                                            empty_state("history", "No runs recorded yet."))),
                            align="start", width="100%"))
+
+
+def task_history_page() -> rx.Component:
+    return shell(rx.fragment(task_history_view(AdminState.open_run),
+                             run_detail_dialog()))
 
 
 def workflow_warning(message: rx.Var) -> rx.Component:
@@ -4416,10 +4542,11 @@ def workflow_running_line(line: rx.Var[str]) -> rx.Component:
 def workflow_page() -> rx.Component:
     return shell(rx.vstack(
         rx.flex(
-            page_header(
+            rx.box(page_header(
                 "Workflow",
                 "Status transitions per work item, inferred from issue-trigger skills."),
-            rx.spacer(),
+                flex="1 1 18rem"),
+            open_task_form(),
             rx.vstack(
                 rx.hstack(
                     model_select(
@@ -4450,6 +4577,7 @@ def workflow_page() -> rx.Component:
                 max_width="100%",
             ),
             align="start",
+            justify=rx.breakpoints(initial="start", md="end"),
             wrap="wrap",
             gap="1rem",
             width="100%",
@@ -5493,6 +5621,7 @@ def settings_page() -> rx.Component:
             rx.box(tasks_mcp_setup(), margin_top="1.25rem"),
             rx.box(tasks_verification(), margin_top="1.25rem"),
             padding="1.25rem", background=SURFACE, border=BORDER, width="100%"),
+        history_settings(),
         rx.button(rx.icon("save", size=16), "Save settings",
                   on_click=AdminState.save_settings),
         agent_test_dialog(),
@@ -5790,6 +5919,10 @@ app.add_page(repositories_page, route="/repositories",
                       AdminState.load_skill_conflicts])
 app.add_page(runs_page, route="/runs", title="Runs | Codee",
              on_load=[AdminState.poll_runs,
+                      AdminState.load_skill_conflicts])
+app.add_page(task_history_page, route=TASK_HISTORY_ROUTE,
+             title="Task history | Codee",
+             on_load=[TaskHistoryState.follow,
                       AdminState.load_skill_conflicts])
 app.add_page(sessions_page, route="/sessions",
              title="Sessions | Codee",

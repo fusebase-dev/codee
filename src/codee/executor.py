@@ -22,6 +22,7 @@ from codee_tasks_abstract.provider import AbstractTasksProvider
 
 from codee.coding_agents import resolve_agent_code
 from codee.lib import agent_requests, claude_key_rotation, runs_db
+from codee.lib.history_worker import HistoryWorker
 from codee.lib.plugins import (
     PluginScheduler, active_plugins, disabled_plugin_names, load_plugins,
     poll_seconds, sync_plugin_mcp, sync_plugin_skills)
@@ -181,6 +182,9 @@ tasks_provider: AbstractTasksProvider = build_tasks_provider(context.settings)
 # own through ``x-codee-agent`` is run by one built for that run instead.
 coding_agent: AbstractCodingAgent = _build_coding_agent(context.settings)
 
+# A lambda, because _refresh_config() can replace the provider.
+history_worker = HistoryWorker(context, lambda: tasks_provider)
+
 
 def _refresh_config() -> None:
     """Re-read settings.json and rebuild whatever it changed.
@@ -298,6 +302,7 @@ def _pull_latest_code() -> bool:
 def _run_agent(user_message: str, session_id: str, model: str = "",
                agent_code: str = "", label: str = "", effort: str = "",
                context_tier: str = "", *, resume: bool = False,
+               task_key: str = "",
                on_job: Callable[[int | None], None] | None = None,
                on_session: Callable[[str], None] | None = None) -> str:
     """Run the skill's coding agent and return its response text.
@@ -317,11 +322,13 @@ def _run_agent(user_message: str, session_id: str, model: str = "",
     ``label`` is how the run should read on the dashboard when that differs
     from the prompt — an issue run is always shown as ``/<slug> <task id>``,
     whatever wording the agent needed. Empty means the prompt is the label.
+    ``task_key`` is the task of an issue run, empty for all other runs.
     """
     agent = _agent_for_skill(agent_code)
     job_id = runs_db.start_job(session_id, label or user_message,
                                agent=agent.DISPLAY_NAME,
-                               model=model, main_context=context)
+                               model=model, task_key=task_key,
+                               main_context=context)
     log.debug("job %s started: session=%s message=%r model=%r effort=%r "
               "context_tier=%r agent=%s", job_id, session_id, user_message,
               model, effort, context_tier, agent.describe())
@@ -384,9 +391,10 @@ def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
     """
     started_at = datetime.now(timezone.utc).isoformat()
     shown = label or message
+    history_worker.add(task_id)
     try:
         response = _run_agent(message, session_id, model, agent_code, label,
-                              effort, context_tier)
+                              effort, context_tier, task_key=task_id)
         log.info("Agent response for %s (%d chars): %s",
                  task_id, len(response), response)
         runs_db.record_run(skill_name, "issue", session_id, "succeeded",
@@ -413,6 +421,7 @@ def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
     finally:
         with _inflight_lock:
             _inflight.discard(task_id)
+        history_worker.add(task_id)
 
 
 def _submit_task(task_id: str, message: str, session_id: str, skill_name: str,
@@ -593,6 +602,8 @@ def main() -> None:
     agent_requests.RequestWorker(
         _run_agent, context, lambda: is_paused(context),
         _max_parallel_agents).start()
+
+    history_worker.start()
 
     log.info("Starting the main loop (ticking every %ss)...", POLL_INTERVAL)
     log.info("Tasks provider: %s", tasks_provider.describe())

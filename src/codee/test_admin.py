@@ -1,16 +1,19 @@
 """Dashboard UI event tests."""
 
+import asyncio
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from codee.admin import (EFFORT_DEFAULT, AdminState, ModelOption, PeepStep,
-                         _context_summary, _highlight_parts, _run_preview,
-                         app, running_panel)
-from codee_main_context.context import SettingsError
+from codee.admin import (EFFORT_DEFAULT, SERVICE, AdminState, ModelOption,
+                         PeepStep, _active_job, _context_summary, _highlight_parts,
+                         _run_preview, _run_record, app, running_panel)
+from codee.lib import runs_db
+from codee_main_context.context import CodeeMainContext, SettingsError
 
 
 def test_pause_with_running_agents_explains_they_will_finish() -> None:
@@ -200,6 +203,22 @@ def test_clearing_runs_search_reloads_unfiltered_first_page() -> None:
     assert state.runs_loading is False
     state._fetch_runs_page.assert_called_once_with(0)
     assert state.runs is runs
+
+
+def test_run_info_opens_by_the_id_of_the_run(tmp_path) -> None:
+    context = CodeeMainContext(data_dir=tmp_path)
+    runs_db.record_run("dev", "issue", "thread", "succeeded",
+                       message="/dev DEMO-1", response="Done",
+                       main_context=context)
+    state = SimpleNamespace(run_detail=None, run_detail_open=False)
+    with patch("codee.admin.SERVICE.context", context):
+        AdminState.open_run.fn(state, 2)
+        assert not state.run_detail_open
+
+        AdminState.open_run.fn(state, 1)
+    assert state.run_detail_open
+    assert (state.run_detail.skill_name, state.run_detail.response,
+            state.run_detail.task_key) == ("dev", "Done", "DEMO-1")
 
 
 def test_runs_highlight_all_case_insensitive_literal_occurrences() -> None:
@@ -419,9 +438,15 @@ def test_a_damaged_settings_file_is_an_error_on_each_page_that_saves() -> None:
         workflow_agent="codex", workflow_model_query="", plugin_sections=[section],
         max_parallel_agents="3", work_items=[], tasks_provider="jira",
         coding_agent="codex", claude_code_rotate_keys=False,
-        github_copilot_prompt_prefix="", _credentials=dict, _task_filter=str)
+        github_copilot_prompt_prefix="", _credentials=dict, _task_filter=str,
+        # The longest period: Save then asks no question about deletion.
+        history_days="3650", history_question="")
     state._users_sign_in = lambda name: None
-    state._persist_settings = lambda: AdminState._persist_settings(state)
+    state._persist_settings = (
+        lambda days=None: AdminState._persist_settings(state, days))
+    state._history_days = lambda: AdminState._history_days(state)
+    state.save_settings_and_delete = (
+        lambda: AdminState.save_settings_and_delete.fn(state))
     state._persist_plugin_settings = (
         lambda name: AdminState._persist_plugin_settings(state, name))
     clicks = {
@@ -515,6 +540,69 @@ def test_the_workflow_model_is_shown_by_name_when_the_catalog_has_it() -> None:
     assert label("claude-next") == "claude-next"
 
 
+@pytest.mark.parametrize("trigger, message, key", [
+    ("issue", "/dev DEMO-1", "DEMO-1"),
+    ("cron", "/weekly-audit", ""),
+    ("email", "Subject: DEMO-1", ""),
+    ("mcp", "/dev DEMO-1", ""),  # a chat is not in the history of the task
+])
+def test_only_the_run_of_a_task_has_a_history(tmp_path, trigger, message,
+                                              key) -> None:
+    context = CodeeMainContext(data_dir=tmp_path)
+    runs_db.record_run("dev", trigger, "thread", "succeeded", message=message,
+                       main_context=context)
+    with patch("codee.admin.SERVICE.context", context):
+        (run,) = SERVICE.recent_runs()
+    assert _run_record(run, "").history_key == key
+
+
+@pytest.mark.parametrize("message, task_key, key", [
+    ("/dev DEMO-1", "DEMO-1", "DEMO-1"), ("/weekly-audit", "", ""),
+    ("Hello DEMO-1", "", ""),
+    ("/story-qa DEMO-1", "", ""),  # a running chat is not the run of a task
+])
+def test_a_running_task_has_a_history_without_a_provider_link(
+        tmp_path, message, task_key, key) -> None:
+    context = CodeeMainContext(data_dir=tmp_path)
+    runs_db.start_job("thread", message, task_key=task_key,
+                      main_context=context)
+    with patch("codee.admin.SERVICE.context", context), \
+            patch("codee.admin.SERVICE.task_url", return_value=lambda key: ""):
+        (job,) = SERVICE.dashboard()["active"]
+        assert (_active_job(job).history_key, _active_job(job).task_url) == (key, "")
+
+
+@pytest.mark.parametrize("parameters, search", [
+    ({"search": "DEMO-145"}, "DEMO-145"), ({}, "before")])
+def test_the_address_can_have_the_search_of_the_runs(parameters, search) -> None:
+    class State(SimpleNamespace):
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_error) -> None:
+            pass
+
+    state = State(runs_watch=0, runs_query="before", runs=[],
+                  active_route="/runs", router=SimpleNamespace(
+                      url=SimpleNamespace(query_parameters=parameters)))
+
+    def fetch(_offset, _limit):
+        state.active_route = "/"  # the user leaves, and the loop ends
+        return [state.runs_query]
+
+    state._fetch_runs_page = fetch
+    with patch("codee.admin.asyncio.sleep", AsyncMock()):
+        asyncio.run(AdminState.poll_runs.fn(state))
+    assert state.runs == [search]
+
+
+@pytest.mark.parametrize("search, address", [
+    ("", "'/runs'"), ("it's 5%", "'/runs?search=it%27s%205%25'")])
+def test_a_new_search_is_in_the_address(search, address) -> None:
+    state = SimpleNamespace(_fetch_runs_page=Mock(return_value=[]))
+    with patch("codee.admin.rx.call_script") as call_script:
+        AdminState.search_runs.fn(state, search)
+    assert call_script.call_args.args[0].endswith(f", {address})")
 def test_only_own_pages_open_a_live_connection() -> None:
     """Through the real app: a new Reflex version can ignore the setting."""
     client = TestClient(app._api)

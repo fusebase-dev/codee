@@ -10,6 +10,9 @@ from codee_main_context.context import (
 
 REPO_ROOT = project_root()
 SKILLS_DIR = default_skills_dir(REPO_ROOT)
+# The same rules as ``safe_load``, in C if available: many times faster, and the
+# page of a task reads the skills while a person waits.
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 def configured_issue_types() -> tuple[str, ...]:
@@ -170,7 +173,7 @@ def _parse_frontmatter(contents: str) -> dict[str, Any]:
     parts = contents.split("---", 2)
     if len(parts) < 3:
         return {}
-    parsed = yaml.safe_load(parts[1]) or {}
+    parsed = yaml.load(parts[1], Loader=_YAML_LOADER) or {}
     return parsed if isinstance(parsed, dict) else {}
 
 

@@ -35,7 +35,7 @@ from codee_tasks_abstract.provider import (
     AbstractTasksProvider, TasksProviderError)
 from codee.coding_agents import (
     CODING_AGENTS, agent_label, build_coding_agent, resolve_agent_code)
-from codee.lib import runs_db
+from codee.lib import runs_db, task_history
 from codee.lib.claude_key_rotation import ensure_fresh
 from codee.lib.cron_describe import describe_cron
 from codee.lib.mcp_config import find_mcp_server, write_mcp_server
@@ -43,6 +43,8 @@ from codee.lib.plugins import (
     LoadedPlugins, active_plugins, disabled_plugin_names, load_plugins,
     plugin_skill_sources, sync_plugin_mcp as write_plugin_mcp, sync_plugin_skills)
 from codee.lib.runtime_control import is_paused, set_paused
+from codee.lib.task_history import SavedPath
+from codee.lib.task_path import Workflow
 from codee.lib.trigger_cron_skills import request_force_run
 from codee.lib.trigger_issue_skills import (
     IssueTriggeredSkill,
@@ -60,6 +62,7 @@ from codee_main_context.context import (
     TasksProvider,
     WorkItemMapping,
     codee_issue_types,
+    codee_work_items,
     data_dir,
     load_settings,
     memory_dir,
@@ -1434,6 +1437,39 @@ class AdminService:
         self._workflow_cache = (fingerprint, workflow)
         return workflow
 
+    def task_workflow(self, saved: SavedPath) -> Workflow:
+        """The workflow in which the path of one task is shown.
+
+        It is the stored graph, also after a skill changed: to open a task must
+        not start a coding agent. With no graph, the path has its own order.
+        """
+        settings = load_settings(self.data_dir)
+        skills = find_issue_triggered_skills(
+            self.skills_dir, codee_issue_types(settings))
+        work_items = codee_work_items(work_item_mappings(settings))
+        # A subtask moves through the workflow of its parent.
+        work_item = (work_items.get(saved.parent_type.casefold())
+                     or work_items.get(saved.task.type.casefold()))
+        if work_item is None and saved.runs:
+            # A work item that is selected by a query has no types.
+            name = saved.runs[-1].skill_name
+            work_item = next((skill.issue_type for skill in skills
+                              if name in (skill.name, skill.slug)), None)
+        triggers = {status.casefold() for skill in skills
+                    if skill.issue_type == work_item
+                    for status in skill.statuses}
+        try:
+            stored = json.loads(self._workflow_cache_path().read_text())
+            nodes = [node for node in stored["workflow"][work_item]["nodes"]
+                     if node["id"].startswith("status-")]
+            order = tuple(node["data"]["label"] for node in nodes)
+            # The graph marks each status that waits for a person.
+            final = {node["data"]["label"].casefold() for node in nodes
+                     if "workflow-node--human" not in node["className"]}
+        except (OSError, ValueError, KeyError, TypeError):
+            order, final = (), set()
+        return Workflow(order, frozenset(triggers), frozenset(final - triggers))
+
     def _store_workflow(self, fingerprint: str, workflow: dict[str, Any]) -> None:
         """Persist the graph for the next admin process; failing is not fatal."""
         path = self._workflow_cache_path()
@@ -2344,7 +2380,7 @@ class AdminService:
             raise RuntimeError(f"{message}: {detail}")
 
     def dashboard(self) -> dict[str, Any]:
-        task_url = self._task_url()
+        task_url = self.task_url()
         active = []
         for job in runs_db.active_jobs(main_context=self.context):
             task = issue_prompt_task(job.get("message"))
@@ -2406,7 +2442,7 @@ class AdminService:
         set_paused(self.context, paused)
         return is_paused(self.context)
 
-    def _task_url(self) -> Callable[[str], str]:
+    def task_url(self) -> Callable[[str], str]:
         """How to link a work item key, per the configured tasks provider.
 
         Built once per refresh rather than once per row, because the dashboard
@@ -2432,10 +2468,17 @@ class AdminService:
 
     def recent_runs(self, limit: int = 100, offset: int = 0,
                     search: str = "") -> list[dict[str, Any]]:
-        rows = runs_db.recent_runs(
-            limit, offset, search=search, main_context=self.context)
+        return self._with_labels(runs_db.recent_runs(
+            limit, offset, search=search, main_context=self.context))
+
+    def run(self, run_id: int) -> dict[str, Any] | None:
+        """One run as in ``recent_runs``, ``None`` if it does not exist."""
+        rows = task_history.read_step(self.context, "", [], [run_id]).runs
+        return self._with_labels(rows)[0] if rows else None
+
+    def _with_labels(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         now = datetime.now(timezone.utc)
-        task_url = self._task_url()
+        task_url = self.task_url()
         for row in rows:
             # Linked the way the live list links a running session's item.
             row["task_key"] = issue_prompt_task(row.get("message"))
@@ -2453,6 +2496,10 @@ class AdminService:
     def load_settings(self) -> Settings:
         self.context.settings = load_settings(self.data_dir)
         return self.context.settings
+
+    def old_history(self, days: int) -> tuple[int, int]:
+        """How many runs and saved tasks a period of ``days`` deletes."""
+        return task_history.old_history(self.context, days)
 
     def _settings_to_change(self) -> Settings:
         """The settings on disk, for a save that changes one part of them.
@@ -2521,6 +2568,7 @@ class AdminService:
         task_filter: str = "",
         claude_code_rotate_keys: bool = False,
         github_copilot_prompt_prefix: str | None = None,
+        history_days: int | None = None,
     ) -> None:
         with _SETTINGS_LOCK:
             current = self._settings_to_change()
@@ -2561,6 +2609,8 @@ class AdminService:
                 enabled_plugins=current.enabled_plugins,
                 # Edited on the Workflow page, likewise.
                 workflow_models=current.workflow_models,
+                history_days=(current.history_days if history_days is None
+                              else history_days),
             )
             save_settings(self.data_dir, self.context.settings)
         self._reconcile_claude_code_account()

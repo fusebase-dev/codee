@@ -101,16 +101,18 @@ def init(main_context: CodeeMainContext) -> None:
                 agent TEXT,
                 model TEXT,
                 pid INTEGER,
-                killed INTEGER NOT NULL DEFAULT 0
+                killed INTEGER NOT NULL DEFAULT 0,
+                task_key TEXT
             )"""
         )
         # Migrate DBs created before the dashboard named the agent behind a
-        # run, or could stop one.
+        # run, could stop one, or knew the task of a run.
         job_cols = {row[1] for row in conn.execute(
             "PRAGMA table_info(active_jobs)")}
         for column, kind in (("agent", "TEXT"), ("model", "TEXT"),
                              ("pid", "INTEGER"),
-                             ("killed", "INTEGER NOT NULL DEFAULT 0")):
+                             ("killed", "INTEGER NOT NULL DEFAULT 0"),
+                             ("task_key", "TEXT")):
             if column not in job_cols:
                 conn.execute(
                     f"ALTER TABLE active_jobs ADD COLUMN {column} {kind}")
@@ -177,7 +179,10 @@ def counts(main_context: CodeeMainContext) -> dict:
         init(main_context)
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
         with get_db_connection(main_context) as conn:
-            total = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+            # All runs since the start, also those that the cleanup deleted.
+            row = conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'runs'").fetchone()
+            total = row[0] if row else 0
             last_24h = conn.execute(
                 "SELECT COUNT(*) FROM runs WHERE started_at > ?", (cutoff,)
             ).fetchone()[0]
@@ -198,13 +203,16 @@ def clear_active_jobs(main_context: CodeeMainContext) -> None:
 
 
 def start_job(session_id, message, started_at=None, *, agent="", model="",
-              main_context: CodeeMainContext) -> int | None:
+              task_key="", main_context: CodeeMainContext) -> int | None:
     """Mark a claude run as in-flight. Returns its job id (or None if logging failed).
 
     ``agent`` is the coding agent driving the run as a human reads it ("Codex"),
     and ``model`` the model it was told to use — both recorded so the dashboard
     can say who is working, not just what the prompt was. Either may be empty:
     a skill that names no model leaves the agent on its own default.
+
+    ``task_key`` is set only by the run of a task. A chat can have the same
+    message ("/story-qa KEY"), so the message cannot tell it.
     """
     try:
         init(main_context)
@@ -212,9 +220,9 @@ def start_job(session_id, message, started_at=None, *, agent="", model="",
             started_at = datetime.now(timezone.utc).isoformat()
         with get_db_connection(main_context) as conn:
             cur = conn.execute(
-                "INSERT INTO active_jobs (session_id, message, started_at, agent, model)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (session_id, message, started_at, agent, model),
+                "INSERT INTO active_jobs (session_id, message, started_at, agent,"
+                " model, task_key) VALUES (?, ?, ?, ?, ?, ?)",
+                (session_id, message, started_at, agent, model, task_key),
             )
             return cur.lastrowid
     except Exception as exc:  # ponytail: a logging miss must never abort the run
@@ -318,14 +326,15 @@ def active_jobs(main_context: CodeeMainContext) -> list[dict]:
         init(main_context)
         with get_db_connection(main_context) as conn:
             rows = conn.execute(
-                "SELECT id, session_id, message, started_at, agent, model FROM active_jobs"
+                "SELECT id, session_id, message, started_at, agent, model, task_key"
+                " FROM active_jobs"
             ).fetchall()
     except Exception as exc:
         print(f"[runs_db] Failed to read active jobs: {exc}")
         return []
     now = datetime.now(timezone.utc)
     jobs = []
-    for job_id, session_id, message, started_at, agent, model in rows:
+    for job_id, session_id, message, started_at, agent, model, task_key in rows:
         try:
             elapsed = int(
                 (now - datetime.fromisoformat(started_at)).total_seconds())
@@ -333,7 +342,8 @@ def active_jobs(main_context: CodeeMainContext) -> list[dict]:
             elapsed = 0  # ponytail: bad timestamp -> show 0, don't drop the row
         jobs.append({"id": job_id, "session_id": session_id, "message": message,
                      "started_at": started_at, "elapsed": max(elapsed, 0),
-                     "agent": agent or "", "model": model or ""})
+                     "agent": agent or "", "model": model or "",
+                     "history_key": task_key or ""})
     jobs.sort(key=lambda j: j["elapsed"])
     return jobs
 

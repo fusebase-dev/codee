@@ -1,0 +1,111 @@
+---
+sidebar_position: 4
+---
+
+# Task history
+
+The **Task history** page shows the path of one task through your workflow: each status
+with its date and who moved the task, each return with its reason, and the Codee runs of
+each step. Use it to see how often a task was returned and why.
+
+The examples below use Jira. With Azure DevOps the page is the same: the texts say
+"Azure DevOps" where they say "Jira" here.
+
+## Open the history of a task
+
+- **Dashboard**: click **Task history** next to the key of a running task or of a recent run.
+  The key itself still opens the task in Jira.
+- **Runs**: each row of a task has **Task history**. Use the search to find older tasks.
+- **Workflow**: write a key in the field **Path of one task** and click **Open**.
+
+The page has its own address, `/task-history?key=DEMO-128`, so you can share the link.
+
+<div style={{textAlign: 'center'}}>
+  <img src={require('./img/task-history-path.png').default} alt="Task history of the task DEMO-128: the 3 numbers and the path with 3 returns" />
+</div>
+
+## Read the path
+
+The top of the page shows the current status of the task, the time of the last check of
+Jira, and 3 numbers: **Returns**, **Time since start** (or **Total time** for a finished
+task) and **Codee runs**.
+
+The path below has one column for each status that the task visited, in the order of your
+workflow. The header of a column shows how many times the task was there and for how long.
+
+- A row goes only to the right. Each box is one step: the date of the move and who moved
+  the task there.
+- A green arrow means that Codee moved the task, a yellow arrow means that a person moved it.
+  These are the colours of the Workflow page.
+- A yellow step means that the task waited for a person.
+- A step with more than 10 runs shows their number, for example "240 runs". A red mark means
+  that a run in this step failed.
+- **Full path / Returns only** changes the view. **Returns only** is a numbered list of the
+  returns with their reasons.
+- A task with more than 20 rows first shows the last 20 rows, and a button for the earlier rows.
+
+Click a step to see its comments, the subtasks that changed in it, and the Codee runs.
+**Run info** opens the details of a run.
+
+## Returns and their reasons
+
+A return is a move to the left in the order of your workflow, for example from
+**CR needed** back to **In progress**. A return ends a row. An orange line says who
+returned the task, when, and the first line of the reason. The next row starts at the
+status to which the task went back.
+
+To go into **Blocked** or to leave it is not a return. Blocked is a grey line with its time
+and its reason.
+
+Click an orange line to read the full reason. Codee finds it in this order:
+
+1. The last comment of the person (or Codee) who moved the task, from the start of the step
+   to 5 minutes after the move.
+2. Any other comment in this step.
+3. The answer of the Codee run in this step.
+4. The subtasks that were added or returned in this step.
+
+When none of these exist, the page says "No comment was written for this return."
+
+<div style={{textAlign: 'center'}}>
+  <img src={require('./img/task-history-return.png').default} alt="The reason of a return: the comment of Codee, the changed subtask and the run of the step" />
+</div>
+
+A story also shows its subtasks with their status and number of returns. Click a subtask to
+open its history. The page of a subtask has a link back to its story.
+
+## What Codee saves
+
+The page never asks Jira. It reads only the data that Codee saved, so it opens at once.
+
+Codee saves the status changes, the names and the comments of the tasks on which it works,
+and of their subtasks. It saves nothing about other tasks of your project. The data is in
+`.codee/codee.db` (SQLite) on the Codee server.
+
+:::warning
+
+Each person who can open Codee UI can read the saved comments. Comments with a restricted
+visibility in Jira are not saved and not shown.
+
+:::
+
+Codee saves the history in the background:
+
+- when an agent takes a task,
+- when the agent stops,
+- each minute, for the tasks that people changed. The page shows "Last check 1 min ago".
+
+If Codee cannot read Jira, the page still shows the saved data and the time of the last
+check. When Jira answers again, Codee reads all the changes that it missed. This is also
+true when Codee was stopped for some days.
+
+After you update Codee to a version with this page, Codee saves the older tasks with runs
+one by one, the newest first. Until a task is saved, its page says "The path is not saved
+yet". It appears by itself when Codee saves it.
+
+## How long the history stays
+
+Codee keeps the history for 365 days. Once a day it deletes the runs that are older than
+this, and the history of tasks with no moves in this time. A history is deleted as a whole,
+never in the middle of a path. Jira is not changed. To change the period, see
+[Keep history for](./configuration#keep-history-for).

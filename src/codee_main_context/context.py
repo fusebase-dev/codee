@@ -6,6 +6,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from codee_main_context.logging import get_logger
+
 
 def project_root() -> Path:
     """Directory holding the content Codee operates on: ``.claude/skills`` and ``memory/``.
@@ -138,6 +140,22 @@ TASKS_PROVIDER_FIELDS: dict[TasksProvider, list[CredentialField]] = {
 }
 
 
+log = get_logger(__name__)
+
+HISTORY_DAYS = 365
+HISTORY_DAYS_MAX = 3650
+
+
+def history_days(value: Any) -> int:
+    """The saved period in days. A wrong value gives the default, never more."""
+    if (isinstance(value, int) and not isinstance(value, bool)
+            and 1 <= value <= HISTORY_DAYS_MAX):
+        return value
+    log.warning("history_days in settings.json is %r, not a whole number from"
+                " 1 to %d. Codee uses %d.", value, HISTORY_DAYS_MAX, HISTORY_DAYS)
+    return HISTORY_DAYS
+
+
 @dataclass
 class Settings:
     tasks_provider: TasksProvider = TasksProvider.JIRA
@@ -199,6 +217,8 @@ class Settings:
     # coding agent value because model ids belong to one agent. An agent with no
     # entry uses its own list of best models.
     workflow_models: dict[str, str] = field(default_factory=dict)
+    # How long the executor keeps runs and saved task history.
+    history_days: int = HISTORY_DAYS
 
 
 @dataclass
@@ -253,7 +273,8 @@ def read_settings(data_dir: Path) -> Settings:
             workflow_models=data.get("workflow_models", {}),
             claude_code_rotate_keys=bool(
                 data.get("claude_code_rotate_keys", False)),
-            max_parallel_agents=max(1, int(data.get("max_parallel_agents", 3))))
+            max_parallel_agents=max(1, int(data.get("max_parallel_agents", 3))),
+            history_days=history_days(data.get("history_days", HISTORY_DAYS)))
     except FileNotFoundError:
         return Settings()
     except (OSError, KeyError, TypeError, ValueError) as error:
@@ -290,6 +311,7 @@ def save_settings(data_dir: Path, settings: Settings) -> None:
         "workflow_models": settings.workflow_models,
         "claude_code_rotate_keys": settings.claude_code_rotate_keys,
         "max_parallel_agents": settings.max_parallel_agents,
+        "history_days": settings.history_days,
     }, indent=2) + "\n"
     temp = path.with_name(path.name + ".tmp")
     temp.write_text(payload)

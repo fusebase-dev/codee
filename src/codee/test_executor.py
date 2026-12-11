@@ -376,6 +376,23 @@ class RunTaskLoggingTest(unittest.TestCase):
         self.assertEqual(run["status"], "killed")
         self.assertEqual(run["error"], runs_db.KILLED_MESSAGE)
 
+    def test_the_history_is_saved_at_the_start_and_at_the_end(self) -> None:
+        outcomes = {"succeeded": ["done"], "failed": RuntimeError("over limit"),
+                    "killed": runs_db.JobKilled()}
+        for status, outcome in outcomes.items():
+            with self.subTest(status):
+                calls = Mock()
+                calls.agent.side_effect = outcome
+                with patch.object(executor, "_run_agent", calls.agent), \
+                        patch.object(executor.history_worker, "add", calls.add):
+                    executor._run_task("NIM-1", "/story-developer NIM-1",
+                                       "sid-1", "story-developer")
+
+                self.assertEqual([call[0] for call in calls.mock_calls],
+                                 ["add", "agent", "add"])
+                calls.add.assert_called_with("NIM-1")
+                self.assertEqual(self._runs()[0]["status"], status)
+
     def test_an_agent_exit_after_a_kill_reads_as_killed(self) -> None:
         def run(*args, **kwargs):
             job, = runs_db.active_jobs(executor.context)
@@ -464,6 +481,18 @@ class RunTaskLoggingTest(unittest.TestCase):
                                 label="/story-developer 4124")
 
         self.assertEqual(started.call_args.args[1], "/story-developer 4124")
+
+    def test_only_the_run_of_a_task_gives_its_key_to_the_live_job(self) -> None:
+        with patch.object(executor.coding_agent, "run", return_value="done"), \
+                patch.object(runs_db, "start_job",
+                             return_value="job-1") as started:
+            executor._run_task("4124", "Read .claude/skills/x/SKILL.md ...",
+                               "sid-9", "story-developer",
+                               label="/story-developer 4124")
+            executor._run_agent("/story-qa 4124", "sid-10")
+
+        self.assertEqual([c.kwargs["task_key"] for c in started.call_args_list],
+                         ["4124", ""])
 
     def test_a_run_with_no_label_is_shown_as_its_prompt(self) -> None:
         # Cron, email and SQS hand over a skill body and have no command to show.
