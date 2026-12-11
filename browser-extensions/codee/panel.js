@@ -13,7 +13,11 @@ let connected = false;
 let host = "";
 let targetId = null;
 // Kept in chrome.storage.local, so the conversation continues after the panel closes.
-let chat = { sessionId: "", items: [], pending: null };
+let chat = { id: crypto.randomUUID(), sessionId: "", items: [], pending: null };
+// Earlier chats (NIM-50057), newest first, in chrome.storage.local "history": New chat keeps the open one here.
+// ponytail: kept in this browser only; a server list is needed when one user works from more browsers.
+const HISTORY_SIZE = 50;
+let history = [];
 let pollTimer = null;
 
 class ApiError extends Error {
@@ -348,10 +352,67 @@ function newChat() {
   finishRecording("user", false);
   unsent = null;
   stopReading();
-  if (chat.pending?.id) post(`/messages/${encodeURIComponent(chat.pending.id)}/cancel`, {}).catch(() => {});
+  if (chat.pending?.id) {
+    post(`/messages/${encodeURIComponent(chat.pending.id)}/cancel`, {}).catch(() => {});
+    chat.items.push({ kind: "note", text: "Stopped." });
+  }
   clearTimeout(pollTimer);
-  chat = { sessionId: "", items: [], pending: null };
+  archive();
+  chat = { id: crypto.randomUUID(), sessionId: "", items: [], pending: null };
   save();
+  render();
+  $("text").focus();
+}
+
+// --- History ----------------------------------------------------------------
+
+function archive() {
+  if (!chat.items.length) return;
+  history = history.filter((old) => old.id !== chat.id);
+  history.unshift({ id: chat.id, sessionId: chat.sessionId, items: chat.items, updated: Date.now() });
+  history.length = Math.min(history.length, HISTORY_SIZE);
+  chrome.storage.local.set({ history });
+}
+
+function chatTitle(items) {
+  const first = items.find((item) => item.kind === "me");
+  const text = (first?.text || first?.files?.join(", ") || "Conversation").replace(/\s+/g, " ").trim();
+  return text.length > 80 ? `${text.slice(0, 79)}…` : text;
+}
+
+function openHistory() {
+  const ready = canTalk();
+  $("historyHint").textContent = !history.length
+    ? "No earlier conversations yet. When you click New chat, the current conversation goes here."
+    : ready ? "Open a conversation to see its messages and continue it."
+      : "Wait until Codee answers, then open a conversation.";
+  $("historyList").replaceChildren(...history.map((entry) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.disabled = !ready;
+    const title = document.createElement("b");
+    title.textContent = chatTitle(entry.items);
+    const when = document.createElement("small");
+    when.textContent = new Date(entry.updated).toLocaleString();
+    button.append(title, when);
+    button.addEventListener("click", () => openChat(entry));
+    const row = document.createElement("li");
+    row.append(button);
+    return row;
+  }));
+  showPage("history", true);
+  $("historyBack").focus();
+}
+
+function openChat(entry) {
+  if (!canTalk()) return;
+  stopReading();
+  archive();
+  history = history.filter((old) => old.id !== entry.id);
+  chrome.storage.local.set({ history });
+  chat = { id: entry.id, sessionId: entry.sessionId, items: entry.items, pending: null };
+  save();
+  showPage("history", false);
   render();
   $("text").focus();
 }
@@ -737,14 +798,15 @@ async function openSettings() {
   key.textContent = shortcut || "No shortcut yet";
   key.classList.toggle("none", !shortcut);
   $("shortcutChange").textContent = shortcut ? "Change" : "Set a shortcut";
-  showSettings(true);
+  showPage("settings", true);
   select.focus();
 }
 
-function showSettings(open) {
-  $("settings").hidden = !open;
+// Settings and History cover the chat.
+function showPage(id, open) {
+  $(id).hidden = !open;
   for (const node of document.querySelectorAll("body > header, body > main, body > footer")) node.hidden = open;
-  if (!open) $("settingsOpen").focus();
+  if (!open) $(`${id}Open`).focus();
 }
 
 function showCode(error) {
@@ -1439,6 +1501,7 @@ const ICONS = {
   speakerOn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12"/></svg>',
   gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
   clip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5l-8.6 8.6a5 5 0 0 1-7.1-7.1l8.6-8.6a3.4 3.4 0 0 1 4.8 4.8l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/></svg>',
+  history: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg>',
   speakerOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 10l4 4M21 10l-4 4"/></svg>',
 };
 
@@ -1483,6 +1546,7 @@ function render() {
   $("dot").className = connected ? "dot" : "dot off";
   $("state").textContent = connected ? "Connected" : problem?.state || "Connecting";
   $("newChat").hidden = !connected;
+  $("historyOpen").hidden = !connected;
   const speaker = $("speaker");
   speaker.hidden = !connected;
   speaker.setAttribute("aria-pressed", String(speakerOn));
@@ -1608,9 +1672,15 @@ function bind() {
   $("speaker").addEventListener("click", toggleSpeaker);
   $("settingsOpen").innerHTML = ICONS.gear;
   $("settingsOpen").addEventListener("click", openSettings);
-  $("settingsBack").addEventListener("click", () => showSettings(false));
+  $("settingsBack").addEventListener("click", () => showPage("settings", false));
   $("settings").addEventListener("keydown", (event) => {
-    if (event.key === "Escape") showSettings(false);
+    if (event.key === "Escape") showPage("settings", false);
+  });
+  $("historyOpen").innerHTML = ICONS.history;
+  $("historyOpen").addEventListener("click", openHistory);
+  $("historyBack").addEventListener("click", () => showPage("history", false));
+  $("history").addEventListener("keydown", (event) => {
+    if (event.key === "Escape") showPage("history", false);
   });
   $("language").addEventListener("change", languageChanged);
   $("languageCode").addEventListener("input", codeChanged);
@@ -1638,12 +1708,14 @@ async function start() {
   bind();
   const config = await (await fetch("config.json")).json();
   codeeUrl = config.codeeUrl.replace(/\/+$/, "");
-  const saved = await chrome.storage.local.get(["link", "chat", "speakerOn", "lostRecording", "recordMode"]);
+  const saved = await chrome.storage.local.get(["link", "chat", "speakerOn", "lostRecording", "recordMode", "history"]);
   speakerOn = saved.speakerOn !== false;
   if (RECORD_MODES.includes(saved.recordMode)) recordMode = saved.recordMode;
   if (saved.link) link = saved.link;
   else await newLink();
   if (saved.chat) chat = saved.chat;
+  chat.id ||= crypto.randomUUID(); // a chat saved by an older version
+  history = saved.history || [];
   if (chat.pending && !chat.pending.id) {
     // The panel closed before Codee took the message.
     chat.pending = null;

@@ -49,6 +49,11 @@ PREAMBLE = (
     "of the user, no tables, code blocks, markdown marks or raw links unless "
     "the user asks for them. When you change files or have long output, say "
     "in one or two sentences what you did and where it is.\n"
+    "Do not start agents or commands in the background (no "
+    "run_in_background): your turn ends with your answer, then Codee stops "
+    "all background work and the user never gets its result. Run long work "
+    "in the foreground and wait for it; the panel waits as long as it "
+    "takes.\n"
     "To look at the page or mark parts of it, use the codee-browser skill: "
     "python3 {script} --link {link} followed by a command.")
 
