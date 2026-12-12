@@ -48,6 +48,29 @@ _LAST_USAGE = (
 _COMPACTIONS = (
     "SELECT count(*) FROM session_message WHERE session_id = ? "
     "AND type = 'compaction' AND json_extract(data, '$.status') = 'completed'")
+# OpenCode 1.x (`opencode run` of 1.19 too) writes a session to `message`
+# and `part` and leaves `session_message` empty: a row per message with its
+# role inside the data, and a row per step of it in `part`.
+_LEGACY_ASSISTANT_PARTS = (
+    "SELECT m.id, m.data, p.data FROM (SELECT id, data, time_created "
+    "FROM message WHERE session_id = ? "
+    "AND json_extract(data, '$.role') = 'assistant' "
+    "ORDER BY time_created DESC, id DESC LIMIT ?) m "
+    "LEFT JOIN part p ON p.message_id = m.id "
+    "ORDER BY m.time_created, m.id, p.id")
+_LEGACY_LAST_USAGE = (
+    "SELECT data FROM message WHERE session_id = ? "
+    "AND json_extract(data, '$.role') = 'assistant' "
+    "AND coalesce(json_extract(data, '$.tokens.input'), 0) "
+    "+ coalesce(json_extract(data, '$.tokens.cache.read'), 0) "
+    "+ coalesce(json_extract(data, '$.tokens.cache.write'), 0) > 0 "
+    "ORDER BY time_created DESC, id DESC LIMIT 1")
+# A compaction is an assistant message with `summary: true`.
+_LEGACY_COMPACTIONS = (
+    "SELECT count(*) FROM message WHERE session_id = ? "
+    "AND json_extract(data, '$.role') = 'assistant' "
+    "AND json_extract(data, '$.summary') = 1 "
+    "AND json_extract(data, '$.time.completed') IS NOT NULL")
 _MODEL_LIMIT = (
     "SELECT json_extract(json_extract(value, '$.body'), ?) FROM kv "
     "WHERE key = ?")
@@ -118,16 +141,21 @@ class OpenCodeAgent(AbstractCodingAgent):
         # ``cwd`` doesn't matter: OpenCode files every project's sessions in
         # the one database.
         rows = _query(_LAST_ASSISTANT_MESSAGES, (session_id, limit))
-        if rows is None:
-            return None
-        entries = [entry for (data,) in reversed(rows)
-                   for entry in _message_entries(data)]
+        if rows:
+            messages = [_json_object(data) for (data,) in reversed(rows)]
+        else:
+            messages = _legacy_messages(session_id, limit)
+            if not messages:
+                return None if rows is None else []
+        entries = [entry for message in messages
+                   for entry in _message_entries(message)]
         return entries[-limit:]
 
     @classmethod
     def context_usage(cls, session_id: str,
                       cwd: Path) -> ContextUsage | None:
-        rows = _query(_LAST_USAGE, (session_id,)) or []
+        rows = (_query(_LAST_USAGE, (session_id,))
+                or _query(_LEGACY_LAST_USAGE, (session_id,)) or [])
         message = _json_object(rows[0][0]) if rows else {}
         tokens = message.get("tokens")
         used = window = 0
@@ -140,11 +168,16 @@ class OpenCodeAgent(AbstractCodingAgent):
                     + token_count(cache.get("read"))
                     + token_count(cache.get("write")))
             model = message.get("model")
-            if used and isinstance(model, dict):
+            if not isinstance(model, dict):  # OpenCode 1.x
+                model = {"providerID": message.get("providerID"),
+                         "id": message.get("modelID")}
+            if used:
                 window = _context_window(str(model.get("providerID") or ""),
                                          str(model.get("id") or ""))
-        counted = _query(_COMPACTIONS, (session_id,)) or [(0,)]
-        compactions = token_count(counted[0][0])
+        compactions = 0
+        for sql in (_COMPACTIONS, _LEGACY_COMPACTIONS):
+            counted = _query(sql, (session_id,)) or [(0,)]
+            compactions += token_count(counted[0][0])
         if not used and not compactions:
             return None
         return ContextUsage(used, window, compactions)
@@ -317,12 +350,28 @@ def _iso(milliseconds: object) -> str:
     return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _message_entries(data: str) -> list[PeepEntry]:
+def _legacy_messages(session_id: str, limit: int) -> list[dict]:
+    """The last assistant messages of an OpenCode 1.x session, oldest first.
+
+    Each in the shape of a ``session_message`` row: its parts as ``content``.
+    """
+    messages: dict[str, dict] = {}
+    for message_id, data, part in _query(
+            _LEGACY_ASSISTANT_PARTS, (session_id, limit)) or []:
+        if message_id not in messages:
+            messages[message_id] = {**_json_object(data), "content": []}
+        if part is not None:
+            messages[message_id]["content"].append(_json_object(part))
+    return list(messages.values())
+
+
+def _message_entries(message: dict) -> list[PeepEntry]:
     """The steps one assistant message carries: what the model thought, said or ran.
 
-    Tool output is left out; the call says what the agent is doing.
+    Tool output is left out; the call says what the agent is doing. Reads
+    both a ``session_message`` content block and an OpenCode 1.x part (tool
+    name in ``tool``, time in ``time.start``).
     """
-    message = _json_object(data)
     time = message.get("time")
     created = time.get("created") if isinstance(time, dict) else None
     content = message.get("content")
@@ -331,8 +380,8 @@ def _message_entries(data: str) -> list[PeepEntry]:
         if not isinstance(block, dict):
             continue
         time = block.get("time")
-        timestamp = _iso((time.get("created") if isinstance(time, dict)
-                          else None) or created)
+        timestamp = _iso((time.get("created") or time.get("start")
+                          if isinstance(time, dict) else None) or created)
         kind = block.get("type")
         text = str(block.get("text") or "")
         if kind == "reasoning" and text.strip():
@@ -342,7 +391,7 @@ def _message_entries(data: str) -> list[PeepEntry]:
         elif kind == "tool":
             state = block.get("state")
             entries.append(PeepEntry("tool", tool_summary(
-                str(block.get("name") or "tool"),
+                str(block.get("name") or block.get("tool") or "tool"),
                 state.get("input") if isinstance(state, dict) else None),
                 timestamp))
     return entries
