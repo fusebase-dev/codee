@@ -359,6 +359,103 @@ class OpenCodeSessionTest(unittest.TestCase):
                     OpenCodeAgent.peep(self.SESSION, Path("/")))
 
 
+class OpenCode1SessionTest(unittest.TestCase):
+    """OpenCode 1.x: the session is in `message` and `part`, with an empty
+    `session_message` (rows as `opencode run` of 1.19.6 writes them)."""
+
+    SESSION = "ses_d9f631410ffej6H238oDDHXl1k"
+
+    def _database(self, data_home: str,
+                  *messages: tuple[str, dict, list[dict]]) -> None:
+        folder = Path(data_home) / "opencode"
+        folder.mkdir()
+        connection = sqlite3.connect(folder / "opencode.db")
+        connection.execute(
+            "CREATE TABLE session_message (id text PRIMARY KEY, "
+            "session_id text NOT NULL, type text NOT NULL, "
+            "seq integer NOT NULL, time_created integer NOT NULL, "
+            "time_updated integer NOT NULL, data text NOT NULL)")
+        connection.execute(
+            "CREATE TABLE message (id text PRIMARY KEY, session_id text "
+            "NOT NULL, time_created integer NOT NULL, time_updated integer "
+            "NOT NULL, data text NOT NULL)")
+        connection.execute(
+            "CREATE TABLE part (id text PRIMARY KEY, message_id text NOT "
+            "NULL, session_id text NOT NULL, time_created integer NOT NULL, "
+            "time_updated integer NOT NULL, data text NOT NULL)")
+        connection.execute(
+            "CREATE TABLE kv (key text PRIMARY KEY, value text NOT NULL, "
+            "time_created integer NOT NULL, time_updated integer NOT NULL)")
+        connection.execute(
+            "INSERT INTO kv VALUES ('models-dev:catalog', ?, 0, 0)",
+            (json.dumps({"updatedAt": 0, "body": json.dumps(
+                {"stub": {"models": {"m": {"limit": {"context": 200000}}}}})}),))
+        for index, (session, data, parts) in enumerate(messages):
+            created = 1796917227332 + index * 1000
+            connection.execute(
+                "INSERT INTO message VALUES (?, ?, ?, 0, ?)",
+                (f"msg_{index}", session, created, json.dumps(data)))
+            for number, part in enumerate(parts):
+                connection.execute(
+                    "INSERT INTO part VALUES (?, ?, ?, ?, 0, ?)",
+                    (f"prt_{index}_{number}", f"msg_{index}", session,
+                     created, json.dumps(part)))
+        connection.commit()
+        connection.close()
+
+    def _assistant(self, *parts: dict, tokens: dict | None = None,
+                   **fields) -> tuple[str, dict, list[dict]]:
+        return (self.SESSION, {
+            "role": "assistant", "modelID": "m", "providerID": "stub",
+            "time": {"created": 1796917230261, "completed": 1796917234244},
+            "tokens": tokens or {"input": 0, "output": 0, "reasoning": 0,
+                                 "cache": {"write": 0, "read": 0}},
+            **fields}, list(parts))
+
+    def _run(self, data_home: str) -> None:
+        self._database(
+            data_home,
+            (self.SESSION, {"role": "user"},
+             [{"type": "text", "text": "Run echo one"}]),
+            self._assistant(
+                {"type": "step-start", "snapshot": "7ef8"},
+                {"type": "tool", "tool": "bash", "callID": "call_1",
+                 "state": {"status": "completed",
+                           "input": {"command": "echo one"},
+                           "output": "one\n",
+                           "time": {"start": 1796917233408}}},
+                {"type": "step-finish", "reason": "tool-calls"},
+                tokens={"input": 1200, "output": 30, "reasoning": 0,
+                        "cache": {"write": 0, "read": 800}}),
+            self._assistant(
+                {"type": "step-start"},
+                {"type": "text", "text": "All done.",
+                 "time": {"start": 1796917234486}},
+                {"type": "step-finish", "reason": "stop"}),
+            self._assistant(summary=True),
+            ("ses_other", {"role": "assistant"},
+             [{"type": "text", "text": "Not mine"}]))
+
+    def test_reads_the_steps_from_message_and_part(self) -> None:
+        with tempfile.TemporaryDirectory() as data_home:
+            self._run(data_home)
+            with patch.dict(os.environ, {"XDG_DATA_HOME": data_home}):
+                steps = OpenCodeAgent.peep(self.SESSION, Path("/"))
+
+        self.assertEqual([(step.kind, step.text) for step in steps],
+                         [("tool", "bash: echo one"), ("text", "All done.")])
+        self.assertEqual(steps[1].timestamp, "2026-12-10T15:40:34.486Z")
+
+    def test_reads_the_tokens_and_compactions_from_message(self) -> None:
+        with tempfile.TemporaryDirectory() as data_home:
+            self._run(data_home)
+            with patch.dict(os.environ, {"XDG_DATA_HOME": data_home}):
+                usage = OpenCodeAgent.context_usage(self.SESSION, Path("/"))
+
+        self.assertEqual((usage.tokens, usage.window, usage.compactions),
+                         (2030, 200000, 1))
+
+
 class OpenCodeDefaultModelTest(unittest.TestCase):
     def test_the_default_model_is_the_one_of_the_config(self) -> None:
         for output, model in (('{"model": "stub/one"}', "stub/one"),
