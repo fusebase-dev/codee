@@ -4,6 +4,7 @@ import sys
 import time
 from pathlib import Path
 
+from codee_main_context.context import data_dir
 from codee_main_context.logging import (
     configure_logging, enable_debug, get_logger)
 
@@ -68,6 +69,9 @@ def main() -> int:
     configure_logging()
 
     _ensure_initialized()
+    # The executor and the admin UI start at the same time, and the executor
+    # opens the runs database in this directory before the admin UI makes it.
+    data_dir().mkdir(parents=True, exist_ok=True)
 
     commands = [
         [sys.executable, "-m", "codee.executor"],
