@@ -563,6 +563,14 @@ EMPTY_RUN = RunRecord(**{name: "" for name, field in
                          RunRecord.model_fields.items() if field.is_required()})
 
 
+def _tab_closed(state: rx.State) -> bool:
+    """The tab of this state is closed. A background loop must end then: a
+    closed tab does not open another page, so the other checks never stop it.
+    After a cut connection, Reflex connects again and runs on_load."""
+    return (state.router.session.client_token
+            not in app.event_namespace.token_to_sid)
+
+
 class AdminState(rx.State):
     skills: list[SkillSummary] = []
     skill_query: str = ""
@@ -1534,7 +1542,8 @@ class AdminState(rx.State):
             async with self:
                 # A later visit is polling now, or the dashboard is no longer
                 # the page on screen: either way this poll is done.
-                if self.dashboard_watch != watch or self.active_route != "/":
+                if (self.dashboard_watch != watch or self.active_route != "/"
+                        or _tab_closed(self)):
                     return
                 try:
                     self._refresh_dashboard()
@@ -1560,7 +1569,8 @@ class AdminState(rx.State):
             return
         while True:
             async with self:
-                if self.dashboard_watch != watch or self.active_route != "/":
+                if (self.dashboard_watch != watch or self.active_route != "/"
+                        or _tab_closed(self)):
                     return
                 self.claude_usage_loading = not self.claude_account_usage
 
@@ -1652,7 +1662,8 @@ class AdminState(rx.State):
                 "search", self.runs_query)
         while True:
             async with self:
-                if self.runs_watch != watch or self.active_route != "/runs":
+                if (self.runs_watch != watch or self.active_route != "/runs"
+                        or _tab_closed(self)):
                     return
                 try:
                     visible_count = max(RUNS_PAGE_SIZE, len(self.runs))

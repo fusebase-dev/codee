@@ -584,16 +584,56 @@ def test_the_address_can_have_the_search_of_the_runs(parameters, search) -> None
 
     state = State(runs_watch=0, runs_query="before", runs=[],
                   active_route="/runs", router=SimpleNamespace(
-                      url=SimpleNamespace(query_parameters=parameters)))
+                      url=SimpleNamespace(query_parameters=parameters),
+                      session=SimpleNamespace(client_token="tab")))
 
     def fetch(_offset, _limit):
         state.active_route = "/"  # the user leaves, and the loop ends
         return [state.runs_query]
 
     state._fetch_runs_page = fetch
-    with patch("codee.admin.asyncio.sleep", AsyncMock()):
+    with patch.object(app, "_event_namespace",
+                      SimpleNamespace(token_to_sid={"tab": "sid"})), \
+            patch("codee.admin.asyncio.sleep", AsyncMock()):
         asyncio.run(AdminState.poll_runs.fn(state))
     assert state.runs == [search]
+
+
+@pytest.mark.parametrize("poll, route", [
+    (AdminState.poll_dashboard, "/"), (AdminState.poll_runs, "/runs"),
+    (AdminState.poll_claude_account_usage, "/")])
+def test_a_closed_tab_ends_the_poll(poll, route) -> None:
+    class State(SimpleNamespace):
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_error) -> None:
+            pass
+
+    state = State(dashboard_watch=0, runs_watch=0, runs_query="", runs=[],
+                  active_route=route, claude_code_rotate_keys=True,
+                  claude_account_usage=[], claude_usage_loading=False,
+                  _refresh_dashboard=Mock(),
+                  _fetch_runs_page=Mock(return_value=[]),
+                  router=SimpleNamespace(
+                      url=SimpleNamespace(query_parameters={}),
+                      session=SimpleNamespace(client_token="tab")))
+    tabs = {"tab": "sid"}
+    waits = 0
+
+    async def sleep(_seconds) -> None:
+        nonlocal waits
+        waits += 1
+        assert waits < 5, "The poll does not end"
+        tabs.clear()  # the user closes the tab
+
+    with patch.object(app, "_event_namespace",
+                      SimpleNamespace(token_to_sid=tabs)), \
+            patch("codee.admin.SERVICE.claude_code_account_usage",
+                  return_value=[]), \
+            patch("codee.admin.asyncio.sleep", sleep):
+        asyncio.run(poll.fn(state))
+    assert waits == 1
 
 
 @pytest.mark.parametrize("search, address", [
