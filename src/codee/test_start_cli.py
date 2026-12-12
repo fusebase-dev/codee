@@ -100,6 +100,28 @@ class StartCliTest(unittest.TestCase):
 
     @patch("codee.start_cli._ensure_initialized")
     @patch("codee.start_cli.subprocess.Popen")
+    def test_creates_data_directory_before_services_start(
+        self, popen: Mock, ensure_initialized: Mock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            data = Path(temporary_directory) / ".codee"
+            existed_at_start: list[bool] = []
+
+            def start(command: list[str]) -> Mock:
+                existed_at_start.append(data.is_dir())
+                process = Mock()
+                process.poll.return_value = 0
+                return process
+
+            popen.side_effect = start
+            with patch.dict(os.environ, {"CODEE_DATA_DIR": str(data)}), \
+                    patch.object(sys, "argv", ["codee-start"]):
+                main()
+
+        self.assertEqual(existed_at_start, [True, True])
+
+    @patch("codee.start_cli._ensure_initialized")
+    @patch("codee.start_cli.subprocess.Popen")
     def test_debug_flag_is_exported_and_not_forwarded(
         self, popen: Mock, ensure_initialized: Mock
     ) -> None:
