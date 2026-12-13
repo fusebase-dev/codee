@@ -2904,13 +2904,18 @@ class AdminService:
         except Exception:
             return {}
 
-    def search_plugin_field(self, key: str,
-                            query: str) -> tuple[list[dict[str, str]], str]:
-        """Ask the plugin owning field ``key`` for options: (results, error)."""
+    def search_plugin_field(self, key: str, query: str, refresh: bool = False
+                            ) -> tuple[list[dict[str, str]], str]:
+        """Ask the plugin owning field ``key`` for options: (results, error).
+
+        ``refresh`` makes the plugin forget the options it cached first.
+        """
         owner, settings = self._field_owner(key)
         if owner is None:
             return [], f"No plugin field {key}"
         try:
+            if refresh:
+                owner.refresh_field(key, settings)
             options = owner.search_field(key, query.strip(), settings)
         except Exception as exc:
             # A plugin's message is meant for the user; anything else still

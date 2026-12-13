@@ -92,6 +92,19 @@ class ChannelSearchTest(unittest.TestCase):
         self.assertEqual(len(everything), 3)
         self.assertEqual(graph.calls, 1)
 
+    def test_refresh_asks_teams_again(self) -> None:
+        graph = self.Channels([])
+        plugin = TeamsPlugin(graph)
+        plugin.search_field(CHANNELS_FIELD, "", {})
+        graph.result = [ChannelInfo("t1", "Support", "19:a@thread.tacv2",
+                                    "New")]
+
+        plugin.refresh_field(CHANNELS_FIELD, {})
+        found = plugin.search_field(CHANNELS_FIELD, "", {})
+
+        self.assertEqual([o.label for o in found], ["Support / New"])
+        self.assertEqual(graph.calls, 2)
+
     def test_names_channels_stored_as_ids_or_links(self) -> None:
         plugin = TeamsPlugin(self.Channels([
             ChannelInfo(TEAM, "Support", CHANNEL, "General")]))

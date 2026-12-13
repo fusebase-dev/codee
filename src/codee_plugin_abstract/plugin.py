@@ -291,6 +291,13 @@ class AbstractCodeePlugin(ABC):
         """
         return []
 
+    def refresh_field(self, key: str, settings: dict[str, str]) -> None:
+        """Forget any options cached for field ``key``.
+
+        Called when the user asks to refresh the list; the next
+        ``search_field`` asks the source again.
+        """
+
     def describe_field_values(self, key: str, values: list[str],
                               settings: dict[str, str]) -> dict[str, str]:
         """Labels for stored values that came without one (typed by hand).

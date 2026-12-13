@@ -232,6 +232,11 @@ class TeamsPlugin(AbstractCodeePlugin):
                             label=_label(channel))
                 for channel in matches[:MAX_SEARCH_RESULTS]]
 
+    def refresh_field(self, key, settings):
+        """Drop the cached channels: a channel made a minute ago shows up."""
+        if key == CHANNELS_FIELD:
+            self._channels = None
+
     def describe_field_values(self, key, values, settings):
         """Names for channels stored as bare IDs or pasted links."""
         if key != CHANNELS_FIELD:
