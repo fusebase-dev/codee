@@ -1120,8 +1120,13 @@ class AdminState(rx.State):
         self.field_search_results = []
         return self.search_field(key, "")
 
+    def refresh_field_search(self, key: str) -> Any:
+        """Search again with the plugin's cached options dropped."""
+        self.field_search_key = key
+        return AdminState.run_field_search(True)
+
     @rx.event(background=True)
-    async def run_field_search(self) -> None:
+    async def run_field_search(self, refresh: bool = False) -> None:
         """Ask the plugin off the event loop: it may call a remote API.
 
         An answer for a query that has since been typed over is dropped; the
@@ -1132,7 +1137,7 @@ class AdminState(rx.State):
             self.field_searching = True
             self.field_search_error = ""
         results, error = await asyncio.to_thread(
-            SERVICE.search_plugin_field, key, query)
+            SERVICE.search_plugin_field, key, query, refresh)
         async with self:
             if (key, query) != (self.field_search_key, self.field_search_query):
                 return
@@ -3874,12 +3879,23 @@ def field_picker(item: PluginSkillField) -> rx.Component:
             rx.popover.trigger(box),
             rx.popover.content(
                 rx.vstack(
-                    rx.input(placeholder="Search…",
-                             value=AdminState.field_search_query,
-                             on_change=lambda query: AdminState.search_field(
-                                 item.key, query),
-                             debounce_timeout=350, auto_focus=True,
-                             width="100%"),
+                    rx.hstack(
+                        rx.input(placeholder="Search…",
+                                 value=AdminState.field_search_query,
+                                 on_change=lambda query:
+                                     AdminState.search_field(item.key, query),
+                                 debounce_timeout=350, auto_focus=True,
+                                 width="100%"),
+                        rx.tooltip(
+                            rx.icon_button(
+                                rx.icon("refresh-cw", size=14),
+                                variant="soft", color_scheme="gray",
+                                aria_label="Refresh the list",
+                                loading=AdminState.field_searching,
+                                on_click=AdminState.refresh_field_search(
+                                    item.key)),
+                            content="Refresh the list"),
+                        spacing="2", align="center", width="100%"),
                     field_search_results(item),
                     spacing="2", width="100%"),
                 style={"width": "var(--radix-popover-trigger-width)"}),
