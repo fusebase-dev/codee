@@ -30,6 +30,7 @@ class FakeState(SimpleNamespace):
         for name, field in ChatState.get_fields().items():
             if name in chat_ui._view(ANN, "/chat", "", 1):
                 self.__dict__[name] = field.default_value()
+        self.__dict__["picked_agent"] = ""
         self.assigned.clear()
 
     def __setattr__(self, name, value) -> None:
@@ -290,6 +291,32 @@ class ChatPageTest(ChatCase):
         state.page, state.last_model = "/", "opus"
         ChatState.open_input.fn(state)
         self.assertEqual(state.last_model, "opus")
+
+    def test_the_agent_of_a_new_chat(self) -> None:
+        state = FakeState()
+        state.models, state._models_agent = [], ""
+        with patch.object(chat_ui.chats, "chat_agents",
+                          return_value=["claude_code", "codex"]):
+            ChatState.open_input.fn(state)
+        self.assertEqual([option["id"] for option in state.agent_options],
+                         ["claude_code", "codex"])
+        ChatState.pick_model.fn(state, "haiku")
+        ChatState.pick_agent.fn(state, "codex")
+        self.assertEqual((state.picked_agent, state.picked_model),
+                         ("codex", None))
+        self.assertEqual(self.load_models(state, [GPT]), ["codex"])
+        # The default agent is "", so a later change of Settings applies.
+        ChatState.pick_agent.fn(state, "claude_code")
+        self.assertEqual(state.picked_agent, "")
+
+    def test_the_name_of_the_selected_agent(self) -> None:
+        state = ChatState(_reflex_internal_init=True)
+        self.assertEqual(state.agent_name, "")
+        state.agent_options = [{"id": "claude_code", "label": "Claude Code"},
+                               {"id": "codex", "label": "Codex"}]
+        self.assertEqual(state.agent_name, "Claude Code")
+        state.picked_agent = "codex"
+        self.assertEqual(state.agent_name, "Codex")
 
     def test_send_again_uses_the_selected_model(self) -> None:
         self.error = RuntimeError("no such model")

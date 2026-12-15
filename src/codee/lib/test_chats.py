@@ -278,6 +278,19 @@ class ConversationTest(ChatCase):
         self.assertEqual(self.chat(chat_id)["agent"], "claude_code")
         self.assertEqual(self.chat(other)["agent"], "codex")
 
+    def test_the_selected_agent(self) -> None:
+        with patch.object(chats, "installed_coding_agents",
+                          return_value=[CodingAgent.CLAUDE_CODE,
+                                        CodingAgent.CODEX]):
+            self.assertEqual(chats.chat_agents(self.context),
+                             ["claude_code", "codex"])
+            chat_id = self.ask("first", agent="codex")
+            # A chat keeps its agent.
+            self.ask("second", chat_id, agent="claude_code")
+            self.assert_refused("cannot run", chats.send, ANN, "x",
+                                agent="opencode")
+        self.assertEqual(self.chat(chat_id)["agent"], "codex")
+
 
 class PromptTest(ChatCase):
     def setUp(self) -> None:

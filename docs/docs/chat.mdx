@@ -45,14 +45,21 @@ characters: attach a longer text as a file.
 Codee keeps the files on its host, in `chat_files` in the Codee data folder. Codee can delete
 them 30 days after the last message of the chat. The chat then still shows their names.
 
-## Select a model
+## Select the agent and the model
 
-The [default agent](./configuration#default-agent) from **Settings** answers. A chat keeps the
-agent that it started with, also when you change the default later.
+The input of a new chat has an agent menu, next to the model menu. It shows the
+[default agent](./configuration#default-agent) from **Settings** first. To start the chat with a
+different agent, for example Codex or OpenCode, click the agent name and select one. The menu
+shows only the agents that are installed on the Codee host.
 
-To select the model, click **Default model** in the input. You can search the list, or type a
-model code that is not in the list and click **Use**. **Default model** is the model that the
-agent itself uses by default. You can change the model before each message.
+A chat keeps the agent that it started with, also when you change the default later. The chat
+header shows this agent.
+
+To select the model, click **Default model** in the input. The list shows the models of the
+selected agent. You can search the list, or type a model code that is not in the list and click
+**Use**. **Default model** is the model that the agent itself uses by default. When you select a
+different agent, the model goes back to **Default model**. You can change the model before each
+message.
 
 ## Run a skill
 
