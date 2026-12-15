@@ -26,7 +26,8 @@ from codee_database.database import get_db_connection
 from codee_main_context.context import (
     CodeeMainContext, CodingAgent, load_settings, project_root, skills_dir)
 
-from codee.coding_agents import CODING_AGENTS, build_coding_agent
+from codee.coding_agents import (CODING_AGENTS, build_coding_agent,
+                                 installed_coding_agents)
 from codee.lib import agent_requests, attachments
 from codee.lib.agent_requests import (
     CANCELLED, CHAT, FAILED, QUEUED, RUNNING, SUCCEEDED, AgentRequest,
@@ -65,8 +66,13 @@ class ChatError(RequestError):
 
 
 def send(context: CodeeMainContext, user: str, text: str, chat_id: str = "",
-         model: str = "", files: Sequence[UploadFile] = ()) -> str:
-    """Queue a message and return the chat id. No ``chat_id`` starts a chat."""
+         model: str = "", files: Sequence[UploadFile] = (),
+         agent: str = "") -> str:
+    """Queue a message and return the chat id. No ``chat_id`` starts a chat.
+
+    ``agent`` is for a new chat, empty for the default agent. A chat keeps
+    the agent that it started with.
+    """
     if not text.strip() and not files:
         raise ChatError("Write a message or attach a file.", 400)
     if len(text) > MAX_TEXT:
@@ -83,7 +89,7 @@ def send(context: CodeeMainContext, user: str, text: str, chat_id: str = "",
     else:
         agent_requests.init(context)
         chat_id = message_id
-        provider = load_settings(context.data_dir).coding_agent.value
+        provider = _new_chat_agent(context, agent)
         session_id = str(uuid.uuid4())
     folder = _files_dir(context) / chat_id / message_id
     saved = []
@@ -367,6 +373,24 @@ def _last_if_ready(context: CodeeMainContext, user: str,
 def _check_not_paused(context: CodeeMainContext) -> None:
     if is_paused(context):
         raise ChatError(PAUSED)
+
+
+def _new_chat_agent(context: CodeeMainContext, agent: str) -> str:
+    if not agent:
+        return load_settings(context.data_dir).coding_agent.value
+    if agent not in chat_agents(context):
+        raise ChatError("Codee cannot run this agent.", 400)
+    return agent
+
+
+def chat_agents(context: CodeeMainContext) -> list[str]:
+    """The agents that a new chat can use: the installed ones and the default.
+
+    The default first, then in the order of ``CODING_AGENTS``.
+    """
+    default = load_settings(context.data_dir).coding_agent
+    return [default.value, *(agent.value for agent in installed_coding_agents()
+                             if agent != default)]
 
 
 def _check_model(model: str) -> None:

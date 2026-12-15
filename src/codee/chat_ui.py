@@ -56,6 +56,7 @@ class _ChatComponent(NoSSRComponent):
     note: Var[str] = field()
     note_action: Var[str] = field()
     model: Var[str] = field()
+    agent: Var[str] = field()
 
     on_open: EventHandler[no_args_event_spec] = field()
     on_sent: EventHandler[lambda chat_id: [chat_id]] = field()
@@ -109,6 +110,10 @@ class ChatState(rx.State):
     models_loading: bool = False
     model_query: str = ""
     _models_agent: str = ""
+    # The agents for a new chat, as {"id", "label"}, the default first.
+    agent_options: list[dict[str, str]] = []
+    # The agent that the user selected for a new chat. "" is the default.
+    picked_agent: str = ""
     _watch: int = 0
     _list_size: int = LIST_SIZE
 
@@ -127,6 +132,15 @@ class ChatState(rx.State):
                 return option.name
         return (self.last_model_name if self.model == self.last_model
                 else self.model)
+
+    @rx.var
+    def agent_name(self) -> str:
+        """The agent of a new chat, as the agent menu shows it."""
+        for option in self.agent_options:
+            if option["id"] == self.picked_agent:
+                return option["label"]
+        options = self.agent_options
+        return options[0]["label"] if options else ""
 
     @rx.var
     def found_models(self) -> list[ModelOption]:
@@ -197,6 +211,10 @@ class ChatState(rx.State):
         Not part of ``follow``, which also runs after a cut connection.
         """
         self.picked_model = None
+        self.picked_agent = ""
+        self.agent_options = [
+            {"id": agent, "label": agent_label(CodingAgent(agent))}
+            for agent in chats.chat_agents(_service.context)]
         if self.page != self._route():
             # The Dashboard shows its input before the first read.
             self.agent = self.last_model = self.last_model_name = ""
@@ -210,6 +228,15 @@ class ChatState(rx.State):
         self.picked_model = model
 
     @rx.event
+    def pick_agent(self, agent: str) -> None:
+        if agent == self.agent_options[0]["id"]:
+            agent = ""  # the default agent of the settings, when it changes
+        if agent != self.picked_agent:
+            # A model of one agent is not valid for another one.
+            self.picked_agent = agent
+            self.picked_model = None
+
+    @rx.event
     def open_models(self, is_open: bool) -> Any:
         self.model_query = ""
         return ChatState.load_models if is_open else None
@@ -219,7 +246,7 @@ class ChatState(rx.State):
         async with self:
             # From the file, as chats.send reads it: the settings of _service
             # do not change when the user saves the Settings page.
-            agent = self.agent or load_settings(
+            agent = self.agent or self.picked_agent or load_settings(
                 _service.context.data_dir).coding_agent.value
             if self._models_agent != agent:
                 self._models_agent = agent
@@ -330,6 +357,21 @@ def _model_select() -> rx.Component:
             class_name="cc-model"))
 
 
+def _agent_select() -> rx.Component:
+    return rx.menu.root(
+        rx.menu.trigger(rx.el.button(
+            rx.el.span(ChatState.agent_name, class_name="cc-cut"),
+            rx.icon("chevron-down", size=14), type="button",
+            title=f"Agent: {ChatState.agent_name}",
+            aria_label=f"Agent: {ChatState.agent_name}",
+            class_name="cc-model")),
+        rx.menu.content(rx.foreach(
+            ChatState.agent_options,
+            lambda option: rx.menu.item(
+                option["label"],
+                on_click=ChatState.pick_agent(option["id"])))))
+
+
 def _composer_props() -> dict[str, Any]:
     return {"note": ChatState.note, "note_action": ChatState.note_action,
             "model": ChatState.model, "on_open": ChatState.open_input,
@@ -338,7 +380,8 @@ def _composer_props() -> dict[str, Any]:
 
 
 def _new_chat_input(**props: Any) -> rx.Component:
-    return ChatInput.create(_model_select(),
+    return ChatInput.create(_agent_select(), _model_select(),
+                            agent=ChatState.picked_agent,
                             placeholder="Ask a question or give Codee a task",
                             **{**_composer_props(), **props})
 

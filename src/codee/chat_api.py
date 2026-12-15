@@ -24,7 +24,7 @@ def routes(context: CodeeMainContext) -> list[Route]:
             return _error(403, "Cross-site request.")
         try:
             form, files = await attachments.read_form(
-                request, chats.MAX_TEXT, max_fields=3)
+                request, chats.MAX_TEXT, max_fields=4)
         except attachments.AttachmentError as exc:
             return _error(exc.status, str(exc))
         except HTTPException:
@@ -38,7 +38,7 @@ def routes(context: CodeeMainContext) -> list[Route]:
         try:
             chat_id = await run_in_threadpool(
                 chats.send, context, user, text, fields.get("chat", ""),
-                fields.get("model", ""), files)
+                fields.get("model", ""), files, fields.get("agent", ""))
         except chats.ChatError as exc:
             return _error(exc.status, str(exc))
         return JSONResponse({"chat": chat_id})
