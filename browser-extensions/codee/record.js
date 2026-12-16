@@ -23,6 +23,7 @@ if (!globalThis.codeeRecord) {
   const EDITABLE = '[contenteditable]:not([contenteditable="false"]), textarea';
   const PORT_MS = 5000; // no port after this time: the panel is gone, remove the overlay
   const BUTTON_TYPES = ["button", "submit", "reset", "image", "checkbox", "radio"];
+  const BAR_PLACE = "recordBarPlace"; // chrome.storage.local: { x, y } of the toolbar (NIM-50191)
 
   const clean = (text) => (text || "").replace(/\s+/g, " ").trim();
   const cut = (text, max = 300) => (text.length > max ? `${text.slice(0, max)}…` : text);
@@ -65,7 +66,9 @@ if (!globalThis.codeeRecord) {
       background: rgba(62, 99, 221, .06); }
     .bar { position: fixed; left: 16px; bottom: 16px; display: flex; align-items: center; gap: 6px; padding: 6px;
       border-radius: 10px; background: #1c2024; color: #fff; font: 500 13px/18px system-ui, sans-serif;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, .3); pointer-events: auto; }
+      box-shadow: 0 4px 16px rgba(0, 0, 0, .3); pointer-events: auto; white-space: nowrap; }
+    .grip { padding: 2px 3px; cursor: grab; color: rgba(255, 255, 255, .5); letter-spacing: -2px; user-select: none; touch-action: none; }
+    .grip:hover { color: #fff; }
     .rec { width: 10px; height: 10px; margin-left: 6px; border-radius: 50%; background: ${COLOR}; }
     .time { min-width: 36px; font-variant-numeric: tabular-nums; }
     button { all: unset; padding: 4px 10px; border-radius: 6px; cursor: pointer; font: inherit; color: #fff;
@@ -87,6 +90,7 @@ if (!globalThis.codeeRecord) {
     <div class="hover" hidden></div>
     <div class="dot" hidden></div>
     <div class="bar" role="toolbar" aria-label="Codee recording">
+      <span class="grip" title="Drag to move the toolbar" aria-hidden="true">&#8942;&#8942;</span>
       <span class="rec" aria-hidden="true"></span><span class="time">0:00</span>
       <button data-tool="arrow" aria-pressed="false" aria-label="Draw an arrow">&#8599; Arrow</button>
       <button data-tool="rect" aria-pressed="false" aria-label="Draw a rectangle">&#9634; Rectangle</button>
@@ -99,6 +103,7 @@ if (!globalThis.codeeRecord) {
   const hoverBox = $(".hover");
   const dot = $(".dot");
   const bar = $(".bar");
+  const grip = $(".grip");
 
   const SVG = "http://www.w3.org/2000/svg";
   const done = new AbortController();
@@ -108,6 +113,7 @@ if (!globalThis.codeeRecord) {
   const state = {
     started: 0, tool: "", shapes: [], drag: null, hovered: null, hoverTimer: 0, lastPointer: 0,
     scrollTimer: 0, resizeTimer: 0, selection: "", selectionTimer: 0, topLayer: -1, portTimer: 0,
+    place: null, move: null, moved: false,
   };
 
   function log(event, at = Date.now()) {
@@ -211,6 +217,40 @@ if (!globalThis.codeeRecord) {
     if (shapes) log({ type: "clear", shapes });
   }
 
+  // --- Toolbar place ------------------------------------------------------------
+
+  // Put the toolbar at state.place, but fully in the window. No place: the default bottom left.
+  function placeBar() {
+    if (!state.place) return;
+    const box = bar.getBoundingClientRect();
+    // innerWidth/innerHeight include the page scrollbars; clientWidth/clientHeight do not.
+    // scrollingElement is body in quirks mode, where its clientHeight is the window height (root has the page height).
+    const root = document.scrollingElement || document.documentElement;
+    const width = Math.min(innerWidth, root.clientWidth || innerWidth);
+    const height = Math.min(innerHeight, root.clientHeight || innerHeight);
+    const x = Math.max(0, Math.min(state.place.x, width - box.width));
+    const y = Math.max(0, Math.min(state.place.y, height - box.height));
+    Object.assign(bar.style, { left: `${x}px`, top: `${y}px`, bottom: "auto" });
+    return { x, y };
+  }
+
+  function moveBar(event) {
+    state.place = { x: event.clientX - state.move.x, y: event.clientY - state.move.y };
+    placeBar();
+  }
+
+  // Keep the place where the person put the toolbar, inside the window, for the next recording.
+  function endMove() {
+    state.move = null;
+    chrome.storage.local.set({ [BAR_PLACE]: placeBar() });
+  }
+
+  chrome.storage.local.get(BAR_PLACE).then((stored) => {
+    if (state.move || !stored[BAR_PLACE]) return;
+    state.place = stored[BAR_PLACE];
+    placeBar();
+  });
+
   // --- Pointer, click, hover --------------------------------------------------
 
   function hideHover() {
@@ -255,6 +295,13 @@ if (!globalThis.codeeRecord) {
     const { clientX: x, clientY: y } = event;
     dot.hidden = false;
     dot.style.transform = `translate(${x}px, ${y}px)`;
+    if (state.move) {
+      if (event.pointerId !== state.move.id) return; // a second finger does nothing during the move
+      if (event.buttons & 1) moveBar(event);
+      else endMove(); // the button went up outside the window
+      hideHover();
+      return;
+    }
     if (state.drag) {
       state.drag.to = { x, y };
       drawShape(state.drag);
@@ -292,6 +339,10 @@ if (!globalThis.codeeRecord) {
   }
 
   function block(event) {
+    if (state.move) {
+      stop(event); // no text selection on the page while the toolbar moves
+      return true;
+    }
     if (!inertBar(event) && (!state.tool || onBar(event))) return false;
     stop(event);
     return true;
@@ -299,6 +350,19 @@ if (!globalThis.codeeRecord) {
 
   function pointerDown(event) {
     ring(event.clientX, event.clientY);
+    if (state.move) {
+      stop(event); // a second finger during the move: no shape, no page press
+      return;
+    }
+    state.moved = false;
+    // The grip moves the toolbar. Found by place, so it works also when a modal dialog makes the toolbar inert.
+    if (inside(grip, event) && event.button === 0) {
+      stop(event);
+      const box = bar.getBoundingClientRect();
+      state.move = { id: event.pointerId, x: event.clientX - box.left, y: event.clientY - box.top };
+      state.place = { x: box.left, y: box.top };
+      return;
+    }
     if (!block(event) || onBar(event) || event.button !== 0) return;
     const from = { x: event.clientX, y: event.clientY };
     state.drag = { tool: state.tool, node: shapeNode(state.tool), from, to: from };
@@ -306,6 +370,14 @@ if (!globalThis.codeeRecord) {
   }
 
   function pointerUp(event) {
+    if (state.move) {
+      stop(event);
+      if (event.pointerId !== state.move.id) return;
+      moveBar(event);
+      endMove();
+      state.moved = true; // the click after this button-up is not a page click
+      return;
+    }
     if (!state.drag) {
       block(event);
       return;
@@ -319,6 +391,11 @@ if (!globalThis.codeeRecord) {
   }
 
   function click(event) {
+    if (state.moved) {
+      state.moved = false;
+      stop(event);
+      return;
+    }
     if (inertBar(event)) {
       const button = [...bar.querySelectorAll("button")].find((node) => inside(node, event));
       if (button) actions.get(button)();
@@ -390,6 +467,7 @@ if (!globalThis.codeeRecord) {
   }
 
   function resized() {
+    placeBar();
     clearTimeout(state.resizeTimer);
     state.resizeTimer = setTimeout(() => log({ type: "resize", w: innerWidth, h: innerHeight }), SETTLE_MS);
   }
@@ -465,6 +543,7 @@ if (!globalThis.codeeRecord) {
   on(window, "pointermove", pointerMove, { capture: true, passive: true });
   on(window, "pointerdown", pointerDown, { capture: true });
   on(window, "pointerup", pointerUp, { capture: true });
+  on(window, "pointercancel", (event) => state.move?.id === event.pointerId && endMove(), { capture: true });
   for (const type of ["mousedown", "mouseup", "contextmenu", "dblclick", "auxclick"]) on(window, type, block, { capture: true });
   on(window, "click", click, { capture: true });
   on(window, "keydown", keyDown, { capture: true });
