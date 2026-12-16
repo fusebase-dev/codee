@@ -296,6 +296,7 @@ if (!globalThis.codeeRecord) {
     dot.hidden = false;
     dot.style.transform = `translate(${x}px, ${y}px)`;
     if (state.move) {
+      if (event.pointerId !== state.move.id) return; // a second finger does nothing during the move
       if (event.buttons & 1) moveBar(event);
       else endMove(); // the button went up outside the window
       hideHover();
@@ -349,12 +350,16 @@ if (!globalThis.codeeRecord) {
 
   function pointerDown(event) {
     ring(event.clientX, event.clientY);
+    if (state.move) {
+      stop(event); // a second finger during the move: no shape, no page press
+      return;
+    }
     state.moved = false;
     // The grip moves the toolbar. Found by place, so it works also when a modal dialog makes the toolbar inert.
     if (inside(grip, event) && event.button === 0) {
       stop(event);
       const box = bar.getBoundingClientRect();
-      state.move = { x: event.clientX - box.left, y: event.clientY - box.top };
+      state.move = { id: event.pointerId, x: event.clientX - box.left, y: event.clientY - box.top };
       state.place = { x: box.left, y: box.top };
       return;
     }
@@ -367,6 +372,7 @@ if (!globalThis.codeeRecord) {
   function pointerUp(event) {
     if (state.move) {
       stop(event);
+      if (event.pointerId !== state.move.id) return;
       moveBar(event);
       endMove();
       state.moved = true; // the click after this button-up is not a page click
@@ -537,7 +543,7 @@ if (!globalThis.codeeRecord) {
   on(window, "pointermove", pointerMove, { capture: true, passive: true });
   on(window, "pointerdown", pointerDown, { capture: true });
   on(window, "pointerup", pointerUp, { capture: true });
-  on(window, "pointercancel", () => state.move && endMove(), { capture: true });
+  on(window, "pointercancel", (event) => state.move?.id === event.pointerId && endMove(), { capture: true });
   for (const type of ["mousedown", "mouseup", "contextmenu", "dblclick", "auxclick"]) on(window, type, block, { capture: true });
   on(window, "click", click, { capture: true });
   on(window, "keydown", keyDown, { capture: true });
