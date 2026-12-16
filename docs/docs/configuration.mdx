@@ -90,7 +90,12 @@ Switch this on and connect one ChatGPT account per plan. Every five minutes Code
   token can be used only once, so the old copy is dead after Codex renews it.
 
 Leave the option off and Codee never touches `auth.json`: Codex runs on the sign-in the
-machine already has (`codex login`).
+machine already has (`codex login`). Codee does not keep a copy of that sign-in: when you
+switch the option off after use, Codex stays on the last account Codee wrote. Run
+`codex login` again to go back to the machine sign-in.
+
+To reconnect an account that shows "sign in again", connect it again: Codee renews the
+existing row and does not add a second one.
 
 Accounts are kept in Codee's SQLite database, like the Claude accounts. Only the on/off
 switch is in `settings.json`. Codee reads and writes the file store only: if Codex is set

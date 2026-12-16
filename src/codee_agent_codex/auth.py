@@ -249,8 +249,11 @@ def read_auth() -> Tokens:
     return tokens_from(section) if isinstance(section, dict) else Tokens("", "", "")
 
 
-def write_auth(tokens: Tokens) -> None:
+def write_auth(tokens: Tokens, refreshed_at_ms: int = 0) -> None:
     """Sign Codex in as ``tokens``. Other keys in the file are kept.
+
+    ``refreshed_at_ms`` is when the tokens were issued (0 = now). Codex plans
+    its own renewal from this time.
 
     Written through a temp file and a rename, so a run that starts at the same
     moment never reads half a file.
@@ -263,8 +266,10 @@ def write_auth(tokens: Tokens) -> None:
                    "access_token": tokens.access_token,
                    "refresh_token": tokens.refresh_token,
                    "account_id": tokens.account_id},
-        "last_refresh": datetime.now(timezone.utc).isoformat().replace(
-            "+00:00", "Z"),
+        "last_refresh": (datetime.fromtimestamp(refreshed_at_ms / 1000,
+                                                timezone.utc)
+                         if refreshed_at_ms else datetime.now(timezone.utc)
+                         ).isoformat().replace("+00:00", "Z"),
     })
     path = auth_file()
     path.parent.mkdir(parents=True, exist_ok=True)

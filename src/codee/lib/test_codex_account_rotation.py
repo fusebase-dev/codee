@@ -172,6 +172,47 @@ class RotationTest(unittest.TestCase):
         self.assertEqual(codex_accounts.current_account_id(self.context), second)
         self.assertEqual(self._signed_in_as(), "b@example.com")
 
+    def test_lost_renewal_race_keeps_the_account(self) -> None:
+        # Two callers read the row, both renew the single-use refresh token.
+        self._connect("a", expires_in_ms=60 * 1000)  # near its end
+        used = set()
+
+        def refresh(token):
+            if token in used:
+                raise auth.CodexAuthRefused("HTTP 401: refresh_token_reused")
+            used.add(token)
+            return {"access_token": _access_token("a2", 10 * DAY_MS),
+                    "refresh_token": "refresh-a2"}
+        self.refresh.side_effect = refresh
+        first_copy, second_copy = (codex_accounts.accounts(self.context)[0]
+                                   for _ in range(2))
+        codex_account_rotation.ensure_fresh(first_copy, self.context)
+        result = codex_account_rotation.ensure_fresh(second_copy, self.context)
+        stored = codex_accounts.accounts(self.context)[0]
+        self.assertFalse(stored.needs_reconnect)
+        self.assertFalse(result.needs_reconnect)
+        self.assertEqual(stored.refresh_token, "refresh-a2")
+        self.assertEqual(result.refresh_token, "refresh-a2")
+
+    def test_reconnect_renews_the_existing_row(self) -> None:
+        first = self._connect("a")
+        self._connect("b")
+        codex_accounts.retire_account(first, self.context)
+        again = self._connect("a")
+        accounts = codex_accounts.accounts(self.context)
+        self.assertEqual(again, first)
+        self.assertEqual(len(accounts), 2)
+        self.assertFalse(accounts[0].needs_reconnect)
+
+    def test_auth_file_keeps_the_token_time(self) -> None:
+        self._connect("a")
+        account = codex_accounts.accounts(self.context)[0]
+        codex_account_rotation.sign_in(account.id, self.context)
+        written = json.loads(self.auth_file.read_text())["last_refresh"]
+        expected = time.strftime("%Y-%m-%dT%H:%M:%S",
+                                 time.gmtime(account.refreshed_at / 1000))
+        self.assertTrue(written.startswith(expected), written)
+
     def test_idle_account_is_renewed(self) -> None:
         self._connect("a", expires_in_ms=20 * DAY_MS)
         second = self._connect("b", expires_in_ms=20 * DAY_MS)
