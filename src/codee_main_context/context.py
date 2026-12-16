@@ -197,6 +197,9 @@ class Settings:
     # in SQLite (codee_database.claude_code_accounts) for the same reason the
     # OAuth tokens do: this file is rewritten by the admin UI on every save.
     claude_code_rotate_keys: bool = False
+    # The same for Codex: rotate between the ChatGPT accounts in SQLite
+    # (codee_database.codex_accounts). Off = Codee never touches auth.json.
+    codex_rotate_accounts: bool = False
     # An extra clause every task query is narrowed by, keyed by provider value.
     # Written in the provider's own query language — JQL for JIRA, WIQL for
     # Azure DevOps — so it is kept per provider like the credentials are, and
@@ -273,6 +276,8 @@ def read_settings(data_dir: Path) -> Settings:
             workflow_models=data.get("workflow_models", {}),
             claude_code_rotate_keys=bool(
                 data.get("claude_code_rotate_keys", False)),
+            codex_rotate_accounts=bool(
+                data.get("codex_rotate_accounts", False)),
             max_parallel_agents=max(1, int(data.get("max_parallel_agents", 3))),
             history_days=history_days(data.get("history_days", HISTORY_DAYS)))
     except FileNotFoundError:
@@ -310,6 +315,7 @@ def save_settings(data_dir: Path, settings: Settings) -> None:
         "enabled_plugins": settings.enabled_plugins,
         "workflow_models": settings.workflow_models,
         "claude_code_rotate_keys": settings.claude_code_rotate_keys,
+        "codex_rotate_accounts": settings.codex_rotate_accounts,
         "max_parallel_agents": settings.max_parallel_agents,
         "history_days": settings.history_days,
     }, indent=2) + "\n"

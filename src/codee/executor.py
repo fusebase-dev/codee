@@ -21,7 +21,8 @@ from codee_main_context.logging import DEBUG_ENV_VAR, configure_logging, get_log
 from codee_tasks_abstract.provider import AbstractTasksProvider
 
 from codee.coding_agents import resolve_agent_code
-from codee.lib import agent_requests, claude_key_rotation, runs_db
+from codee.lib import (agent_requests, claude_key_rotation,
+                       codex_account_rotation, runs_db)
 from codee.lib.history_worker import HistoryWorker
 from codee.lib.plugins import (
     PluginScheduler, active_plugins, disabled_plugin_names, load_plugins,
@@ -592,6 +593,7 @@ def main() -> None:
     # key into Claude Code's credentials file, so an agent launched by that
     # tick already runs on the key Codee thinks it is running on.
     claude_key_rotation.start(context)
+    codex_account_rotation.start(context)
 
     for kind, (_, trigger) in load_plugins().triggers.items():
         log.info("Plugin trigger %s polls every %ss.", kind,

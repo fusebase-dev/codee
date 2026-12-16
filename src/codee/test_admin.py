@@ -437,7 +437,7 @@ def test_a_damaged_settings_file_is_an_error_on_each_page_that_saves() -> None:
     state = SimpleNamespace(
         workflow_agent="codex", workflow_model_query="", plugin_sections=[section],
         max_parallel_agents="3", work_items=[], tasks_provider="jira",
-        coding_agent="codex", claude_code_rotate_keys=False,
+        coding_agent="codex", claude_code_rotate_keys=False, codex_rotate_accounts=False,
         github_copilot_prompt_prefix="", _credentials=dict, _task_filter=str,
         # The longest period: Save then asks no question about deletion.
         history_days="3650", history_question="")
