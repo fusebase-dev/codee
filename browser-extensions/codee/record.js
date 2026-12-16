@@ -223,8 +223,13 @@ if (!globalThis.codeeRecord) {
   function placeBar() {
     if (!state.place) return;
     const box = bar.getBoundingClientRect();
-    const x = Math.max(0, Math.min(state.place.x, innerWidth - box.width));
-    const y = Math.max(0, Math.min(state.place.y, innerHeight - box.height));
+    // innerWidth/innerHeight include the page scrollbars; clientWidth/clientHeight do not.
+    // Min keeps innerHeight in quirks mode, where clientHeight is the page height.
+    const root = document.documentElement;
+    const width = Math.min(innerWidth, root.clientWidth || innerWidth);
+    const height = Math.min(innerHeight, root.clientHeight || innerHeight);
+    const x = Math.max(0, Math.min(state.place.x, width - box.width));
+    const y = Math.max(0, Math.min(state.place.y, height - box.height));
     Object.assign(bar.style, { left: `${x}px`, top: `${y}px`, bottom: "auto" });
     return { x, y };
   }
