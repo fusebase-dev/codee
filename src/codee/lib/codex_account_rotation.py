@@ -61,6 +61,16 @@ def ensure_fresh(account: Account, main_context: CodeeMainContext,
     try:
         fresh = auth.refresh_tokens(account.refresh_token)
     except auth.CodexAuthRefused as error:
+        # A refresh token is single-use. Another caller (the admin process,
+        # Codex itself) may have renewed it first: then the stored row holds
+        # the new token and the account is good.
+        adopt_file_tokens(main_context)
+        stored = next((row for row in codex_accounts.accounts(main_context)
+                       if row.id == account.id), None)
+        if stored and stored.refresh_token != account.refresh_token:
+            log.debug("Codex account %s was renewed by another caller.",
+                      describe(account))
+            return stored
         log.warning("Codex account %s can no longer be renewed and must be "
                     "connected again: %s", describe(account), error)
         codex_accounts.retire_account(account.id, main_context)
@@ -122,7 +132,8 @@ def sign_in(account_id: int, main_context: CodeeMainContext) -> Account:
         auth.write_auth(auth.Tokens(
             id_token=account.id_token, access_token=account.access_token,
             refresh_token=account.refresh_token,
-            account_id=account.chatgpt_account_id))
+            account_id=account.chatgpt_account_id),
+            refreshed_at_ms=account.refreshed_at)
         log.info("Codex is now signed in as %s.", describe(account))
     return account
 

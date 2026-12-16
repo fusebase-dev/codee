@@ -85,6 +85,15 @@ def accounts(main_context: CodeeMainContext) -> list[Account]:
 def add_account(label: str, chatgpt_account_id: str, plan: str,
                 id_token: str, access_token: str, refresh_token: str,
                 expires_at: int, main_context: CodeeMainContext) -> int:
+    """Store a sign-in. A reconnect of a known account (same ChatGPT account
+    id and email) renews that row and keeps its place, so there is never a
+    second row for one account."""
+    for account in accounts(main_context):
+        if (account.chatgpt_account_id == chatgpt_account_id
+                and account.label == label):
+            update_tokens(account.id, id_token, access_token, refresh_token,
+                          expires_at, main_context)
+            return account.id
     init(main_context)
     with closing(get_db_connection(main_context)) as conn, conn:
         last = conn.execute(
