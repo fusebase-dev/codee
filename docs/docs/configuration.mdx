@@ -69,6 +69,52 @@ With this on, the Dashboard grows a **Claude accounts** panel: one row per conne
 account, with a meter for the session window and one for the week, and the account
 currently doing the work lit up.
 
+## Codex
+
+Only shown when the `codex` CLI is installed on the machine Codee runs on.
+
+### Codex: use specified accounts - auto rotate
+
+The same rotation as for Claude Code, for ChatGPT accounts. A ChatGPT plan has a 5-hour
+window and a weekly window for Codex. When one is full, every Codex run fails until it resets.
+
+Switch this on and connect one ChatGPT account per plan. Every five minutes Codee:
+
+- reads the current account's usage (the same numbers `codex /status` shows),
+- when a window is full, writes the next account with allowance into Codex's `auth.json`
+  (`$CODEX_HOME/auth.json`, `~/.codex/auth.json` by default). Accounts are used in list
+  order, and after the last one Codee goes back to the first,
+- renews an access token before it ends, and renews accounts that wait their turn every
+  five days so they do not expire,
+- copies tokens that Codex renewed by itself back into its database. A ChatGPT refresh
+  token can be used only once, so the old copy is dead after Codex renews it.
+
+Leave the option off and Codee never touches `auth.json`: Codex runs on the sign-in the
+machine already has (`codex login`).
+
+Accounts are kept in Codee's SQLite database, like the Claude accounts. Only the on/off
+switch is in `settings.json`. Codee reads and writes the file store only: if Codex is set
+to keep its credentials in the OS keyring (`cli_auth_credentials_store`), rotation has no
+effect.
+
+**Set current** on the Dashboard writes that account into `auth.json` at once.
+
+#### Connecting an account
+
+**Connect a ChatGPT account** opens OpenAI's sign-in page (the same sign-in as
+`codex login`). At the end OpenAI sends the browser to `http://localhost:1455/auth/callback`,
+where `codex login` listens. Codee does not listen there, so the browser shows a "page not
+found" error. This is expected: copy the full address from the address bar and paste it
+into Codee. The account appears in the list by its email and plan.
+
+#### Watching them from the Dashboard
+
+With this on, the Dashboard shows a **Codex (ChatGPT) accounts** panel: one row per
+account, with a meter for the 5-hour window and one for the week.
+
+The usage and token endpoints are the ones the Codex CLI uses. They are not a public OpenAI
+API, so a change on OpenAI's side can stop the meters or the rotation until Codee is updated.
+
 ## Address of the Codee UI
 
 The Codee UI accepts browser connections only from its own address. Thus a different web site that

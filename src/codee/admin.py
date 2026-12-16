@@ -57,6 +57,7 @@ USAGE_POLL_INTERVAL = 60
 # installed or uninstalled under a running Codee, and the answer shapes the
 # page rather than anything the user can change on it.
 CLAUDE_CODE_AVAILABLE = SERVICE.claude_code_available()
+CODEX_AVAILABLE = SERVICE.codex_available()
 GITHUB_COPILOT_AVAILABLE = SERVICE.github_copilot_available()
 # What each plugin trigger explains about itself, by skill type. Plugins are
 # read once per process, so this is fixed for the life of the admin.
@@ -687,6 +688,10 @@ class AdminState(rx.State):
     # The account a "Set current" click is switching to, or 0. One at a time:
     # two switches racing would leave the CLI on whichever wrote last.
     claude_switching_account: int = 0
+    # The same three for the Codex (ChatGPT) accounts.
+    codex_account_usage: list[ClaudeAccount] = []
+    codex_usage_loading: bool = False
+    codex_switching_account: int = 0
 
     runs: list[RunRecord] = []
     runs_has_more: bool = False
@@ -756,6 +761,14 @@ class AdminState(rx.State):
     _claude_code_authorization: Any = None
     claude_code_auth_code: str = ""
     claude_code_connecting: bool = False
+    # Codex rotation: the switch, the accounts, and a sign-in in flight. The
+    # PKCE verifier stays on the backend, like the Claude one.
+    codex_rotate_accounts: bool = False
+    codex_accounts: list[ClaudeAccount] = []
+    codex_authorize_url: str = ""
+    _codex_authorization: Any = None
+    codex_auth_code: str = ""
+    codex_connecting: bool = False
     jira_base_url: str = ""
     jira_account_email: str = ""
     jira_api_token: str = ""
@@ -1422,11 +1435,15 @@ class AdminState(rx.State):
         only when rotation is on, and a background event listed alongside would
         start before this one committed and find the flag still false.
         """
-        self.claude_code_rotate_keys = SERVICE.load_settings(
-        ).claude_code_rotate_keys
+        settings = SERVICE.load_settings()
+        self.claude_code_rotate_keys = settings.claude_code_rotate_keys
         if not self.claude_code_rotate_keys:
             self.claude_account_usage = []
-        return [AdminState.poll_dashboard, AdminState.poll_claude_account_usage]
+        self.codex_rotate_accounts = settings.codex_rotate_accounts
+        if not self.codex_rotate_accounts:
+            self.codex_account_usage = []
+        return [AdminState.poll_dashboard, AdminState.poll_claude_account_usage,
+                AdminState.poll_codex_account_usage]
 
     def _refresh_dashboard(self) -> None:
         dashboard = SERVICE.dashboard()
@@ -1622,6 +1639,53 @@ class AdminState(rx.State):
             if measured is not None:
                 self.claude_account_usage = [_usage_row(account)
                                              for account in measured]
+        yield rx.toast.success(message) if switched else rx.toast.error(message)
+
+    @rx.event(background=True)
+    async def poll_codex_account_usage(self) -> None:
+        """Like poll_claude_account_usage, for the Codex accounts."""
+        async with self:
+            watch = self.dashboard_watch
+            enabled = self.codex_rotate_accounts
+        if not enabled:
+            return
+        while True:
+            async with self:
+                if (self.dashboard_watch != watch or self.active_route != "/"
+                        or _tab_closed(self)):
+                    return
+                self.codex_usage_loading = not self.codex_account_usage
+            try:
+                measured = await asyncio.to_thread(SERVICE.codex_account_usage)
+            except Exception as error:  # noqa: BLE001 - the next pass tries again
+                print(f"[admin] Failed to read Codex account usage: {error}")
+                measured = None
+            async with self:
+                self.codex_usage_loading = False
+                if measured is not None:
+                    self.codex_account_usage = [_usage_row(account)
+                                                for account in measured]
+            await asyncio.sleep(USAGE_POLL_INTERVAL)
+
+    @rx.event(background=True)
+    async def use_codex_account(self, account_id: int) -> Any:
+        """Make one account current and write it into Codex's auth.json."""
+        async with self:
+            if self.codex_switching_account:
+                return
+            self.codex_switching_account = account_id
+        try:
+            switched, message = await asyncio.to_thread(
+                SERVICE.use_codex_account, account_id)
+            measured = await asyncio.to_thread(SERVICE.codex_account_usage)
+        except Exception as error:  # noqa: BLE001 - never leave the row spinning
+            switched, message = False, f"{type(error).__name__}: {error}"
+            measured = None
+        async with self:
+            self.codex_switching_account = 0
+            if measured is not None:
+                self.codex_account_usage = [_usage_row(account)
+                                            for account in measured]
         yield rx.toast.success(message) if switched else rx.toast.error(message)
 
     def _fetch_runs_page(self, offset: int,
@@ -1848,6 +1912,9 @@ class AdminState(rx.State):
         self.claude_code_rotate_keys = settings.claude_code_rotate_keys
         self._cancel_claude_code_sign_in()
         self.load_claude_code_accounts()
+        self.codex_rotate_accounts = settings.codex_rotate_accounts
+        self.cancel_codex_sign_in()
+        self.load_codex_accounts()
         jira = settings.credentials.get("jira", {})
         azure = settings.credentials.get("azure_devops", {})
         self.jira_base_url = jira.get("base_url", "")
@@ -2319,6 +2386,58 @@ class AdminState(rx.State):
         self.load_claude_code_accounts()
         return rx.toast.success("Account disconnected")
 
+    def set_codex_rotate_accounts(self, value: bool) -> None:
+        self.codex_rotate_accounts = value
+
+    def load_codex_accounts(self) -> None:
+        self.codex_accounts = [ClaudeAccount(**account.__dict__)
+                               for account in SERVICE.codex_accounts()]
+
+    def start_codex_sign_in(self) -> Any:
+        """Open the ChatGPT sign-in, and wait for the pasted callback address."""
+        authorization = SERVICE.start_codex_authorization()
+        self._codex_authorization = authorization
+        self.codex_authorize_url = authorization.url
+        self.codex_auth_code = ""
+        return rx.redirect(authorization.url, is_external=True)
+
+    def set_codex_auth_code(self, value: str) -> None:
+        self.codex_auth_code = value
+
+    def cancel_codex_sign_in(self) -> None:
+        self._codex_authorization = None
+        self.codex_authorize_url = ""
+        self.codex_auth_code = ""
+        self.codex_connecting = False
+
+    @rx.event(background=True)
+    async def finish_codex_sign_in(self) -> Any:
+        async with self:
+            if self.codex_connecting:
+                return
+            authorization = self._codex_authorization
+            if authorization is None:
+                yield rx.toast.error("Start the sign-in first")
+                return
+            pasted = self.codex_auth_code
+            self.codex_connecting = True
+        try:
+            connected, message = await asyncio.to_thread(
+                SERVICE.complete_codex_authorization, pasted, authorization)
+        except Exception as error:  # noqa: BLE001 - never leave the page spinning
+            connected, message = False, f"{type(error).__name__}: {error}"
+        async with self:
+            self.codex_connecting = False
+            if connected:
+                self.cancel_codex_sign_in()
+                self.load_codex_accounts()
+        yield rx.toast.success(message) if connected else rx.toast.error(message)
+
+    def disconnect_codex_account(self, account_id: int) -> Any:
+        SERVICE.disconnect_codex_account(account_id)
+        self.load_codex_accounts()
+        return rx.toast.success("Account disconnected")
+
     def set_jira_base_url(self, value: str) -> None:
         self.jira_base_url = value
         self._drop_provider_results()
@@ -2591,12 +2710,14 @@ class AdminState(rx.State):
                 self.claude_code_rotate_keys,
                 self.github_copilot_prompt_prefix,
                 history_days,
+                codex_rotate_accounts=self.codex_rotate_accounts,
             )
         except SettingsError as error:
             return str(error)
         # Saving is what picks the first account when rotation has just been
         # switched on, so the badge has to be redrawn from what that decided.
         self.load_claude_code_accounts()
+        self.load_codex_accounts()
         return ""
 
     def save_settings(self) -> Any:
@@ -3360,6 +3481,24 @@ def usage_meter(label: str, percent: rx.Var, resets: rx.Var) -> rx.Component:
 
 def claude_account_usage_row(account: ClaudeAccount) -> rx.Component:
     """One account on the dashboard: who it is, and what it has left."""
+    return account_usage_row(
+        account, AdminState.claude_switching_account,
+        AdminState.use_claude_code_account,
+        "Make this the account Claude Code runs on, and write its credentials "
+        "into Claude Code's config")
+
+
+def codex_account_usage_row(account: ClaudeAccount) -> rx.Component:
+    return account_usage_row(
+        account, AdminState.codex_switching_account,
+        AdminState.use_codex_account,
+        "Make this the account Codex runs on, and write it into Codex's "
+        "auth.json")
+
+
+def account_usage_row(account: ClaudeAccount, switching: Any, use: Any,
+                      use_title: str) -> rx.Component:
+    """One account on the dashboard, for Claude Code or Codex."""
     return rx.box(
         rx.hstack(
             rx.cond(account.in_use, live_dot("0.45rem"), rx.fragment()),
@@ -3387,12 +3526,10 @@ def claude_account_usage_row(account: ClaudeAccount) -> rx.Component:
                 rx.button(
                     "Set current", type="button", size="1", variant="soft",
                     flex_shrink="0",
-                    loading=AdminState.claude_switching_account == account.id,
-                    disabled=AdminState.claude_switching_account != 0,
-                    title="Make this the account Claude Code runs on, and "
-                          "write its credentials into Claude Code's config",
-                    on_click=lambda: AdminState.use_claude_code_account(
-                        account.id))),
+                    loading=switching == account.id,
+                    disabled=switching != 0,
+                    title=use_title,
+                    on_click=lambda: use(account.id))),
             spacing="2", align="center", width="100%",
             margin_bottom="0.6rem"),
         rx.cond(
@@ -3420,21 +3557,33 @@ def claude_accounts_panel() -> rx.Component:
     it is whatever the machine is signed in as, which this panel could not name
     and would have nothing to say about.
     """
+    return accounts_panel("Claude accounts", AdminState.claude_account_usage,
+                          AdminState.claude_usage_loading,
+                          claude_account_usage_row)
+
+
+def codex_accounts_panel() -> rx.Component:
+    """The same panel for the ChatGPT accounts Codex rotates between."""
+    return accounts_panel("Codex (ChatGPT) accounts",
+                          AdminState.codex_account_usage,
+                          AdminState.codex_usage_loading,
+                          codex_account_usage_row)
+
+
+def accounts_panel(title: str, rows: Any, loading: Any,
+                   row: Any) -> rx.Component:
     return rx.box(
         rx.hstack(
-            rx.heading("Claude accounts", size="4"),
-            rx.cond(AdminState.claude_usage_loading,
-                    rx.spinner(size="1"), rx.fragment()),
+            rx.heading(title, size="4"),
+            rx.cond(loading, rx.spinner(size="1"), rx.fragment()),
             spacing="3", align="center", width="100%",
             margin_bottom="0.9rem"),
         rx.cond(
-            AdminState.claude_account_usage,
-            rx.vstack(rx.foreach(AdminState.claude_account_usage,
-                                 claude_account_usage_row),
-                      spacing="2", width="100%"),
+            rows,
+            rx.vstack(rx.foreach(rows, row), spacing="2", width="100%"),
             rx.hstack(
                 rx.icon("circle-user-round", size=16, color=SUBTLE_ICON),
-                rx.text(rx.cond(AdminState.claude_usage_loading,
+                rx.text(rx.cond(loading,
                                 "Reading each account's allowance\u2026",
                                 "No accounts connected yet."), color=MUTED),
                 spacing="2", align="center")),
@@ -3561,6 +3710,8 @@ def dashboard_page() -> rx.Component:
         running_panel(),
         rx.cond(AdminState.claude_code_rotate_keys,
                 claude_accounts_panel(), rx.fragment()),
+        rx.cond(AdminState.codex_rotate_accounts,
+                codex_accounts_panel(), rx.fragment()),
         recent_runs_panel(),
         rx.grid(
             rx.box(rx.text("Total runs", color=MUTED), rx.heading(AdminState.total_runs, size="8"),
@@ -5073,6 +5224,14 @@ def tasks_verification() -> rx.Component:
 
 
 def claude_account_row(account: ClaudeAccount) -> rx.Component:
+    return account_row(account, AdminState.disconnect_claude_code_account)
+
+
+def codex_account_row(account: ClaudeAccount) -> rx.Component:
+    return account_row(account, AdminState.disconnect_codex_account)
+
+
+def account_row(account: ClaudeAccount, disconnect: Any) -> rx.Component:
     """One connected account: who it is, whether it is live, and disconnect."""
     return rx.hstack(
         rx.icon("circle-user-round", size=16, color=MUTED, flex_shrink="0"),
@@ -5104,8 +5263,7 @@ def claude_account_row(account: ClaudeAccount) -> rx.Component:
                   variant="ghost", color_scheme="red",
                   aria_label="Disconnect " + account.label,
                   title="Disconnect this account",
-                  on_click=lambda: AdminState.disconnect_claude_code_account(
-                      account.id)),
+                  on_click=lambda: disconnect(account.id)),
         spacing="3", align="center", width="100%",
         padding="0.45rem 0.7rem", border=BORDER, background=PAGE_BACKGROUND)
 
@@ -5188,6 +5346,77 @@ def claude_code_setting() -> rx.Component:
                         size="2"),
             rx.cond(AdminState.claude_code_rotate_keys,
                     claude_code_accounts_setting(), rx.fragment()),
+            spacing="3", align="start", width="100%"),
+        padding="1.25rem", background=SURFACE, border=BORDER, width="100%")
+
+
+def codex_sign_in() -> rx.Component:
+    """The box shown while a ChatGPT sign-in waits for the pasted address.
+
+    OpenAI sends the browser back to localhost:1455, where ``codex login``
+    listens. Codee does not, so that page does not load — its address holds
+    the code, and the user pastes it here.
+    """
+    return rx.vstack(
+        rx.text("Sign in with the ChatGPT account in the page that opened. "
+                "At the end the browser shows a \"page not found\" error for "
+                "localhost:1455. This is expected: copy the full address from "
+                "the address bar and paste it here.", font_size="0.82rem"),
+        rx.text("If nothing opened, copy this link into a browser:",
+                color=MUTED, font_size="0.8rem"),
+        rx.code(AdminState.codex_authorize_url, font_size="0.72rem",
+                color_scheme="gray", style={"word_break": "break-all"},
+                width="100%"),
+        rx.hstack(
+            rx.input(value=AdminState.codex_auth_code,
+                     on_change=AdminState.set_codex_auth_code,
+                     placeholder="http://localhost:1455/auth/callback?code=…",
+                     type="password", flex="1", min_width="0"),
+            rx.button(
+                rx.cond(AdminState.codex_connecting,
+                        rx.spinner(size="2"), rx.icon("check", size=16)),
+                rx.cond(AdminState.codex_connecting,
+                        "Connecting\u2026", "Connect"),
+                type="button", disabled=AdminState.codex_connecting,
+                on_click=AdminState.finish_codex_sign_in),
+            rx.button("Cancel", type="button", variant="soft",
+                      disabled=AdminState.codex_connecting,
+                      on_click=AdminState.cancel_codex_sign_in),
+            spacing="3", align="center", width="100%"),
+        spacing="3", width="100%", padding="0.85rem",
+        border=BORDER, background=PAGE_BACKGROUND)
+
+
+def codex_setting() -> rx.Component:
+    """Rotating Codex between ChatGPT accounts. Only when the CLI is installed."""
+    return rx.box(
+        rx.heading("Codex", size="4", margin_bottom="1rem"),
+        rx.vstack(
+            rx.checkbox("Codex: use specified accounts - auto rotate",
+                        checked=AdminState.codex_rotate_accounts,
+                        on_change=AdminState.set_codex_rotate_accounts,
+                        size="2"),
+            rx.cond(
+                AdminState.codex_rotate_accounts,
+                rx.vstack(
+                    rx.cond(
+                        AdminState.codex_accounts,
+                        rx.vstack(rx.foreach(AdminState.codex_accounts,
+                                             codex_account_row),
+                                  spacing="2", width="100%"),
+                        rx.callout("Connect at least one account, or Codee "
+                                   "will leave Codex signed in as it already "
+                                   "is.", icon="circle-alert", size="1",
+                                   color_scheme="amber", width="100%")),
+                    rx.cond(
+                        AdminState.codex_authorize_url != "",
+                        codex_sign_in(),
+                        rx.button(rx.icon("plus", size=16),
+                                  "Connect a ChatGPT account", type="button",
+                                  variant="outline",
+                                  on_click=AdminState.start_codex_sign_in)),
+                    spacing="3", width="100%"),
+                rx.fragment()),
             spacing="3", align="start", width="100%"),
         padding="1.25rem", background=SURFACE, border=BORDER, width="100%")
 
@@ -5637,6 +5866,7 @@ def settings_page() -> rx.Component:
         # which agents a machine has is not state: there is no event that could
         # ever flip it, and nothing on the page should be able to.
         claude_code_setting() if CLAUDE_CODE_AVAILABLE else rx.fragment(),
+        codex_setting() if CODEX_AVAILABLE else rx.fragment(),
         rx.box(
             rx.heading("Tasks provider", size="4", margin_bottom="1rem"),
             field("Provider", rx.select(["jira", "azure_devops"], value=AdminState.tasks_provider,

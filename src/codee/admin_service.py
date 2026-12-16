@@ -18,7 +18,8 @@ from urllib.parse import urlparse
 import yaml
 from dotenv import load_dotenv
 
-from codee_database import claude_code_accounts, oauth_tokens, ui_sessions
+from codee_database import (claude_code_accounts, codex_accounts, oauth_tokens,
+                             ui_sessions)
 from codee_tasks_azure_devops import oauth as azure_oauth
 from codee_agent_abstract.provider import AbstractCodingAgent, AgentModel
 from codee_agent_claude_code import credentials as claude_credentials
@@ -29,6 +30,9 @@ from codee_agent_claude_code.provider import ClaudeCodeAgent
 from codee_agent_claude_code.usage import (
     SESSION_WINDOW, WEEKLY_WINDOW, UsageRateLimited, UsageUnavailable,
     fetch_usage)
+from codee_agent_codex import auth as codex_auth
+from codee_agent_codex.provider import CodexAgent
+from codee_database.codex_accounts import Account as CodexAccount
 from codee_agent_github_copilot.provider import GitHubCopilotAgent
 from codee_plugin_abstract.plugin import AbstractCodeePlugin, SignInError
 from codee_tasks_abstract.provider import (
@@ -36,6 +40,7 @@ from codee_tasks_abstract.provider import (
 from codee.coding_agents import (
     CODING_AGENTS, agent_label, build_coding_agent, resolve_agent_code)
 from codee.lib import runs_db, task_history
+from codee.lib import codex_account_rotation
 from codee.lib.claude_key_rotation import ensure_fresh
 from codee.lib.cron_describe import describe_cron
 from codee.lib.mcp_config import find_mcp_server, write_mcp_server
@@ -1058,6 +1063,8 @@ class AdminService:
         self._usage_cache: dict[int,
                                 tuple[ConnectedAccount, float, float]] = {}
         self._usage_lock = threading.Lock()
+        # Codex account readings: id -> (row, time.monotonic() when read).
+        self._codex_usage_cache: dict[int, tuple[ConnectedAccount, float]] = {}
 
     def _git_push(self, message: str) -> tuple[bool, str]:
         # AGENTS.md is only staged once it exists, so git add never fails on it.
@@ -2569,6 +2576,7 @@ class AdminService:
         claude_code_rotate_keys: bool = False,
         github_copilot_prompt_prefix: str | None = None,
         history_days: int | None = None,
+        codex_rotate_accounts: bool | None = None,
     ) -> None:
         with _SETTINGS_LOCK:
             current = self._settings_to_change()
@@ -2602,6 +2610,10 @@ class AdminService:
                 work_item_queries=all_work_item_queries,
                 task_filters=all_task_filters,
                 claude_code_rotate_keys=claude_code_rotate_keys,
+                codex_rotate_accounts=(
+                    current.codex_rotate_accounts
+                    if codex_rotate_accounts is None
+                    else codex_rotate_accounts),
                 max_parallel_agents=max(1, max_parallel_agents),
                 # Edited on the Plugins page, so carried over untouched.
                 plugin_settings=current.plugin_settings,
@@ -2614,6 +2626,7 @@ class AdminService:
             )
             save_settings(self.data_dir, self.context.settings)
         self._reconcile_claude_code_account()
+        self._reconcile_codex_account()
 
     def plugin_sections(self) -> list[dict[str, Any]]:
         """One entry per installed plugin, as the Plugins page lists them.
@@ -3258,6 +3271,128 @@ class AdminService:
         except Exception as error:  # noqa: BLE001
             print(f"[admin] Failed to record the current Claude Code account: "
                   f"{error}")
+
+    # --- Codex (ChatGPT) accounts --------------------------------------------
+    # Same flow as the Claude accounts above; see codee.lib.codex_account_rotation.
+
+    def codex_available(self) -> bool:
+        """Whether the Codex CLI is installed, so the settings section is useful."""
+        return CodexAgent.is_installed()
+
+    def codex_accounts(self) -> list[ConnectedAccount]:
+        try:
+            current = codex_accounts.current_account_id(self.context)
+            return [ConnectedAccount(id=account.id, label=account.label,
+                                     subscription=account.plan,
+                                     in_use=account.id == current,
+                                     needs_reconnect=account.needs_reconnect)
+                    for account in codex_accounts.accounts(self.context)]
+        except Exception as error:  # noqa: BLE001 - the list must not break the page
+            print(f"[admin] Failed to read the connected Codex accounts: {error}")
+            return []
+
+    def codex_account_usage(self) -> list[ConnectedAccount]:
+        """The accounts with their usage, each reading cached for USAGE_CACHE_SECONDS.
+
+        The account Codex runs as is not renewed here: a renewal replaces its
+        refresh token, which the rotation job then has to write to auth.json.
+        """
+        listed = self.codex_accounts()
+        now = time.monotonic()
+        with self._usage_lock:
+            cache = {key: value for key, value
+                     in self._codex_usage_cache.items()
+                     if now - value[1] < USAGE_CACHE_SECONDS}
+        stored = {account.id: account
+                  for account in codex_accounts.accounts(self.context)}
+        rows = []
+        for listed_row in listed:
+            cached = cache.get(listed_row.id)
+            if cached is None:
+                cached = (self._codex_usage_row(listed_row, stored.get(listed_row.id)),
+                          time.monotonic())
+                cache[listed_row.id] = cached
+            # The reading is cached, the "in use" mark is not.
+            rows.append(replace(cached[0], in_use=listed_row.in_use,
+                                needs_reconnect=listed_row.needs_reconnect))
+        with self._usage_lock:
+            self._codex_usage_cache = cache
+        return rows
+
+    def _codex_usage_row(self, listed: ConnectedAccount,
+                         account: CodexAccount | None) -> ConnectedAccount:
+        if account is None or listed.needs_reconnect:
+            return replace(listed, usage_error="needs to be connected again")
+        try:
+            if not listed.in_use:
+                account = codex_account_rotation.ensure_fresh(account, self.context)
+            usage = codex_auth.fetch_usage(account.access_token,
+                                           account.chatgpt_account_id)
+        except codex_auth.UsageUnavailable as error:
+            return replace(listed, usage_error=str(error))
+        except Exception as error:  # noqa: BLE001 - drawn on the row, not raised
+            return replace(listed, usage_error=f"{type(error).__name__}: {error}")
+        if usage.limited and usage.session_percent < 0 and usage.weekly_percent < 0:
+            return replace(listed, usage_error=usage.reason)
+        return replace(listed, session_percent=usage.session_percent,
+                       weekly_percent=usage.weekly_percent,
+                       session_resets=usage.session_resets,
+                       weekly_resets=usage.weekly_resets)
+
+    def start_codex_authorization(self) -> codex_auth.Authorization:
+        return codex_auth.start_authorization()
+
+    def complete_codex_authorization(
+        self, pasted: str, authorization: codex_auth.Authorization,
+    ) -> tuple[bool, str]:
+        """Redeem the pasted callback URL and store the account it gives."""
+        code, state = codex_auth.split_callback(pasted)
+        if not code:
+            return False, "Paste the address of the page the sign-in opened"
+        if state and state != authorization.state:
+            return False, ("That address belongs to a different sign-in. Start "
+                           "again and use the address from the page it opens.")
+        try:
+            tokens = codex_auth.exchange_code(code, authorization.code_verifier)
+        except Exception as error:  # noqa: BLE001 - the UI must never see a traceback
+            return False, f"Could not complete the sign-in: {error}"
+        if not tokens.refresh_token or not tokens.account_id:
+            return False, ("The sign-in gave no ChatGPT account. Use an account "
+                           "with a ChatGPT plan.")
+        account_id = codex_accounts.add_account(
+            tokens.email, tokens.account_id, tokens.plan, tokens.id_token,
+            tokens.access_token, tokens.refresh_token, tokens.expires_at,
+            self.context)
+        self._reconcile_codex_account()
+        return True, f"Connected {tokens.email or f'account {account_id}'}"
+
+    def disconnect_codex_account(self, account_id: int) -> None:
+        codex_accounts.remove_account(account_id, self.context)
+        self._reconcile_codex_account()
+
+    def use_codex_account(self, account_id: int) -> tuple[bool, str]:
+        """Make one account current and write it into auth.json now."""
+        try:
+            account = codex_account_rotation.sign_in(account_id, self.context)
+            codex_accounts.set_current_account(account.id, self.context)
+        except codex_account_rotation.SignInFailed as error:
+            return False, str(error).capitalize()
+        except Exception as error:  # noqa: BLE001
+            return False, f"Could not switch Codex: {error}"
+        return True, f"Codex is now running as {codex_account_rotation.describe(account)}"
+
+    def _reconcile_codex_account(self) -> None:
+        """Rotation off or no accounts: no current one. On: a connected one."""
+        try:
+            accounts = codex_accounts.accounts(self.context)
+            if not self.context.settings.codex_rotate_accounts or not accounts:
+                codex_accounts.clear_current_account(self.context)
+                return
+            if codex_accounts.current_account_id(self.context) not in [
+                    account.id for account in accounts]:
+                codex_accounts.set_current_account(accounts[0].id, self.context)
+        except Exception as error:  # noqa: BLE001
+            print(f"[admin] Failed to record the current Codex account: {error}")
 
     def verify_tasks_connection(
         self,
