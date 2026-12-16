@@ -67,7 +67,7 @@ if (!globalThis.codeeRecord) {
     .bar { position: fixed; left: 16px; bottom: 16px; display: flex; align-items: center; gap: 6px; padding: 6px;
       border-radius: 10px; background: #1c2024; color: #fff; font: 500 13px/18px system-ui, sans-serif;
       box-shadow: 0 4px 16px rgba(0, 0, 0, .3); pointer-events: auto; white-space: nowrap; }
-    .grip { padding: 2px 3px; cursor: grab; color: rgba(255, 255, 255, .5); letter-spacing: -2px; user-select: none; }
+    .grip { padding: 2px 3px; cursor: grab; color: rgba(255, 255, 255, .5); letter-spacing: -2px; user-select: none; touch-action: none; }
     .grip:hover { color: #fff; }
     .rec { width: 10px; height: 10px; margin-left: 6px; border-radius: 50%; background: ${COLOR}; }
     .time { min-width: 36px; font-variant-numeric: tabular-nums; }
@@ -224,8 +224,8 @@ if (!globalThis.codeeRecord) {
     if (!state.place) return;
     const box = bar.getBoundingClientRect();
     // innerWidth/innerHeight include the page scrollbars; clientWidth/clientHeight do not.
-    // Min keeps innerHeight in quirks mode, where clientHeight is the page height.
-    const root = document.documentElement;
+    // scrollingElement is body in quirks mode, where its clientHeight is the window height (root has the page height).
+    const root = document.scrollingElement || document.documentElement;
     const width = Math.min(innerWidth, root.clientWidth || innerWidth);
     const height = Math.min(innerHeight, root.clientHeight || innerHeight);
     const x = Math.max(0, Math.min(state.place.x, width - box.width));
@@ -537,6 +537,7 @@ if (!globalThis.codeeRecord) {
   on(window, "pointermove", pointerMove, { capture: true, passive: true });
   on(window, "pointerdown", pointerDown, { capture: true });
   on(window, "pointerup", pointerUp, { capture: true });
+  on(window, "pointercancel", () => state.move && endMove(), { capture: true });
   for (const type of ["mousedown", "mouseup", "contextmenu", "dblclick", "auxclick"]) on(window, type, block, { capture: true });
   on(window, "click", click, { capture: true });
   on(window, "keydown", keyDown, { capture: true });
