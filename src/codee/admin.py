@@ -3541,8 +3541,10 @@ def account_usage_row(account: ClaudeAccount, switching: Any, use: Any,
                             account.session_resets),
                 usage_meter("This week", account.weekly_percent,
                             account.weekly_resets),
+                # Top-aligned: a stretched cell stretches its bar into a
+                # thick block when the other meter shows a reset line.
                 columns=rx.breakpoints(initial="1", sm="2"), gap="1rem",
-                width="100%")),
+                align_items="start", width="100%")),
         padding="0.85rem",
         border=rx.cond(account.in_use, f"1px solid {ACCENT}", BORDER),
         background=rx.cond(account.in_use, RUNNING_BACKGROUND,
