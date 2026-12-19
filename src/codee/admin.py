@@ -3929,7 +3929,7 @@ def context_picker() -> rx.Component:
             rx.text(
                 rx.cond(
                     AdminState.skill_context_tier == "",
-                    "Runs on the model's default window.",
+                    "Uses the default window for this agent and model.",
                     rx.fragment("Saved as ",
                                 rx.code("x-codee-context-tier: ",
                                         AdminState.skill_context_tier),
