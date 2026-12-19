@@ -2856,7 +2856,7 @@ class AdminServiceSkillModelTest(unittest.TestCase):
             self.assertEqual(service.load_skill("nightly")["extra"], "")
 
             written = {}
-            for tier in ("long_context", "default", ""):
+            for tier in ("long_context", "standard_context", "default", ""):
                 with patch.object(service, "_write_and_push",
                                   return_value=(True, True, "saved")) as write:
                     service.save_skill({
@@ -2869,6 +2869,7 @@ class AdminServiceSkillModelTest(unittest.TestCase):
                 written[tier] = frontmatter.get("x-codee-context-tier")
 
             self.assertEqual(written, {"long_context": "long_context",
+                                       "standard_context": "standard_context",
                                        "default": None, "": None})
 
     def test_an_empty_effort_is_left_out_of_the_frontmatter(self) -> None:

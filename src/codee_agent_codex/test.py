@@ -205,6 +205,46 @@ class CodexRunTest(unittest.TestCase):
         cmd = self._cmd()
         self.assertEqual(cmd[cmd.index("--model") + 1], "gpt-6-astra")
 
+    def test_long_context_on_new_and_resumed_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+                os.environ, {"CODEX_HOME": home}):
+            Path(home, "models_cache.json").write_text(json.dumps({"models": [
+                {"slug": "large", "context_window": 272000,
+                 "max_context_window": 872000},
+                {"slug": "small", "context_window": 128000,
+                 "max_context_window": 256000}]}))
+            self._run(_completed(_turn()), model="large")
+            cmd = self._cmd()
+            self.assertIn("model_context_window=872000", cmd[:cmd.index("--")])
+            self.assertIn("model_auto_compact_token_limit=800000", cmd)
+            with patch("subprocess.Popen", return_value=_completed(_turn())) as proc:
+                self.agent.continue_conversation("Next", THREAD, "small",
+                                                 context_tier="long_context")
+            cmd = proc.call_args.args[0]
+            self.assertIn("model_context_window=256000", cmd)
+            self.assertFalse(any(a.startswith("model_auto_compact") for a in cmd))
+            with patch("subprocess.Popen", return_value=_completed(_turn())) as proc:
+                self.agent.run("Do it", SESSION, "large", context_tier="standard_context")
+            self.assertFalse(any(a.startswith("model_context_window")
+                                 for a in proc.call_args.args[0]))
+
+    def test_unverified_limits_leave_cli_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+                os.environ, {"CODEX_HOME": home}):
+            for raw in (None, "{", '{"models":null}', '{"models":[null]}',
+                        '{"models":[{"slug":"test","context_window":100}]}',
+                        '{"models":[{"slug":"test","context_window":100,'
+                        '"max_context_window":100}]}',
+                        '{"models":[{"slug":"test-v2","context_window":100,'
+                        '"max_context_window":200}]}'):
+                with self.subTest(raw=raw):
+                    if raw is not None:
+                        Path(home, "models_cache.json").write_text(raw)
+                    self._run(_completed(_turn()), model="test")
+                    self.assertFalse(any(a.startswith(("model_context_window",
+                                                       "model_auto_compact"))
+                                         for a in self._cmd()))
+
     def test_no_model_leaves_the_agent_on_its_default(self) -> None:
         self._run(_completed(_turn()))
 
@@ -321,12 +361,17 @@ class CodexModelsTest(unittest.TestCase):
         result = {"data": [{"id": "gpt-6-astra", "displayName": "GPT-6-Astra"},
                            {"id": "gpt-5.5", "displayName": "GPT-5.5"}]}
 
-        with patch("codee_agent_codex.provider.subprocess.Popen"), \
+        with patch("codee_agent_codex.provider._context_windows",
+                   return_value={"gpt-6-astra": (272000, 872000)}), \
+                patch("codee_agent_codex.provider.subprocess.Popen"), \
                 patch("codee_agent_codex.provider._send"), \
                 patch("codee_agent_codex.provider._await_result",
                       return_value=result):
             models = CodexAgent.list_models()
 
+        self.assertEqual(models[0].context_tiers,
+                         (("long_context", "872K"), ("standard_context", "272K")))
+        self.assertEqual(models[1].context_tiers, ())
         self.assertEqual([(model.id, model.name) for model in models],
                          [("gpt-6-astra", "GPT-6-Astra"), ("gpt-5.5", "GPT-5.5")])
 

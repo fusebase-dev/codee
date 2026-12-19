@@ -131,7 +131,8 @@ class CodexAgent(AbstractCodingAgent):
         # the run is still going, because the dashboard links a session only for
         # as long as it is running.
         log.info("Running codex with message: %s", user_message)
-        result = self._exec(user_message, model, effort, on_session_id)
+        result = self._exec(user_message, model, effort, on_session_id,
+                            context_tier=context_tier)
 
         reply, completed, errors = _parse_events(result.stdout)
 
@@ -169,7 +170,7 @@ class CodexAgent(AbstractCodingAgent):
         context_tier: str = "",
     ) -> str:
         result = self._exec(user_message, model, effort, on_session_id,
-                            session_id)
+                            session_id, context_tier)
         reply, completed, errors = _parse_events(result.stdout)
         if result.returncode != 0:
             raise RuntimeError(
@@ -186,7 +187,7 @@ class CodexAgent(AbstractCodingAgent):
 
     def _exec(self, user_message: str, model: str, effort: str = "",
               on_session_id: Callable[[str], None] | None = None,
-              resume_session_id: str = "",
+              resume_session_id: str = "", context_tier: str = "",
               ) -> subprocess.CompletedProcess:
         """One headless ``codex exec`` in a thread of its own."""
         cmd = [
@@ -209,6 +210,13 @@ class CodexAgent(AbstractCodingAgent):
         # `codex exec` has no effort flag; the config key is the only way in.
         if effort:
             cmd += ["-c", f"model_reasoning_effort={_toml(effort)}"]
+        if model and context_tier in ("", "long_context"):
+            windows = _context_windows().get(model)
+            if windows:
+                cmd += ["-c", f"model_context_window={windows[1]}"]
+                # Leave compaction to Codex for other window sizes.
+                if windows[1] == 872_000:
+                    cmd += ["-c", "model_auto_compact_token_limit=800000"]
         cmd += _mcp_overrides(self._cwd)
         # The prompt goes last, behind `--`, so a skill whose slug collides with
         # a subcommand (`codex exec review`) still reaches the model.
@@ -327,6 +335,32 @@ def _started_thread(line: str) -> str:
     return str(event.get("thread_id", "")).strip()
 
 
+def _codex_home() -> Path:
+    configured = os.environ.get("CODEX_HOME", "").strip()
+    return Path(configured) if configured else Path.home() / ".codex"
+
+
+def _context_windows() -> dict[str, tuple[int, int]]:
+    """Use only exact model limits from the CLI catalog for this account."""
+    try:
+        catalog = json.loads((_codex_home() / "models_cache.json").read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = catalog.get("models") if isinstance(catalog, dict) else None
+    windows = {}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        slug = entry.get("slug")
+        normal = entry.get("context_window")
+        maximum = entry.get("max_context_window")
+        if (isinstance(slug, str) and slug and type(normal) is int
+                and type(maximum) is int and 0 < normal < maximum):
+            windows[slug] = (normal, maximum)
+    return windows
+
+
 def _mcp_overrides(root: Path) -> list[str]:
     """The project's MCP servers, as ``-c`` config overrides for one run.
 
@@ -397,6 +431,7 @@ def _fetch_app_server_models() -> list[AgentModel]:
     finally:
         process.kill()
 
+    windows = _context_windows()
     models = []
     for entry in result.get("data") or []:
         if not isinstance(entry, dict):
@@ -407,8 +442,14 @@ def _fetch_app_server_models() -> list[AgentModel]:
         name = str(entry.get("displayName", "")).strip() or model_id
         efforts = _efforts(entry.get("supportedReasoningEfforts"))
         default = str(entry.get("defaultReasoningEffort") or "").strip()
+        tiers = ()
+        if model_id in windows:
+            normal, maximum = windows[model_id]
+            tiers = (("long_context", f"{maximum / 1000:g}K"),
+                     ("standard_context", f"{normal / 1000:g}K"))
         models.append(AgentModel(model_id, name, efforts,
-                                 default if default in efforts else ""))
+                                 default if default in efforts else "",
+                                 context_tiers=tiers))
     log.debug("codex reported %d model(s)", len(models))
     return models
 
@@ -542,9 +583,7 @@ def _rollout(thread_id: str) -> Path | None:
     """
     if not _THREAD_ID.match(thread_id or ""):
         return None
-    configured = os.environ.get("CODEX_HOME", "").strip()
-    home = Path(configured) if configured else Path.home() / ".codex"
-    matches = sorted((home / "sessions").glob(
+    matches = sorted((_codex_home() / "sessions").glob(
         f"*/*/*/rollout-*-{thread_id}.jsonl"))
     return matches[-1] if matches else None
 
