@@ -79,6 +79,47 @@ class CodexRunTest(unittest.TestCase):
             return self.agent.run(message, SESSION, model, self.reported.append,
                                   effort)
 
+    def test_shared_memory_only_seeds_new_threads(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            memory = Path(root) / "memory"
+            memory.mkdir()
+            (memory / "MEMORY.md").write_text(
+                "- [Café](cafe.md) — summary\n" + "x" * 17000 + "too late",
+                encoding="utf-8")
+            (memory / "cafe.md").write_text("private note", encoding="utf-8")
+            agent = CodexAgent(Settings(), Path(root))
+
+            def start(cmd, **kwargs):
+                self.assertEqual(cmd[-2:], ["--", "-"])
+                self.assertNotIn("cafe.md", " ".join(cmd))
+                prompt = kwargs["stdin"].read()
+                self.assertIn("[Café](cafe.md)", prompt)
+                self.assertNotIn("too late", prompt)
+                self.assertNotIn("private note", prompt)
+                self.assertTrue(prompt.endswith("User request:\nReview this"))
+                return _completed(_turn())
+
+            with patch("subprocess.Popen", side_effect=start):
+                agent.run("Review this", SESSION)
+            with patch("subprocess.Popen", return_value=_completed(_turn())) as popen:
+                agent.continue_conversation("Continue", THREAD)
+            self.assertEqual(popen.call_args.args[0][-2:], [THREAD, "Continue"])
+            self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_empty_memory_directory_can_receive_its_first_note(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "memory").mkdir()
+
+            def start(cmd, **kwargs):
+                prompt = kwargs["stdin"].read()
+                self.assertIn("memory/MEMORY.md", prompt)
+                self.assertIn("metadata.type", prompt)
+                self.assertTrue(prompt.endswith("Remember this"))
+                return _completed(_turn())
+
+            with patch("subprocess.Popen", side_effect=start):
+                CodexAgent(Settings(), Path(root)).run("Remember this", SESSION)
+
     def test_the_skill_effort_is_a_config_override(self) -> None:
         # `codex exec` has no effort flag, only the config key.
         self._run(_completed(_turn()), "gpt-6-astra", effort="xhigh")
