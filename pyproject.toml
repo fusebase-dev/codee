@@ -42,6 +42,7 @@ dependencies = [
     "mcp >= 2.3,<3",             # codee_mcp
     # Pinned exactly by reflex itself, so it carries no range of its own here.
     "reflex-base",               # codee.workflow_graph
+    "filelock>=3.20.3",
 ]
 
 [dependency-groups]

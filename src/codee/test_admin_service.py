@@ -388,9 +388,10 @@ class AdminServiceWorkItemsTest(unittest.TestCase):
 class AdminServiceClaudeCodeAccountsTest(unittest.TestCase):
     """Connecting, listing and disconnecting the accounts rotation runs on."""
 
+    NEVER_EXPIRES = 4102444800000  # 2100-01-01
     TOKENS = claude_oauth.Tokens(
         access_token="access-1", refresh_token="refresh-1",
-        expires_at=1789300823639, refresh_expires_at=1791303745639,
+        expires_at=1789300823639, refresh_expires_at=NEVER_EXPIRES,
         scopes=("user:profile", "user:inference"), subscription_type="max")
 
     def setUp(self) -> None:
@@ -461,7 +462,7 @@ class AdminServiceClaudeCodeAccountsTest(unittest.TestCase):
         self.assertEqual(stored.expires_at, 1789300823639)
         # Kept so the page can say when an account has to be signed in again,
         # and so the executor knows to stop trying to renew it.
-        self.assertEqual(stored.refresh_expires_at, 1791303745639)
+        self.assertEqual(stored.refresh_expires_at, self.NEVER_EXPIRES)
 
     def test_a_code_from_a_different_sign_in_is_refused(self) -> None:
         # The verifier about to redeem it belongs to this sign-in; a code from
@@ -541,9 +542,6 @@ class AdminServiceClaudeCodeAccountsTest(unittest.TestCase):
         self.assertEqual([account.label for account in accounts],
                          ["one@example.com"])
         self.assertTrue(accounts[0].in_use)
-
-    # A refresh window that will not have closed by the time the test runs.
-    NEVER_EXPIRES = 4102444800000  # 2100-01-01
 
     def _claude_home(self) -> Path:
         """Point the CLI's config at a temp dir, so nothing real is written."""
@@ -845,6 +843,7 @@ class AdminServiceClaudeCodeAccountsTest(unittest.TestCase):
     def test_a_token_that_has_aged_out_is_renewed_before_it_is_asked(self) -> None:
         # An account waiting its turn holds an expired token and would report
         # itself rejected rather than report its allowance.
+        self._connect("current@example.com")
         self._connect("one@example.com")
 
         with patch("codee.admin_service.ensure_fresh",

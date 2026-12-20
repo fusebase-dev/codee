@@ -22,6 +22,8 @@ whatever was left behind.
 import threading
 import time
 
+from filelock import FileLock
+
 from codee_agent_claude_code import credentials, oauth
 from codee_agent_claude_code import provider as claude_provider
 from codee_agent_claude_code.account import AccountUnavailable, fetch_account
@@ -426,6 +428,8 @@ class ClaudeKeyRotation:
                           describe(candidate))
                 continue
             candidate = self._refreshed(candidate)
+            if candidate.needs_reconnect(_now_ms()):
+                continue
             try:
                 usage = fetch_usage(candidate.access_token)
             except UsageUnavailable as error:
@@ -465,13 +469,29 @@ def ensure_fresh(account: Account, main_context: CodeeMainContext,
         return account
     if not force and account.expires_at - _now_ms() > REFRESH_MARGIN_MS:
         return account
+    # The admin UI and executor run in separate processes. A greeting can
+    # also have renewed this account earlier in the same rotation check.
+    with FileLock(main_context.data_dir / f"claude-refresh-{account.id}.lock"):
+        latest = next((row for row in claude_code_accounts.accounts(main_context)
+                       if row.id == account.id), None)
+        if latest is None:
+            return account
+        if latest.needs_reconnect(_now_ms()) or (
+                latest.access_token != account.access_token
+                or latest.refresh_token != account.refresh_token):
+            return latest
+        return _renew(latest, main_context)
+
+
+def _renew(account: Account, main_context: CodeeMainContext) -> Account:
     try:
         tokens = oauth.refresh_tokens(account.refresh_token)
     except oauth.OAuthRefused as error:
-        log.warning("%s can no longer be renewed and has to be connected "
-                    "again: %s", describe(account), error)
-        claude_code_accounts.retire_account(account.id, main_context)
-        return account
+        if claude_code_accounts.retire_account(account, main_context):
+            log.warning("%s can no longer be renewed and has to be connected "
+                        "again: %s", describe(account), error)
+        return next((row for row in claude_code_accounts.accounts(main_context)
+                     if row.id == account.id), account)
     except oauth.OAuthApiError as error:
         log.warning("Could not renew the token for %s: %s",
                     describe(account), error)

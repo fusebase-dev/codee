@@ -297,8 +297,10 @@ class ClaudeKeyRefreshTest(RotationTestCase):
         renewed = oauth.Tokens("fresh-token", "fresh-refresh", _in(LONG_LIFE_MS))
 
         with patch("codee_agent_claude_code.oauth.refresh_tokens",
-                   return_value=renewed):
+                   return_value=renewed) as refresh:
             self._tick(SPENT, FRESH)
+
+        refresh.assert_called_once_with("refresh-for-two@example.com")
 
         self.assertEqual(self._stored()["accessToken"], "fresh-token")
 
@@ -523,6 +525,24 @@ class ClaudeKeyGreetingTest(RotationTestCase):
 
 class ClaudeKeyRetirementTest(RotationTestCase):
     """An account whose refresh token is finished, and what rotation does about it."""
+
+    def test_a_late_refusal_cannot_retire_new_credentials(self) -> None:
+        self._connect("one@example.com")
+        second = self._connect("two@example.com", expires_in_ms=-1000)
+
+        def refuse_old_token(token):
+            claude_code_accounts.update_tokens(
+                second, "new-access", "new-refresh", _in(LONG_LIFE_MS),
+                self.context)
+            raise oauth.OAuthRefused("invalid_grant")
+
+        with patch("codee_agent_claude_code.oauth.refresh_tokens",
+                   side_effect=refuse_old_token) as refresh:
+            self._tick(SPENT, FRESH)
+
+        refresh.assert_called_once_with("refresh-for-two@example.com")
+        self.assertFalse(self._account(second).needs_reconnect(_in(0)))
+        self.assertEqual(self._stored()["accessToken"], "new-access")
 
     def test_a_refused_renewal_retires_the_account(self) -> None:
         # The API saying the refresh token is finished is the only reliable
