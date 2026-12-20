@@ -176,8 +176,8 @@ def update_tokens(account_id: int, access_token: str, refresh_token: str,
                          (refresh_expires_at, account_id))
 
 
-def retire_account(account_id: int, main_context: CodeeMainContext) -> None:
-    """Mark an account as no longer renewable, after a refusal said so.
+def retire_account(account: Account, main_context: CodeeMainContext) -> bool:
+    """Retire only the credentials that were refused. Return whether they matched.
 
     Stamped with the moment it was refused, so it reads as expired to
     :meth:`Account.needs_reconnect` without anything having to remember the
@@ -187,11 +187,13 @@ def retire_account(account_id: int, main_context: CodeeMainContext) -> None:
     """
     init(main_context)
     with closing(get_db_connection(main_context)) as conn, conn:
-        conn.execute(
+        result = conn.execute(
             "UPDATE claude_code_account SET refresh_expires_at = ?"
-            " WHERE id = ?",
-            (int(datetime.now(timezone.utc).timestamp() * 1000), account_id),
+            " WHERE id = ? AND access_token = ? AND refresh_token = ?",
+            (int(datetime.now(timezone.utc).timestamp() * 1000), account.id,
+             account.access_token, account.refresh_token),
         )
+        return result.rowcount == 1
 
 
 def set_label(account_id: int, label: str,
