@@ -389,13 +389,14 @@ def complete_sign_in(context: CodeeMainContext, server_id: int, code: str,
     # Under the lock of the renewal: one that runs now ends first.
     with FileLock(context.data_dir / f"mcp-refresh-{server_id}.lock"):
         server = store.get(context, server_id)
-        if server and server.secret.get("sign_in", 0) > flow["sign_in"]:
-            raise McpAuthError("A newer sign-in to this server is complete. "
-                               "Codee keeps that one.")
+        # Also if the tokens of the newer one were removed after that.
+        if server and server.completed_sign_in > flow["sign_in"]:
+            raise McpAuthError("There was a newer sign-in to this server. To "
+                               "use this account, sign in again.")
         if server is None or server.auth != OAUTH \
                 or server.url != flow["url"] or not store.replace_secret(
-                    context, server, {**flow["client"], **tokens,
-                                      "sign_in": flow["sign_in"]}):
+                    context, server, {**flow["client"], **tokens},
+                    flow["sign_in"]):
             raise McpAuthError("The server changed during the sign-in. "
                                "Sign in again.")
     return server.name

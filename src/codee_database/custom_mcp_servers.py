@@ -29,7 +29,7 @@ OAUTH = "oauth"
 HEADER = "header"
 NO_AUTH = "none"
 
-_COLUMNS = "id, name, url, auth, enabled, secret"
+_COLUMNS = "id, name, url, auth, enabled, completed_sign_in, secret"
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,9 @@ class CustomMcpServer:
     url: str
     auth: str
     enabled: bool
+    # The number of the newest sign-in that was completed, 0 if none. Not in the
+    # secret: it must stay when the tokens are removed, see complete_sign_in.
+    completed_sign_in: int
     # The stored text. It is different after each write, so it also says
     # whether somebody else changed the secret. Not in repr: that goes to logs.
     sealed: str = field(repr=False)
@@ -112,6 +115,7 @@ def init(context: CodeeMainContext) -> None:
                 enabled INTEGER NOT NULL DEFAULT 1,
                 secret TEXT NOT NULL,
                 sign_ins INTEGER NOT NULL DEFAULT 0,
+                completed_sign_in INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             )""")
 
@@ -133,9 +137,9 @@ def get(context: CodeeMainContext, server_id: int) -> CustomMcpServer | None:
 
 
 def _server(context: CodeeMainContext, row: tuple) -> CustomMcpServer:
-    server_id, name, url, auth, enabled, sealed = row
-    return CustomMcpServer(server_id, name, url, auth, bool(enabled), sealed,
-                           unseal(context, sealed))
+    server_id, name, url, auth, enabled, completed_sign_in, sealed = row
+    return CustomMcpServer(server_id, name, url, auth, bool(enabled),
+                           completed_sign_in, sealed, unseal(context, sealed))
 
 
 def add(context: CodeeMainContext, name: str, url: str, auth: str,
@@ -179,18 +183,26 @@ def _unique(name: str):
 
 
 def replace_secret(context: CodeeMainContext, server: CustomMcpServer,
-                   secret: dict) -> CustomMcpServer | None:
+                   secret: dict, completed_sign_in: int | None = None
+                   ) -> CustomMcpServer | None:
     """Store a new secret and return the server with it.
+
+    ``completed_sign_in`` is the number of the sign-in that gave the secret.
+    Without it, the stored number stays.
 
     None, and nothing is stored, if the secret is not the one of ``server`` any
     more. A new URL or auth always comes with a new secret, see ``update``.
     """
+    if completed_sign_in is None:
+        completed_sign_in = server.completed_sign_in
     sealed = seal(context, secret)
     with closing(get_db_connection(context)) as conn, conn:
         stored = conn.execute(
-            "UPDATE custom_mcp_server SET secret = ? WHERE id = ? AND secret = ?",
-            (sealed, server.id, server.sealed)).rowcount
-    return replace(server, sealed=sealed, secret=secret) if stored else None
+            "UPDATE custom_mcp_server SET secret = ?, completed_sign_in = ?"
+            " WHERE id = ? AND secret = ?",
+            (sealed, completed_sign_in, server.id, server.sealed)).rowcount
+    return replace(server, sealed=sealed, secret=secret,
+                   completed_sign_in=completed_sign_in) if stored else None
 
 
 def next_sign_in(context: CodeeMainContext, server_id: int) -> int | None:

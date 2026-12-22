@@ -575,6 +575,59 @@ def test_a_slow_sign_in_does_not_replace_a_newer_one(
         == ("Bearer access-4" if renewed else "Bearer access-3")
 
 
+@pytest.mark.parametrize("lost", [
+    "refused renewal", "refused in the test", "refused after a renewal",
+    "ended with no renewal", "address changed and back", "key file lost"])
+def test_a_slow_sign_in_does_not_replace_a_newer_one_that_lost_its_tokens(
+        context, remote, tower, lost):
+    slow = remote.approve(custom_mcp.start_sign_in(context, tower.id, CODEE))
+    real = mcp_oauth.exchange_code
+
+    def lose_the_tokens():
+        if lost == "refused renewal":
+            remote.token_status = 400
+            _age(context, tower.id, -1)
+            _runs(context)
+        elif lost == "refused in the test":
+            remote.valid.clear()
+            remote.token_status = 400
+            with pytest.raises(McpAuthRefused):
+                custom_mcp.test_server(context, tower.id)
+        elif lost == "refused after a renewal":
+            with patch.object(custom_mcp, "_list_tools",
+                              side_effect=McpAuthRefused("no")), \
+                    pytest.raises(McpAuthRefused):
+                custom_mcp.test_server(context, tower.id)
+        elif lost == "ended with no renewal":
+            newer = store.get(context, tower.id)
+            store.replace_secret(context, newer, {
+                **newer.secret, "refresh_token": None, "expires_at": 1})
+            _runs(context)
+        elif lost == "address changed and back":
+            _save(context, "https://b.example/mcp", server_id=tower.id)
+            _save(context, remote.url, server_id=tower.id)
+        else:
+            (context.data_dir / store.KEY_FILE).unlink()
+
+    def exchange_code(*args):
+        tokens = real(*args)
+        with patch.object(mcp_oauth, "exchange_code", real):
+            _sign_in(context, remote, tower.id)
+        lose_the_tokens()
+        assert not store.get(context, tower.id).has_token
+        return tokens
+
+    with patch.object(mcp_oauth, "exchange_code", exchange_code), \
+            pytest.raises(McpAuthError, match="newer sign-in"):
+        custom_mcp.complete_sign_in(context, tower.id, **slow, issuer=None)
+    assert _runs(context) == {}
+    assert store.get(context, tower.id).needs_sign_in
+    # A sign-in that a person starts now is the newest one.
+    remote.token_status = 0
+    _sign_in(context, remote, tower.id)
+    assert "tower" in _runs(context)
+
+
 def test_an_old_sign_in_tab_does_not_replace_a_newer_sign_in(context, remote):
     server = _save(context, remote.url)
     old_tab = custom_mcp.start_sign_in(context, server.id, CODEE)
