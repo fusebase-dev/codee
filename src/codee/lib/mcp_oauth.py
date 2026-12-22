@@ -21,6 +21,13 @@ TIMEOUT = 15
 DEFAULT_LIFETIME = 3600
 # The ways a client can authenticate, the one Codee prefers first.
 CLIENT_AUTH = ("none", "client_secret_post", "client_secret_basic")
+# RFC 6749, 7591 and 8707.
+ERRORS = (
+    "access_denied", "invalid_client", "invalid_client_metadata",
+    "invalid_grant", "invalid_redirect_uri", "invalid_request", "invalid_scope",
+    "invalid_target", "server_error", "temporarily_unavailable",
+    "unauthorized_client", "unsupported_grant_type",
+    "unsupported_response_type")
 INITIALIZE = {
     "jsonrpc": "2.0", "id": 1, "method": "initialize",
     "params": {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -257,5 +264,14 @@ def _json(response: requests.Response) -> dict:
 
 
 def _reason(response: requests.Response, answer: dict) -> str:
-    text = str(answer.get("error_description") or answer.get("error") or "")
-    return (text.strip().splitlines() or [f"HTTP {response.status_code}"])[0][:200]
+    """The status and the kind of the error, for the user and for the log.
+
+    Not the text of the server: it can repeat a token or a client secret.
+    """
+    name = error_name(answer.get("error"))
+    return f"HTTP {response.status_code}" + (f" ({name})" if name else "")
+
+
+def error_name(value: object) -> str:
+    """``value`` if it is an error that the OAuth standards name, else ""."""
+    return value if value in ERRORS else ""

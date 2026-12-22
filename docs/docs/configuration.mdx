@@ -296,10 +296,11 @@ All agents use the one sign-in that you did here. The status shows whether it wo
 | Status | Meaning |
 | --- | --- |
 | Connected | Agents get the server from their next run. |
-| Sign-in needed | The sign-in ended or was never done. Click **Sign in**. Agents run without the server until then. |
+| Sign-in needed | The sign-in ended or was never done, or Codee could not renew the token. Agents run without the server. Click **Sign in**. |
 | Off | Agents do not get the server. The sign-in stays. |
 
-Codee renews the tokens. An agent gets its token at the start of a run and cannot renew it, so
+Codee renews the tokens. If the sign-in server has a temporary problem, Codee tries again at the
+next run or **Test connection**, and the status goes back to Connected. An agent gets its token at the start of a run and cannot renew it, so
 a run that takes longer than the server lets a token live loses the server's tools.
 
 Tokens and header values are encrypted in `.codee/codee.db`. The key is in

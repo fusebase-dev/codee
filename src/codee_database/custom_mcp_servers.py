@@ -11,7 +11,7 @@ import os
 import sqlite3
 import uuid
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -44,8 +44,17 @@ class CustomMcpServer:
     secret: dict = field(repr=False)
 
     @property
+    def has_token(self) -> bool:
+        return bool(self.secret.get("access_token"))
+
+    @property
     def needs_sign_in(self) -> bool:
-        return self.auth == OAUTH and not self.secret.get("access_token")
+        """No token, or the last renewal failed and the token is of no use.
+
+        In the second case the tokens stay, and the next run tries again.
+        """
+        return self.auth == OAUTH and (
+            not self.has_token or bool(self.secret.get("renewal_failed")))
 
 
 def _cipher(context: CodeeMainContext) -> Fernet:
@@ -129,17 +138,20 @@ def add(context: CodeeMainContext, name: str, url: str, auth: str,
 
 
 def update(context: CodeeMainContext, server_id: int, name: str, url: str,
-           auth: str, secret: dict | None) -> None:
+           auth: str, secret: dict | None) -> bool:
     """``secret`` None leaves the stored one: a run can renew it at this moment.
 
+    That works only while the server still has this URL and auth, because a
+    secret belongs to them. Returns False if it does not, or if it was deleted.
     Raises ValueError when another server has the name.
     """
     sealed = None if secret is None else seal(context, secret)
     with _unique(name), closing(get_db_connection(context)) as conn, conn:
-        conn.execute(
+        return bool(conn.execute(
             "UPDATE custom_mcp_server SET name = ?, url = ?, auth = ?,"
-            " secret = COALESCE(?, secret) WHERE id = ?",
-            (name, url, auth, sealed, server_id))
+            " secret = COALESCE(?, secret) WHERE id = ?"
+            " AND (? IS NOT NULL OR (url = ? AND auth = ?))",
+            (name, url, auth, sealed, server_id, sealed, url, auth)).rowcount)
 
 
 @contextmanager
@@ -151,12 +163,18 @@ def _unique(name: str):
 
 
 def replace_secret(context: CodeeMainContext, server: CustomMcpServer,
-                   secret: dict) -> bool:
-    """Store a new secret, unless the server changed since ``server`` was read."""
+                   secret: dict) -> CustomMcpServer | None:
+    """Store a new secret and return the server with it.
+
+    None, and nothing is stored, if the secret is not the one of ``server`` any
+    more. A new URL or auth always comes with a new secret, see ``update``.
+    """
+    sealed = seal(context, secret)
     with closing(get_db_connection(context)) as conn, conn:
-        return bool(conn.execute(
+        stored = conn.execute(
             "UPDATE custom_mcp_server SET secret = ? WHERE id = ? AND secret = ?",
-            (seal(context, secret), server.id, server.sealed)).rowcount)
+            (sealed, server.id, server.sealed)).rowcount
+    return replace(server, sealed=sealed, secret=secret) if stored else None
 
 
 def set_enabled(context: CodeeMainContext, server_id: int, enabled: bool) -> None:

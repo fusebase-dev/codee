@@ -20,7 +20,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from codee import chat_api, sign_in
 from codee.admin_service import PLUGIN_CALLBACK_PATH, AdminService
 from codee.integrations_ui import INTEGRATIONS_ROUTE
-from codee.lib import custom_mcp
+from codee.lib import custom_mcp, mcp_oauth
 from codee.lib.mcp_oauth import McpAuthError
 from codee_main_context.context import SettingsError
 from codee_main_context.logging import get_logger
@@ -126,8 +126,10 @@ def mcp_sign_in_callback(request: Request) -> RedirectResponse:
     """The sign-in server of a remote MCP server redirects here."""
     params = request.query_params
     if params.get("error"):
-        text = params.get("error_description") or params["error"]
-        return _back_to_integrations(False, text.splitlines()[0][:200])
+        name = mcp_oauth.error_name(params["error"])
+        return _back_to_integrations(
+            False, "The sign-in server gave no access"
+                   + (f" ({name})." if name else "."))
     if not params.get("code") or not params.get("state"):
         return _back_to_integrations(False, "No authorization code came back.")
     try:

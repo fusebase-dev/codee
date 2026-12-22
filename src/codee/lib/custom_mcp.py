@@ -40,6 +40,8 @@ _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 
 SIGN_IN_FIRST = "Sign in to this server first."
+SIGN_IN_ENDED = "The sign-in ended. Sign in again."
+CHANGED = "The server was changed or deleted. Try again."
 
 
 # --- For the agents -----------------------------------------------------------
@@ -61,11 +63,14 @@ def run_servers(root: Path) -> dict[str, dict]:
     ready = {}
     for server in servers:
         try:
+            server = with_fresh_token(context, server)
             ready[server.name] = {"url": server.url,
-                                  "headers": auth_headers(context, server)}
+                                  "headers": auth_headers(server)}
         except Exception as exc:
+            # The text of an unknown error can hold a part of the secret.
             log.warning("The agent runs without the MCP server %s: %s",
-                        server.name, exc)
+                        server.name, exc if isinstance(exc, McpAuthError)
+                        else type(exc).__name__)
     return ready
 
 
@@ -93,8 +98,7 @@ def mcp_config_json(servers: dict[str, dict]) -> dict:
 
 # --- Tokens -------------------------------------------------------------------
 
-def auth_headers(context: CodeeMainContext, server: CustomMcpServer,
-                 renew: bool = False) -> dict[str, str]:
+def auth_headers(server: CustomMcpServer) -> dict[str, str]:
     """The headers that sign a request in. Raises McpAuthError."""
     if server.auth == NO_AUTH:
         return {}
@@ -102,14 +106,34 @@ def auth_headers(context: CodeeMainContext, server: CustomMcpServer,
         if not server.secret.get("value"):
             raise McpAuthError("The header has no value. Edit the server.")
         return {server.secret["header"]: server.secret["value"]}
-    secret = server.secret
-    if renew or not _has_time_left(secret):
-        secret = _renew(context, server, renew)
-    return {"Authorization": f"Bearer {secret['access_token']}"}
+    return {"Authorization": f"Bearer {server.secret['access_token']}"}
+
+
+def with_fresh_token(context: CodeeMainContext, server: CustomMcpServer,
+                     renew: bool = False) -> CustomMcpServer:
+    """``server`` with a token that is ready to use. Raises McpAuthError.
+
+    The URL and the token of the result always belong together.
+    """
+    if server.auth != OAUTH or (
+            not renew and _has_time_left(server.secret)):
+        return server
+    # The admin UI and the executor are two processes, and a refresh token
+    # often works one time only.
+    with FileLock(context.data_dir / f"mcp-refresh-{server.id}.lock"):
+        latest = store.get(context, server.id)
+        if latest is None or (latest.url, latest.auth, latest.enabled) != (
+                server.url, server.auth, server.enabled):
+            raise McpAuthError(CHANGED)
+        if not latest.has_token:
+            raise McpAuthError(SIGN_IN_FIRST)
+        if latest.sealed != server.sealed and _has_time_left(latest.secret):
+            return latest
+        return _renew(context, latest, renew)
 
 
 def _has_time_left(secret: dict) -> bool:
-    if not secret.get("access_token"):
+    if not secret.get("access_token") or secret.get("renewal_failed"):
         return False
     if not secret["expires_at"]:
         return True
@@ -118,44 +142,36 @@ def _has_time_left(secret: dict) -> bool:
 
 
 def _renew(context: CodeeMainContext, server: CustomMcpServer,
-           force: bool) -> dict:
-    # The admin UI and the executor are two processes, and a refresh token
-    # often works one time only.
-    with FileLock(context.data_dir / f"mcp-refresh-{server.id}.lock"):
-        latest = store.get(context, server.id)
-        if latest is None or latest.needs_sign_in:
-            raise McpAuthError(SIGN_IN_FIRST)
-        secret = latest.secret
-        if latest.sealed != server.sealed and _has_time_left(secret):
-            return secret
-        # What is left of the token also counts, except after a refusal of it.
-        works = not force and (not secret["expires_at"]
-                               or secret["expires_at"] > time.time())
-        if not secret["refresh_token"]:
-            if works:
-                return secret
-            _forget_tokens(context, latest)
-            raise McpAuthRefused("The sign-in ended. Sign in again.")
-        try:
-            tokens = mcp_oauth.refresh(secret)
-        except McpAuthRefused as exc:
-            _forget_tokens(context, latest)
-            log.warning("MCP server %s needs a new sign-in: %s",
-                        latest.name, exc)
-            raise McpAuthRefused("The sign-in ended. Sign in again.") from None
-        except McpAuthError as exc:
-            if not works:
-                raise
-            log.warning("Cannot renew the token of MCP server %s: %s",
-                        latest.name, exc)
-            return secret
-        secret = {**secret, **tokens}
-        store.replace_secret(context, latest, secret)
-        return secret
-
-
-def _forget_tokens(context: CodeeMainContext, server: CustomMcpServer) -> None:
-    store.replace_secret(context, server, {})
+           force: bool) -> CustomMcpServer:
+    """Only for ``with_fresh_token``, which holds the lock."""
+    secret = server.secret
+    # What is left of the token also counts, except after a refusal of it.
+    works = not force and not secret.get("renewal_failed") and (
+        not secret["expires_at"] or secret["expires_at"] > time.time())
+    if not secret["refresh_token"]:
+        if works:
+            return server
+        store.replace_secret(context, server, {})
+        raise McpAuthRefused(SIGN_IN_ENDED)
+    try:
+        tokens = mcp_oauth.refresh(secret)
+    except McpAuthRefused as exc:
+        store.replace_secret(context, server, {})
+        log.warning("MCP server %s needs a new sign-in: %s", server.name, exc)
+        raise McpAuthRefused(SIGN_IN_ENDED) from None
+    except McpAuthError as exc:
+        if not works:
+            store.replace_secret(context, server,
+                                 {**secret, "renewal_failed": True})
+            raise
+        log.warning("Cannot renew the token of MCP server %s: %s",
+                    server.name, exc)
+        return server
+    renewed = store.replace_secret(
+        context, server, {**secret, **tokens, "renewal_failed": False})
+    if renewed is None:
+        raise McpAuthError(CHANGED)
+    return renewed
 
 
 # --- For the Integrations page ------------------------------------------------
@@ -203,8 +219,8 @@ def save_server(context: CodeeMainContext, root: Path, server_id: int | None,
     try:
         if server_id is None:
             server_id = store.add(context, name, url, auth, secret)
-        else:
-            store.update(context, server_id, name, url, auth, secret)
+        elif not store.update(context, server_id, name, url, auth, secret):
+            raise McpAuthError(CHANGED)
     except ValueError as exc:
         raise McpAuthError(str(exc)) from None
     if not same:
@@ -237,24 +253,21 @@ def test_server(context: CodeeMainContext, server_id: int) -> int:
     server = store.get(context, server_id)
     if server is None:
         raise McpAuthError("This server was deleted.")
-    if server.needs_sign_in:
+    if server.auth == OAUTH and not server.has_token:
         raise McpAuthError(SIGN_IN_FIRST)
+    server = with_fresh_token(context, server)
     try:
-        return _list_tools(server.url, auth_headers(context, server))
+        return _list_tools(server.url, auth_headers(server))
     except McpAuthRefused:
         if server.auth != OAUTH:
             raise
     # The server can end a token before its time.
-    server = store.get(context, server_id)
-    if server is None or server.needs_sign_in:
-        raise McpAuthError("The sign-in ended. Sign in again.")
-    headers = auth_headers(context, server, renew=True)
+    server = with_fresh_token(context, server, renew=True)
     try:
-        return _list_tools(server.url, headers)
+        return _list_tools(server.url, auth_headers(server))
     except McpAuthRefused:
-        latest = store.get(context, server_id)
-        if latest is not None:
-            _forget_tokens(context, latest)
+        # Only the token that was refused, not one that came after it.
+        store.replace_secret(context, server, {})
         raise
 
 
@@ -352,9 +365,9 @@ def complete_sign_in(context: CodeeMainContext, server_id: int, code: str,
     # Under the lock of the renewal: one that runs now ends first.
     with FileLock(context.data_dir / f"mcp-refresh-{server_id}.lock"):
         server = store.get(context, server_id)
-        if server is None or server.url != flow["url"] or not \
-                store.replace_secret(context, server,
-                                     {**flow["client"], **tokens}):
+        if server is None or server.auth != OAUTH \
+                or server.url != flow["url"] or not store.replace_secret(
+                    context, server, {**flow["client"], **tokens}):
             raise McpAuthError("The server changed during the sign-in. "
                                "Sign in again.")
     return server.name

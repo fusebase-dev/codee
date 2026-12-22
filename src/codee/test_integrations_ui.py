@@ -24,6 +24,8 @@ def test_rows_have_the_status_and_nothing_secret(context):
     store.add(context, "new", "https://a.example/mcp", store.OAUTH, {})
     store.add(context, "ready", "https://b.example/mcp", store.OAUTH,
               {"access_token": "hidden", "expires_at": 0, "lifetime": 0})
+    store.add(context, "failed", "https://b.example/mcp", store.OAUTH,
+              {"access_token": "hidden", "renewal_failed": True})
     key = store.add(context, "key", "https://c.example/mcp", store.HEADER,
                     {"header": "X-Key", "value": "hidden"})
     store.set_enabled(context, key, False)
@@ -33,5 +35,6 @@ def test_rows_have_the_status_and_nothing_secret(context):
 
     assert [(row.name, row.status, row.header) for row in state.rows] == [
         ("new", ui.SIGN_IN_NEEDED, ""), ("ready", ui.CONNECTED, ""),
+        ("failed", ui.SIGN_IN_NEEDED, ""),
         ("key", ui.OFF, "X-Key")]
     assert "hidden" not in str(state.rows)

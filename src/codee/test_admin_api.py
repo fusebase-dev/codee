@@ -94,9 +94,11 @@ class McpSignInTest(unittest.TestCase):
     def test_a_refusal_of_the_person_completes_nothing(self) -> None:
         with patch.object(admin_api.custom_mcp, "complete_sign_in") as complete:
             response = self.client.get(
-                "/api/oauth/mcp/7/callback?error=access_denied&state=s")
+                "/api/oauth/mcp/7/callback?error=access_denied&state=s"
+                "&error_description=the-secret")
         complete.assert_not_called()
-        self.assertIn("message=access_denied", response.headers["location"])
+        self.assertIn("access_denied", response.headers["location"])
+        self.assertNotIn("the-secret", response.headers["location"])
 
 
 if __name__ == "__main__":

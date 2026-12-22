@@ -25,6 +25,31 @@ OFF = "Off"
 BORDER = "1px solid var(--codee-border)"
 MUTED = "var(--codee-muted)"
 
+# The controls of the FuseBase design system (component-contracts.md) on the
+# Radix ones. A dialog and a menu are outside the page's element, so each of
+# them needs this too, and the font.
+CONTROLS = {
+    "font_family": "IBM Plex Sans, sans-serif",
+    "--strong-font-family": "inherit",
+    "--accent-9": "#164E63",
+    "--accent-10": "#1B5E76",
+    "--accent-indicator": "#164E63",
+    "--focus-8": "#1683A1",
+    "--accent-a3": rx.color_mode_cond("#EFF9FC", "#12303B"),
+    "--accent-a4": rx.color_mode_cond("#EFF9FC", "#12303B"),
+    "--accent-a11": rx.color_mode_cond("#164E63", "#8FD3E6"),
+    "& .rt-Button": {"height": "36px", "border_radius": "7px"},
+    "& .rt-IconButton": {"height": "36px", "width": "36px",
+                         "border_radius": "7px"},
+    "& .rt-TextFieldRoot": {"height": "38px", "border_radius": "7px"},
+    "& .rt-BaseMenuItem": {"height": "36px"},
+    "& .rt-BaseMenuItem + .rt-BaseMenuItem": {"margin_top": "4px"},
+    "@media (pointer: coarse)": {
+        "& .rt-Button": {"height": "44px"},
+        "& .rt-IconButton": {"height": "44px", "width": "44px"},
+        "& .rt-BaseMenuItem": {"height": "44px"}},
+}
+
 _context = CodeeMainContext(data_dir=data_dir())
 
 
@@ -75,6 +100,8 @@ class IntegrationsState(rx.State):
 
     delete_id: int = 0
     delete_name: str = ""
+    # The row whose menu opened the dialog, 0 for the button "Add MCP server".
+    opener: int = 0
 
     @rx.var
     def checked_host(self) -> str:
@@ -128,7 +155,7 @@ class IntegrationsState(rx.State):
     @rx.event
     def open_form(self, server_id: int) -> None:
         row = self._find(server_id)
-        self.form_id = row.id if row else 0
+        self.form_id = self.opener = row.id if row else 0
         self.form_name = row.name if row else ""
         self.form_url = row.url if row else ""
         self.form_auth = row.auth if row else OAUTH
@@ -137,6 +164,14 @@ class IntegrationsState(rx.State):
         self.form_error = ""
         self.checked_url = ""
         self.form_open = True
+
+    @rx.event
+    def focus_opener(self) -> Any:
+        """Radix gives the focus back only to a trigger, and these dialogs have
+        none. The row of a deleted server is gone, so the button gets it."""
+        return rx.call_script(
+            f"(document.getElementById('mcp-actions-{self.opener}') ??"
+            " document.getElementById('mcp-add'))?.focus()")
 
     @rx.event
     def set_form_open(self, is_open: bool) -> None:
@@ -231,7 +266,8 @@ class IntegrationsState(rx.State):
 
     @rx.event
     def ask_delete(self, server_id: int, name: str) -> None:
-        self.delete_id, self.delete_name = server_id, name
+        self.delete_id = self.opener = server_id
+        self.delete_name = name
 
     @rx.event
     def set_delete_open(self, is_open: bool) -> None:
@@ -272,6 +308,7 @@ def _menu(row: McpRow) -> rx.Component:
         rx.menu.trigger(rx.icon_button(
             rx.icon("ellipsis", size=16), variant="outline",
             color_scheme="gray", loading=IntegrationsState.testing == row.id,
+            id=f"mcp-actions-{row.id}",
             aria_label=f"Actions for {row.name}")),
         rx.menu.content(
             rx.menu.item("Test connection",
@@ -290,7 +327,7 @@ def _menu(row: McpRow) -> rx.Component:
             rx.menu.item("Delete", color="red",
                          on_select=IntegrationsState.ask_delete(
                              row.id, row.name)),
-            align="end"))
+            align="end", variant="soft", style=CONTROLS))
 
 
 def _table_row(row: McpRow) -> rx.Component:
@@ -322,7 +359,7 @@ def _servers() -> rx.Component:
                 rx.text("Remote MCP servers (Streamable HTTP). OAuth, API key "
                         "header or no auth.", color=MUTED, font_size="0.82rem",
                         margin_top="0.25rem")),
-            rx.button(rx.icon("plus", size=16), "Add MCP server",
+            rx.button(rx.icon("plus", size=16), "Add MCP server", id="mcp-add",
                       on_click=IntegrationsState.open_form(0)),
             justify="between", align="center", gap="0.75rem", wrap="wrap"),
         rx.cond(
@@ -346,15 +383,21 @@ def _servers() -> rx.Component:
         width="100%")
 
 
+def _code(text: str) -> rx.Component:
+    return rx.code(text, variant="soft", color_scheme="gray")
+
+
 def _how_it_works() -> rx.Component:
     steps = (
         ("Add URL", ""),
-        ("Codee finds the OAuth server",
+        ("Codee finds OAuth server",
          "/.well-known + dynamic client registration"),
         ("You sign in once in the browser", ""),
         ("Codee stores and refreshes tokens", ""),
         ("Each agent run gets the server in its own config",
-         "Claude Code, Codex, OpenCode, Copilot"))
+         rx.fragment("Claude ", _code("--mcp-config"), ", Codex ",
+                     _code("config.toml"), ", OpenCode ",
+                     _code("opencode.json"))))
     parts: list[rx.Component] = []
     for index, (title, detail) in enumerate(steps):
         if index:
@@ -369,15 +412,15 @@ def _how_it_works() -> rx.Component:
         rx.heading("How it works", size="4", margin_bottom="0.75rem"),
         rx.flex(*parts, gap="0.5rem", align="center", wrap="wrap"),
         rx.text("Agents never do the OAuth flow themselves. They get a fresh "
-                "token at the start of each run, so it works for task runs "
-                "too.", color=MUTED, font_size="0.82rem", margin_top="0.75rem"),
+                "bearer token at the start of each run, so it works for "
+                "headless task runs too.", color=MUTED, font_size="0.82rem", margin_top="0.75rem"),
         padding="1.25rem", background="var(--codee-surface)", border=BORDER,
         width="100%")
 
 
 def _field(label: str, control: rx.Component, note: str = "") -> rx.Component:
     return rx.el.label(
-        rx.text(label, *([rx.text.span(" " + note, color=MUTED,
+        rx.text(label, *([rx.text.span(" " + note, color_scheme="gray",
                                        font_weight="400")] if note else []),
                 font_weight="600", font_size="0.85rem",
                 margin_bottom="0.5rem"),
@@ -389,22 +432,25 @@ def _submit_label() -> rx.Var:
     return rx.cond(IntegrationsState.form_signs_in, f"{verb} and sign in", verb)
 
 
+def _note(*content, **props) -> rx.Component:
+    return rx.box(*content, role="status", padding="0.6rem 0.8rem",
+                  border_left="3px solid var(--focus-8)",
+                  background="var(--accent-a3)", font_size="0.82rem",
+                  overflow_wrap="anywhere", width="100%", **props)
+
+
 def _oauth_note() -> rx.Component:
     return rx.cond(
         IntegrationsState.checking,
-        rx.callout("Looking for OAuth at this address\u2026", icon="search",
-                   size="1", color_scheme="gray", width="100%"),
+        _note("Looking for OAuth at this address\u2026"),
         rx.cond(
             IntegrationsState.checked_host != "",
             rx.cond(
                 IntegrationsState.checked_error == "",
-                rx.callout(
-                    rx.text("OAuth found at ",
-                            rx.code(IntegrationsState.checked_host),
-                            ". After you click ",
-                            rx.text.strong(_submit_label()),
-                            ", a new tab opens for sign-in.", as_="span"),
-                    icon="circle-check", size="1", width="100%"),
+                _note("OAuth found at ",
+                      rx.code(IntegrationsState.checked_host, variant="ghost"),
+                      ". After you click ", rx.text.strong(_submit_label()),
+                      ", a new tab opens for sign-in."),
                 rx.callout(IntegrationsState.checked_error,
                            icon="circle-alert", size="1", color_scheme="amber",
                            width="100%"))))
@@ -416,9 +462,6 @@ def _form_dialog() -> rx.Component:
         rx.dialog.content(
             rx.dialog.title(rx.cond(state.form_id == 0, "Add MCP server",
                                     "Edit MCP server")),
-            rx.dialog.description(
-                "Every agent gets this server while it is on.", color=MUTED,
-                font_size="0.85rem"),
             rx.form(
                 rx.vstack(
                     _field("Name", rx.input(
@@ -472,7 +515,7 @@ def _form_dialog() -> rx.Component:
                         color_scheme="red", size="1", width="100%")),
                     rx.hstack(
                         rx.dialog.close(rx.button(
-                            "Cancel", type="button", variant="soft",
+                            "Cancel", type="button", variant="outline",
                             color_scheme="gray")),
                         rx.button(
                             _submit_label(), type="submit",
@@ -480,7 +523,8 @@ def _form_dialog() -> rx.Component:
                         spacing="3", justify="end", width="100%"),
                     spacing="4", width="100%"),
                 on_submit=lambda _: state.save, margin_top="1rem"),
-            max_width="34rem"),
+            max_width="34rem", aria_describedby="", style=CONTROLS,
+            on_close_auto_focus=state.focus_opener),
         open=state.form_open, on_open_change=state.set_form_open)
 
 
@@ -494,17 +538,19 @@ def _delete_dialog() -> rx.Component:
                 "it from their next run."),
             rx.hstack(
                 rx.alert_dialog.cancel(rx.button(
-                    "Cancel", variant="soft", color_scheme="gray")),
+                    "Cancel", variant="outline", color_scheme="gray")),
                 rx.alert_dialog.action(rx.button(
                     "Delete", color_scheme="red", on_click=state.delete)),
                 spacing="3", justify="end", margin_top="1.25rem",
                 width="100%"),
-            max_width="28rem", overflow_wrap="anywhere"),
+            max_width="28rem", overflow_wrap="anywhere", style=CONTROLS,
+            on_close_auto_focus=state.focus_opener),
         open=state.delete_id != 0, on_open_change=state.set_delete_open)
 
 
 def integrations_view() -> rx.Component:
-    return rx.fragment(
+    return rx.vstack(
         # The sign-in ends in another tab: show its result on the way back.
         rx.window_event_listener(on_focus=IntegrationsState.load),
-        _servers(), _how_it_works(), _form_dialog(), _delete_dialog())
+        _servers(), _how_it_works(), _form_dialog(), _delete_dialog(),
+        spacing="5", width="100%", style=CONTROLS)

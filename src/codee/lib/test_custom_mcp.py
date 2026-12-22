@@ -3,6 +3,7 @@ MCP server with a small OAuth server in the same process."""
 import base64
 import hashlib
 import json
+import logging
 import socket
 import threading
 import time
@@ -95,8 +96,12 @@ class Remote:
         if path == "/token":
             form = await request.form()
             if self.token_status:
-                return JSONResponse({"error": "invalid_grant"},
-                                    self.token_status)
+                # A bad server that repeats what it got.
+                return JSONResponse(
+                    {"error": "invalid_grant" if self.token_status == 400
+                     else dict(form).get("refresh_token", form.get("code")),
+                     "error_description": f"no: {dict(form)}"},
+                    self.token_status)
             if form["grant_type"] == "refresh_token":
                 self.refreshes += 1
                 if form["refresh_token"] != self.refresh_token:
@@ -272,10 +277,49 @@ def test_a_broken_token_server_does_not_end_the_sign_in(context, remote, tower):
     assert _runs(context)["tower"]["headers"]["Authorization"] \
         == "Bearer access-1"
     _age(context, tower.id, -1)
-    assert _runs(context) == {}
     assert not store.get(context, tower.id).needs_sign_in
+    # The agent has no server now, so the page must not say "Connected".
+    assert _runs(context) == {}
+    failed = store.get(context, tower.id)
+    assert failed.needs_sign_in and failed.has_token
+    assert _runs(context) == {}
     remote.token_status = 0
-    assert "tower" in _runs(context)
+    assert _runs(context)["tower"]["headers"]["Authorization"] \
+        == "Bearer access-2"
+    assert not store.get(context, tower.id).needs_sign_in
+
+
+def test_a_token_that_was_refused_waits_for_a_renewal(context, remote, tower):
+    remote.valid.clear()
+    remote.token_status = 503
+    with pytest.raises(McpAuthError, match="HTTP 503"):
+        custom_mcp.test_server(context, tower.id)
+    assert store.get(context, tower.id).needs_sign_in
+    # Its time is not over, but an agent must not get it.
+    assert _runs(context) == {}
+    remote.token_status = 0
+    assert custom_mcp.test_server(context, tower.id) == 2
+    assert not store.get(context, tower.id).needs_sign_in
+
+
+@pytest.mark.parametrize("status", [400, 503])
+def test_a_secret_in_an_answer_is_not_in_the_log(
+        context, remote, tower, status, caplog, monkeypatch):
+    monkeypatch.setattr(custom_mcp.log, "propagate", True)
+    monkeypatch.setattr(logging.getLogger("codee"), "propagate", True)
+    remote.token_status = status
+    _age(context, tower.id, 60)
+    _runs(context)
+    if status == 503:
+        _age(context, tower.id, -1)
+        _runs(context)
+    assert f"HTTP {status}" in caplog.text
+    assert "refresh-1" not in caplog.text and "access-1" not in caplog.text
+
+    answer = remote.approve(custom_mcp.start_sign_in(context, tower.id, CODEE))
+    with pytest.raises(McpAuthError, match=f"HTTP {status}") as error:
+        custom_mcp.complete_sign_in(context, tower.id, **answer, issuer=None)
+    assert "the-code" not in str(error.value)
 
 
 def test_the_test_renews_a_token_that_the_server_ended(context, remote, tower):
@@ -309,9 +353,100 @@ def test_a_renewal_does_not_bring_a_deleted_server_back(context, remote, tower):
         custom_mcp.delete_server(context, tower.id)
         return real(secret)
 
-    with patch.object(mcp_oauth, "refresh", refresh):
-        custom_mcp.auth_headers(context, server)
+    with patch.object(mcp_oauth, "refresh", refresh), \
+            pytest.raises(McpAuthError, match="changed or deleted"):
+        custom_mcp.with_fresh_token(context, server)
     assert store.servers(context) == []
+
+
+def _to_header(context, remote, server_id: int) -> None:
+    _save(context, remote.url, auth=store.HEADER, server_id=server_id,
+          header="X-Api-Key", value="right")
+
+
+def test_a_run_does_not_send_the_token_of_a_new_address_to_the_old_one(
+        context, remote, tower):
+    _age(context, tower.id, -1)
+    old = store.get(context, tower.id)
+    # Between the start of the run and its renewal: a new address, a sign-in.
+    store.update(context, tower.id, "tower", "https://b.example/mcp",
+                 store.OAUTH, {**old.secret, "access_token": "for-b",
+                               "expires_at": 0})
+    with patch.object(store, "servers", return_value=[old]):
+        assert _runs(context) == {}
+    assert _runs(context)["tower"] == {
+        "url": "https://b.example/mcp",
+        "headers": {"Authorization": "Bearer for-b"}}
+
+
+@pytest.mark.parametrize("change", [
+    lambda context, remote, id: store.set_enabled(context, id, False),
+    _to_header, lambda context, remote, id: custom_mcp.delete_server(
+        context, id)])
+def test_a_run_leaves_out_a_server_that_changed_before_the_renewal(
+        context, remote, tower, change):
+    _age(context, tower.id, -1)
+    old = store.get(context, tower.id)
+    change(context, remote, tower.id)
+    with patch.object(store, "servers", return_value=[old]):
+        assert _runs(context) == {}
+    assert remote.refreshes == 0
+
+
+@pytest.mark.parametrize("status", [0, 400, 503])
+def test_an_edit_during_a_renewal_keeps_the_new_secret(
+        context, remote, tower, status):
+    _age(context, tower.id, -1)
+    real = mcp_oauth.refresh
+
+    def refresh(secret):
+        _to_header(context, remote, tower.id)
+        remote.token_status = status
+        return real(secret)
+
+    with patch.object(mcp_oauth, "refresh", refresh), \
+            pytest.raises(McpAuthError):
+        custom_mcp.test_server(context, tower.id)
+    assert store.get(context, tower.id).secret == {
+        "header": "X-Api-Key", "value": "right"}
+
+
+def test_a_late_refusal_of_a_test_keeps_the_new_secret(context, remote, tower):
+    calls = []
+
+    def list_tools(url, headers):
+        calls.append(headers)
+        if len(calls) == 2:
+            store.update(context, tower.id, "tower", url, store.HEADER,
+                         {"header": "X-Api-Key", "value": "right"})
+        raise McpAuthRefused("no")
+
+    with patch.object(custom_mcp, "_list_tools", list_tools), \
+            pytest.raises(McpAuthRefused):
+        custom_mcp.test_server(context, tower.id)
+    assert len(calls) == 2
+    assert store.get(context, tower.id).secret["value"] == "right"
+
+
+def test_an_edit_during_the_code_exchange_keeps_the_new_secret(
+        context, remote, tower):
+    answer = remote.approve(custom_mcp.start_sign_in(context, tower.id, CODEE))
+    real = mcp_oauth.exchange_code
+
+    def exchange_code(*args):
+        _to_header(context, remote, tower.id)
+        return real(*args)
+
+    with patch.object(mcp_oauth, "exchange_code", exchange_code), \
+            pytest.raises(McpAuthError, match="changed during the sign-in"):
+        custom_mcp.complete_sign_in(context, tower.id, **answer, issuer=None)
+    assert store.get(context, tower.id).secret["value"] == "right"
+
+
+def test_an_edit_that_keeps_the_secret_needs_the_same_address(context, tower):
+    assert not store.update(context, tower.id, "tower", "https://b.example",
+                            store.OAUTH, None)
+    assert store.get(context, tower.id) == tower
 
 
 def test_a_new_address_drops_the_tokens_and_a_new_name_keeps_them(
