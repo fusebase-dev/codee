@@ -9,6 +9,7 @@ names that variable: no token is in a file, in the arguments or in a log.
 import asyncio
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -60,18 +61,25 @@ def run_servers(root: Path) -> dict[str, dict]:
     except Exception as exc:
         log.error("Cannot read the custom MCP servers: %s", exc)
         return {}
-    ready = {}
+    ready = []
     for server in servers:
         try:
             server = with_fresh_token(context, server)
-            ready[server.name] = {"url": server.url,
-                                  "headers": auth_headers(server)}
+            ready.append((server, auth_headers(server)))
         except Exception as exc:
             # The text of an unknown error can hold a part of the secret.
             log.warning("The agent runs without the MCP server %s: %s",
                         server.name, exc if isinstance(exc, McpAuthError)
                         else type(exc).__name__)
-    return ready
+    result = {}
+    for server, headers in ready:
+        # The renewal of another server can take longer than this token had.
+        if server.token_is_over:
+            log.warning("The agent runs without the MCP server %s: its token "
+                        "ended before the run started.", server.name)
+        else:
+            result[server.name] = {"url": server.url, "headers": headers}
+    return result
 
 
 def run_servers_env(root: Path) -> tuple[dict[str, dict], dict[str, str]]:
@@ -144,12 +152,12 @@ def _has_time_left(secret: dict) -> bool:
 def _renew(context: CodeeMainContext, server: CustomMcpServer,
            force: bool) -> CustomMcpServer:
     """Only for ``with_fresh_token``, which holds the lock."""
-    secret = server.secret
     if force:  # The server refused the token, so no time is left on it.
-        secret = {**secret, "expires_at": time.time()}
-    works = not secret["expires_at"] or secret["expires_at"] > time.time()
+        server = replace(server, secret={**server.secret,
+                                         "expires_at": time.time()})
+    secret = server.secret
     if not secret["refresh_token"]:
-        if works:
+        if not server.token_is_over:
             return server
         store.replace_secret(context, server, {})
         raise McpAuthRefused(SIGN_IN_ENDED)
@@ -163,10 +171,11 @@ def _renew(context: CodeeMainContext, server: CustomMcpServer,
         # The page shows each failed renewal, also when the token still works.
         failed = store.replace_secret(context, server,
                                       {**secret, "renewal_failed": True})
-        if not works:
-            raise
         if failed is None:
             raise McpAuthError(CHANGED) from None
+        # Checked after the request: it can take longer than the token had.
+        if failed.token_is_over:
+            raise
         log.warning("Cannot renew the token of MCP server %s: %s",
                     server.name, exc)
         return failed

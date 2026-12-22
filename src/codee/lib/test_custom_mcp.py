@@ -299,6 +299,29 @@ def test_a_broken_token_server_does_not_end_the_sign_in(context, remote, tower):
     assert not store.get(context, tower.id).needs_sign_in
 
 
+@pytest.mark.parametrize("slow", ["tower", "second"])
+def test_a_token_that_ends_during_a_slow_renewal_is_not_given_to_the_agent(
+        context, remote, tower, slow):
+    second = _save(context, remote.url, name="second")
+    _sign_in(context, remote, second.id)
+    tokens = {"tower": "access-1", "second": "access-2"}
+    now = time.time()
+    _age(context, tower.id, 5)
+    _age(context, second.id, 60)
+
+    def refresh(secret):
+        nonlocal now
+        if secret["access_token"] == tokens[slow]:
+            now += 6  # More than the time left on the token of "tower".
+        raise McpAuthError("HTTP 503")
+
+    with patch.object(mcp_oauth, "refresh", refresh), \
+            patch.object(time, "time", lambda: now):
+        assert list(_runs(context)) == ["second"]
+    failed = store.get(context, tower.id)
+    assert failed.needs_sign_in and failed.has_token
+
+
 def test_a_token_that_codee_cannot_renew_needs_a_sign_in_at_its_end(
         context, tower):
     store.replace_secret(context, tower, {

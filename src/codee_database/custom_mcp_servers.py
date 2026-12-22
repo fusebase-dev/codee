@@ -49,6 +49,11 @@ class CustomMcpServer:
         return bool(self.secret.get("access_token"))
 
     @property
+    def token_is_over(self) -> bool:
+        ends = self.secret.get("expires_at")
+        return bool(ends and ends <= time.time())
+
+    @property
     def needs_sign_in(self) -> bool:
         """The stored secret is missing or over, or its last renewal failed.
 
@@ -61,9 +66,7 @@ class CustomMcpServer:
             return False
         if not self.has_token or self.secret.get("renewal_failed"):
             return True
-        ends = self.secret.get("expires_at")
-        return bool(ends and ends <= time.time()
-                    and not self.secret.get("refresh_token"))
+        return self.token_is_over and not self.secret.get("refresh_token")
 
 
 def _cipher(context: CodeeMainContext) -> Fernet:
