@@ -22,6 +22,8 @@ CONNECTED = "Connected"
 SIGN_IN_NEEDED = "Sign-in needed"
 OFF = "Off"
 
+VALUE_FIELD = "header_value"
+
 BORDER = "1px solid var(--codee-border)"
 MUTED = "var(--codee-muted)"
 
@@ -89,8 +91,9 @@ class IntegrationsState(rx.State):
     form_name: str = ""
     form_url: str = ""
     form_auth: str = OAUTH
+    # Not the value of the header: Reflex writes the state to a file in plain
+    # text. The value comes with the submit only.
     form_header: str = ""
-    form_value: str = ""
     form_error: str = ""
     saving: bool = False
     # What the look for OAuth at an address found: the address, and the reason
@@ -161,7 +164,6 @@ class IntegrationsState(rx.State):
         self.form_url = row.url if row else ""
         self.form_auth = row.auth if row else OAUTH
         self.form_header = row.header if row and row.header else "Authorization"
-        self.form_value = ""
         self.form_error = (
             "Codee cannot read the saved header. Enter its name and value again."
             if row and row.auth == HEADER and not row.header else "")
@@ -179,7 +181,6 @@ class IntegrationsState(rx.State):
     @rx.event
     def set_form_open(self, is_open: bool) -> None:
         self.form_open = is_open
-        self.form_value = ""
 
     @rx.event
     def set_form_name(self, value: str) -> None:
@@ -199,10 +200,6 @@ class IntegrationsState(rx.State):
     def set_form_header(self, value: str) -> None:
         self.form_header = value
 
-    @rx.event
-    def set_form_value(self, value: str) -> None:
-        self.form_value = value
-
     @rx.event(background=True)
     async def check_url(self) -> None:
         """Say in the form whether the address has OAuth, before the save."""
@@ -219,7 +216,7 @@ class IntegrationsState(rx.State):
                 self.checked_url, self.checked_error = url, error
 
     @rx.event
-    async def save(self) -> Any:
+    async def save(self, form_data: dict[str, Any]) -> Any:
         if self.saving:
             return
         self.saving, self.form_error = True, ""
@@ -229,14 +226,14 @@ class IntegrationsState(rx.State):
             server = await asyncio.to_thread(
                 custom_mcp.save_server, _context, project_root(),
                 self.form_id or None, self.form_name, self.form_url,
-                self.form_auth, self.form_header, self.form_value)
+                self.form_auth, self.form_header,
+                form_data.get(VALUE_FIELD, ""))
         except McpAuthError as exc:
             self.form_error = str(exc)
             return
         finally:
             self.saving = False
         self.form_open = False
-        self.form_value = ""
         self.load()
         if signs_in:
             yield rx.redirect(custom_mcp.START_PATH.format(id=server.id),
@@ -512,8 +509,7 @@ def _form_dialog() -> rx.Component:
                                 on_change=state.set_form_header,
                                 placeholder="Authorization", width="100%")),
                             _field("Value", rx.input(
-                                value=state.form_value,
-                                on_change=state.set_form_value,
+                                name=VALUE_FIELD,
                                 type="password", auto_complete=False,
                                 placeholder=rx.cond(
                                     state.keeps_value,
@@ -535,7 +531,7 @@ def _form_dialog() -> rx.Component:
                             loading=state.saving),
                         spacing="3", justify="end", width="100%"),
                     spacing="4", width="100%"),
-                on_submit=lambda _: state.save, margin_top="1rem"),
+                on_submit=state.save, margin_top="1rem"),
             max_width="34rem", aria_describedby="", style=CONTROLS,
             on_close_auto_focus=state.focus_opener),
         open=state.form_open, on_open_change=state.set_form_open)
