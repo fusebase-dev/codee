@@ -1732,6 +1732,7 @@ class AdminServiceIssueTriggerTest(unittest.TestCase):
                 TaskHistory("DEMO-1", "", "", "", "Story", "", ""),
                 [], [], "", []))
             self.assertEqual(path.final, frozenset({"cr needed"}))
+            self.assertEqual(path.automatic, frozenset({"human review"}))
 
     def test_generate_workflow_keeps_a_person_in_a_shared_status(self) -> None:
         """A skill moves the issue on, but a person must act there before."""
@@ -1751,7 +1752,11 @@ class AdminServiceIssueTriggerTest(unittest.TestCase):
                 {"status": "Review", "action": "Answer the question."}]}
             move = {"human_transitions": [
                 {"source": "Review", "target": "Ready", "evidence": person}]}
-            for person_part in (action, move):
+            # "Keep it in Review" does not move the issue on.
+            stay = {"transitions": [
+                {"source": source, "target": "Review", "label": "develop",
+                 "evidence": hop} for source in ("Ready", "Review")]}
+            for person_part in (action, move, stay):
                 agent = _workflow_agent()
                 agent.run.return_value = json.dumps({
                     "statuses": ["Ready", "Review", "CR Needed"],
@@ -4111,6 +4116,19 @@ class RemoveRedundantSkillTransitionsTest(unittest.TestCase):
 
         self.assertEqual([(row["source"], row["target"]) for row in retained],
                          [("Ready", "In progress"), ("In progress", "Review")])
+
+    def test_a_loop_keeps_one_way_in(self) -> None:
+        """Each way into the loop is a detour of the other one."""
+        ways_in = [self._transition("Ready", "Review", "dev", "first"),
+                   self._transition("Ready", "QA", "dev", "second")]
+        loop = [self._transition("Review", "QA", "dev", "third"),
+                self._transition("QA", "Review", "dev", "fourth")]
+
+        for first, second in (ways_in, reversed(ways_in)):
+            with self.subTest(first["target"]):
+                self.assertEqual(
+                    _remove_redundant_skill_transitions([first, second, *loop]),
+                    [first, *loop])
 
     def test_another_skill_bypass_is_left_alone(self) -> None:
         """The detour has to belong to the same skill to count as one."""

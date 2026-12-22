@@ -1092,42 +1092,33 @@ def _human_transition_problem(
 def _remove_redundant_skill_transitions(
     transitions: list[dict[str, str]],
 ) -> list[dict[str, str]]:
-    """Remove same-skill edges that bypass an inferred multi-step path."""
-    retained = []
-    for candidate in transitions:
-        source = candidate["source"].casefold()
-        target = candidate["target"].casefold()
-        label = candidate["label"].casefold()
-        adjacency: dict[str, set[str]] = {}
-        for transition in transitions:
-            if transition is candidate or transition["label"].casefold() != label:
-                continue
-            # Another entry for the same pair is a duplicate, not a detour.
-            # Counting it would make each copy the "longer path" that deletes
-            # the other, and the edge would vanish entirely. A skill that
-            # states one transition in several places (story-planner names
-            # `AI Decomposition review` for both a finished plan and an open
-            # question) is exactly what makes the agent emit those copies.
-            if (transition["source"].casefold() == source
-                    and transition["target"].casefold() == target):
-                continue
-            adjacency.setdefault(transition["source"].casefold(), set()).add(
-                transition["target"].casefold()
-            )
+    """Remove same-skill edges that bypass an inferred multi-step path.
 
-        pending = list(adjacency.get(source, ()))
-        visited = {source}
-        while pending:
-            status = pending.pop()
-            if status == target:
-                break
-            if status in visited:
-                continue
-            visited.add(status)
-            pending.extend(adjacency.get(status, ()))
-        else:
-            retained.append(candidate)
-    return retained
+    A removed edge is not a part of the path that removes the next one. In a
+    loop, two edges can be the longer path of each other, and one must stay.
+    The check starts at the end, so the one that the agent listed first stays.
+    """
+    # The copies of one move are one edge. A skill that states one transition
+    # in several places (story-planner names `AI Decomposition review` for both
+    # a finished plan and an open question) makes the agent emit such copies.
+    def edge(transition: dict[str, str]) -> tuple[str, str, str]:
+        return (transition["label"].casefold(),
+                transition["source"].casefold(),
+                transition["target"].casefold())
+
+    retained = list(dict.fromkeys(edge(transition) for transition in transitions))
+    for candidate in reversed(retained.copy()):
+        label, source, target = candidate
+        other_moves = [
+            (other_source, other_target)
+            for other_label, other_source, other_target in retained
+            if other_label == label
+            and (other_source, other_target) != (source, target)
+        ]
+        if source != target and target in _reached_statuses([source], other_moves):
+            retained.remove(candidate)
+    return [transition for transition in transitions
+            if edge(transition) in retained]
 
 
 # An issue-triggered run is launched with the skill slug and the work item it
@@ -1608,12 +1599,15 @@ class AdminService:
             order = tuple(node["data"]["label"] for node in nodes)
             # The graph marks each status that waits for a person, and each
             # status that a skill only passes through. The work ends in the rest.
+            automatic = {node["data"]["label"].casefold() for node in nodes
+                         if WORKFLOW_AUTOMATIC_CLASS in node["className"]}
             final = {node["data"]["label"].casefold() for node in nodes
-                     if "workflow-node--human" not in node["className"]
-                     and WORKFLOW_AUTOMATIC_CLASS not in node["className"]}
+                     if "workflow-node--human" not in node["className"]}
         except (OSError, ValueError, KeyError, TypeError):
-            order, final = (), set()
-        return Workflow(order, frozenset(triggers), frozenset(final - triggers))
+            order, automatic, final = (), set(), set()
+        return Workflow(order, frozenset(triggers),
+                        frozenset(final - triggers - automatic),
+                        frozenset(automatic))
 
     def _store_workflow(self, fingerprint: str, workflow: dict[str, Any]) -> None:
         """Persist the graph for the next admin process; failing is not fatal."""
@@ -1918,7 +1912,9 @@ class AdminService:
         # start it. If a person has something to do in one, such as to answer a
         # question of the skill, it stays a person's.
         automatic = (
-            {transition["source"].casefold() for transition in transitions}
+            {transition["source"].casefold() for transition in transitions
+             if transition["source"].casefold()
+             != transition["target"].casefold()}
             - {transition["source"].casefold()
                for transition in human_transitions}
             - set(human_actions) - triggered - final
