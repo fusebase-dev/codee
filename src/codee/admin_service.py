@@ -164,6 +164,9 @@ WORKFLOW_HUMAN_EDGE_COLOR = "#d1a207"
 # Marks a status an issue-trigger skill picks up, so the page can say on hover
 # which agent and model work it.
 WORKFLOW_AGENT_CLASS = "workflow-node--agent"
+# Marks a status that a skill passes through: no skill starts there, no person
+# acts there, and the work does not end there. It has no style of its own.
+WORKFLOW_AUTOMATIC_CLASS = "workflow-node--automatic"
 # What the tooltip says for a skill with no ``model`` in its frontmatter: the
 # executor passes no model at all there and the agent's CLI picks one, so
 # naming a model id would be a guess.
@@ -178,7 +181,7 @@ WORKFLOW_CACHE_FILE = "workflow.json"
 # Bumped whenever the stored graph gains a field the page reads or the
 # inference changes what it draws, so a cache written by an older Codee is
 # regenerated instead of rendered.
-WORKFLOW_CACHE_VERSION = 5
+WORKFLOW_CACHE_VERSION = 6
 
 # How long the dashboard's account usage stands before it is asked for again.
 # The page redraws every second and the answer moves over hours, so anything
@@ -957,6 +960,21 @@ def _quoted(values: Iterable[str]) -> str:
     return ", ".join(f'"{value}"' for value in values)
 
 
+def _reached_statuses(
+    entries: Iterable[str], moves: list[tuple[str, str]],
+) -> set[str]:
+    """The entry statuses and each status to which the moves lead from them."""
+    reached = {status.casefold() for status in entries}
+    pending = list(reached)
+    while pending:
+        status = pending.pop()
+        for source, target in moves:
+            if source == status and target not in reached:
+                reached.add(target)
+                pending.append(target)
+    return reached
+
+
 def _skill_transition_problem(
     transition: dict[str, str],
     transitions: list[dict[str, str]],
@@ -994,18 +1012,26 @@ def _skill_transition_problem(
     skill, skill_document = skill_entry
 
     # A skill can move the issue on through a status that does not trigger it
-    # ("move to X first, then to Y"), so its own moves lead to a source too.
-    sources = {status.casefold() for status in skill.statuses}
-    for other in transitions:
-        if (other is not transition
-                and skill_documents.get(other["label"].casefold()) == skill_entry):
-            sources.add(other["target"].casefold())
-    if source.casefold() not in sources:
+    # ("move to X first, then to Y"), so a source is valid if the moves of the
+    # skill lead to it from an entry status. A loop that no entry status leads
+    # to is not valid.
+    skill_moves = [
+        (other["source"].casefold(), other["target"].casefold())
+        for other in transitions
+        if skill_documents.get(other["label"].casefold()) == skill_entry
+    ]
+    reached = _reached_statuses(skill.statuses, skill_moves)
+    if source.casefold() not in reached:
+        is_target = any(move_target == source.casefold()
+                        for _, move_target in skill_moves)
+        missing = (
+            f'the transitions of that skill do not lead from them to "{source}"'
+            if is_target else
+            f'no other transition of that skill moves the issue to "{source}"')
         return (
             f"transition source is not an entry status of {skill.name}",
             f'starts from a status "{skill.name}" never has the issue in: its '
-            f"entry statuses are {_quoted(skill.statuses)} and no other "
-            f'transition of that skill moves the issue to "{source}".',
+            f"entry statuses are {_quoted(skill.statuses)} and {missing}.",
         )
 
     if not evidence or evidence not in skill_document:
@@ -1580,9 +1606,11 @@ class AdminService:
             nodes = [node for node in stored["workflow"][work_item]["nodes"]
                      if node["id"].startswith("status-")]
             order = tuple(node["data"]["label"] for node in nodes)
-            # The graph marks each status that waits for a person.
+            # The graph marks each status that waits for a person, and each
+            # status that a skill only passes through. The work ends in the rest.
             final = {node["data"]["label"].casefold() for node in nodes
-                     if "workflow-node--human" not in node["className"]}
+                     if "workflow-node--human" not in node["className"]
+                     and WORKFLOW_AUTOMATIC_CLASS not in node["className"]}
         except (OSError, ValueError, KeyError, TypeError):
             order, final = (), set()
         return Workflow(order, frozenset(triggers), frozenset(final - triggers))
@@ -1703,6 +1731,10 @@ class AdminService:
             "or handoff to a human. Do not include prose or non-status process steps. "
             "human_actions must cover every status a person has to act on: one whose "
             "name is in no skill's Entry statuses and which is not a final status. "
+            "Leave out a status that a skill only passes through: the skill moves "
+            "the work item into it and on to the next status with no stop. Include "
+            "a status in which a skill stops and waits for a person, such as for an "
+            "answer or an approval, also when a skill later moves the work item on. "
             "action is one sentence of at most 140 characters, addressed to that "
             "person, saying what they have to do for the work item to leave the "
             "status. Base it on the skill instructions that reach or leave the status "
@@ -1882,13 +1914,21 @@ class AdminService:
                     and transition["evidence"] not in grouped["reasons"]):
                 grouped["reasons"].append(transition["evidence"])
         final = {status.casefold() for status in final_statuses}
-        # A status no issue-trigger skill picks up, and which is not the end of
-        # the road, only moves when a person moves it. Those are flagged on the
-        # graph node itself instead of as a warning callout above the diagram.
-        human = {
-            status.casefold() for status in statuses
-            if status.casefold() not in triggered and status.casefold() not in final
-        }
+        # A skill moves the issue on from these statuses, although they do not
+        # start it. If a person has something to do in one, such as to answer a
+        # question of the skill, it stays a person's.
+        automatic = (
+            {transition["source"].casefold() for transition in transitions}
+            - {transition["source"].casefold()
+               for transition in human_transitions}
+            - set(human_actions) - triggered - final
+        )
+        # A status no issue-trigger skill picks up or moves on, and which is not
+        # the end of the road, only moves when a person moves it. Those are
+        # flagged on the graph node itself instead of as a warning callout above
+        # the diagram.
+        human = ({status.casefold() for status in statuses}
+                 - triggered - final - automatic)
         # What the person waiting on each of those statuses has to do. Absent
         # for a status the agent skipped, and for every automated status.
         human_actions = {
@@ -1921,6 +1961,8 @@ class AdminService:
                     + (["workflow-node--disconnected"] if disconnected else [])
                     + (["workflow-node--human"]
                        if status.casefold() in human else [])
+                    + ([WORKFLOW_AUTOMATIC_CLASS]
+                       if status.casefold() in automatic else [])
                 ),
                 # The hover tooltip is a `::after` on the shared node rule, so
                 # this node's own sentence has to reach it as a custom

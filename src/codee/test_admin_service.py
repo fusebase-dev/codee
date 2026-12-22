@@ -1721,6 +1721,93 @@ class AdminServiceIssueTriggerTest(unittest.TestCase):
             # skill makes it, so it is not drawn as a person's.
             self.assertNotIn("workflow-edge--human",
                              workflow["edges"][1]["className"])
+            # No person acts in Human Review, and the work does not end there.
+            self.assertEqual(
+                [node["className"] for node in workflow["nodes"]],
+                ["workflow-node workflow-node--agent",
+                 "workflow-node workflow-node--automatic", "workflow-node"],
+            )
+            self.assertNotIn("humanAction", workflow["nodes"][1]["data"])
+            path = service.task_workflow(SavedPath(
+                TaskHistory("DEMO-1", "", "", "", "Story", "", ""),
+                [], [], "", []))
+            self.assertEqual(path.final, frozenset({"cr needed"}))
+
+    def test_generate_workflow_keeps_a_person_in_a_shared_status(self) -> None:
+        """A skill moves the issue on, but a person must act there before."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            service = AdminService.__new__(AdminService)
+            service.root = root
+            service.skills_dir = _write_issue_skill(root)
+            service.data_dir = root / ".codee"
+            service.context = Mock(
+                settings=Settings(coding_agent=CodingAgent.CLAUDE_CODE))
+            skill = service.skills_dir / "develop" / "SKILL.md"
+            hop = "Move the issue to Review, then to CR Needed."
+            person = "A person moves the issue back to Ready."
+            skill.write_text(f"{skill.read_text()}{hop}\n{person}\n")
+            action = {"human_actions": [
+                {"status": "Review", "action": "Answer the question."}]}
+            move = {"human_transitions": [
+                {"source": "Review", "target": "Ready", "evidence": person}]}
+            for person_part in (action, move):
+                agent = _workflow_agent()
+                agent.run.return_value = json.dumps({
+                    "statuses": ["Ready", "Review", "CR Needed"],
+                    "transitions": [
+                        {"source": "Ready", "target": "Review",
+                         "label": "develop", "evidence": hop},
+                        {"source": "Review", "target": "CR Needed",
+                         "label": "develop", "evidence": hop}],
+                    "final_statuses": ["CR Needed"], **person_part})
+                with self.subTest(person_part), patch.dict(
+                    "codee.admin_service.CODING_AGENTS",
+                    {CodingAgent.CLAUDE_CODE: Mock(return_value=agent)},
+                ):
+                    workflow = service.generate_workflow(force=True)["story"]
+                    self.assertEqual(workflow["nodes"][1]["className"],
+                                     "workflow-node workflow-node--human")
+
+    def test_generate_workflow_rejects_a_loop_no_entry_status_leads_to(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            service = AdminService.__new__(AdminService)
+            service.root = root
+            service.skills_dir = _write_issue_skill(root)
+            service.data_dir = root / ".codee"
+            service.context = Mock(
+                settings=Settings(coding_agent=CodingAgent.CLAUDE_CODE))
+            skill = service.skills_dir / "develop" / "SKILL.md"
+            hop = "Move the issue to Human Review, then to CR Needed."
+            skill.write_text(f"{skill.read_text()}{hop}\n")
+
+            def answer(first_source: str) -> str:
+                return json.dumps({
+                    "statuses": ["Ready", "Human Review", "CR Needed"],
+                    "transitions": [
+                        {"source": first_source, "target": "Human Review",
+                         "label": "develop", "evidence": hop},
+                        {"source": "Human Review", "target": "CR Needed",
+                         "label": "develop", "evidence": hop}],
+                    "final_statuses": []})
+
+            agent = _workflow_agent()
+            agent.run.return_value = answer("CR Needed")
+            agent.continue_conversation.return_value = answer("Ready")
+
+            with patch.dict("codee.admin_service.CODING_AGENTS", {
+                CodingAgent.CLAUDE_CODE: Mock(return_value=agent),
+            }):
+                service.generate_workflow()
+
+            retry_prompt = agent.continue_conversation.call_args.args[0]
+            for source in ("CR Needed", "Human Review"):
+                self.assertIn(
+                    f'the transitions of that skill do not lead from them to '
+                    f'"{source}"', retry_prompt)
 
     def test_generate_workflow_reports_progress(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
