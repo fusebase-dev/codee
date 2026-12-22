@@ -614,6 +614,38 @@ def test_a_new_sign_in_works_after_the_clock_was_set_back(
             == "Bearer access-2"
 
 
+@pytest.mark.parametrize("clock", ["stopped", "set back"])
+def test_the_order_of_sign_ins_does_not_come_from_the_clock(
+        context, remote, tower, clock):
+    now = time.time() if clock == "stopped" else time.time() - 60
+    with patch.object(time, "time", lambda: now):
+        older = custom_mcp.start_sign_in(context, tower.id, CODEE)
+        _sign_in(context, remote, tower.id)
+        with pytest.raises(McpAuthError, match="newer sign-in"):
+            custom_mcp.complete_sign_in(
+                context, tower.id, **remote.approve(older), issuer=None)
+        assert _runs(context)["tower"]["headers"]["Authorization"] \
+            == "Bearer access-2"
+
+
+def test_a_sign_in_that_starts_slowly_is_still_the_older_one(
+        context, remote, tower):
+    real = mcp_oauth.discover
+
+    def discover(url):
+        with patch.object(mcp_oauth, "discover", real):
+            _sign_in(context, remote, tower.id)
+        return real(url)
+
+    with patch.object(mcp_oauth, "discover", discover):
+        older = custom_mcp.start_sign_in(context, tower.id, CODEE)
+    with pytest.raises(McpAuthError, match="newer sign-in"):
+        custom_mcp.complete_sign_in(
+            context, tower.id, **remote.approve(older), issuer=None)
+    assert _runs(context)["tower"]["headers"]["Authorization"] \
+        == "Bearer access-2"
+
+
 @pytest.mark.parametrize("change", [
     {"value": "new"}, {"value": "new", "header": "X-New"},
     {"auth": store.OAUTH}, {"auth": store.NO_AUTH},

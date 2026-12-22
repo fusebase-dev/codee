@@ -111,6 +111,7 @@ def init(context: CodeeMainContext) -> None:
                 auth TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 secret TEXT NOT NULL,
+                sign_ins INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             )""")
 
@@ -190,6 +191,16 @@ def replace_secret(context: CodeeMainContext, server: CustomMcpServer,
             "UPDATE custom_mcp_server SET secret = ? WHERE id = ? AND secret = ?",
             (sealed, server.id, server.sealed)).rowcount
     return replace(server, sealed=sealed, secret=secret) if stored else None
+
+
+def next_sign_in(context: CodeeMainContext, server_id: int) -> int | None:
+    """The number of a new sign-in: 1, 2, 3 for each server. A clock can give
+    two sign-ins the same time, or go back. None if the server was deleted."""
+    with closing(get_db_connection(context)) as conn, conn:
+        row = conn.execute(
+            "UPDATE custom_mcp_server SET sign_ins = sign_ins + 1 WHERE id = ?"
+            " RETURNING sign_ins", (server_id,)).fetchone()
+    return row[0] if row else None
 
 
 def set_enabled(context: CodeeMainContext, server_id: int, enabled: bool) -> None:
