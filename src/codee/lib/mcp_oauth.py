@@ -244,15 +244,17 @@ def _tokens(client: dict, form: dict) -> dict:
             f"{_reason(response, answer)}")
     refresh_token = answer.get("refresh_token") or form.get("refresh_token", "")
     try:
-        lifetime = int(answer.get("expires_in") or 0)
+        lifetime = int(answer.get("expires_in"))
     except (TypeError, ValueError):
-        lifetime = 0
-    if not lifetime and refresh_token:
-        lifetime = DEFAULT_LIFETIME
+        # Not the same as 0, which says that the token is over now.
+        lifetime = DEFAULT_LIFETIME if refresh_token else None
+    if lifetime is not None and lifetime <= 0 and not refresh_token:
+        raise McpAuthError(f"{host_of(client['token_url'])} gave a token that "
+                           "is already over.")
     return {"access_token": answer["access_token"],
-            "refresh_token": refresh_token, "lifetime": lifetime,
+            "refresh_token": refresh_token, "lifetime": lifetime or 0,
             # 0: the server gave no end, and Codee cannot renew it.
-            "expires_at": time.time() + lifetime if lifetime else 0}
+            "expires_at": 0 if lifetime is None else time.time() + lifetime}
 
 
 def _json(response: requests.Response) -> dict:

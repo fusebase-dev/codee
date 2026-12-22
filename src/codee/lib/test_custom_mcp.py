@@ -51,15 +51,19 @@ class Remote:
         # The status of the next answers of /token, 0 for a normal one.
         self.token_status = 0
         self.issued = 0
+        # What the next answers of /token have more, or None to leave one out.
+        self.token_answer: dict = {}
 
     def tokens(self) -> JSONResponse:
         self.issued += 1
         access = f"access-{self.issued}"
         self.valid.add(f"Bearer {access}")
         self.refresh_token = f"refresh-{self.issued}"
-        return JSONResponse({
-            "access_token": access, "token_type": "Bearer",
-            "refresh_token": self.refresh_token, "expires_in": 3600})
+        answer = {"access_token": access, "token_type": "Bearer",
+                  "refresh_token": self.refresh_token, "expires_in": 3600,
+                  **self.token_answer}
+        return JSONResponse({key: value for key, value in answer.items()
+                             if value is not None})
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
@@ -330,6 +334,53 @@ def test_a_token_that_codee_cannot_renew_needs_a_sign_in_at_its_end(
     assert not store.get(context, tower.id).needs_sign_in
     _age(context, tower.id, -1)
     assert store.get(context, tower.id).needs_sign_in
+
+
+@pytest.mark.parametrize("lifetime", [0, "0", -5])
+def test_a_token_that_is_over_at_once_and_has_no_renewal_is_refused(
+        context, remote, tower, lifetime):
+    remote.token_answer = {"expires_in": lifetime, "refresh_token": None}
+    new = _save(context, remote.url, name="new")
+    for server in (new, tower):
+        with pytest.raises(McpAuthError, match="already over"):
+            _sign_in(context, remote, server.id)
+    assert store.get(context, new.id).needs_sign_in
+    # The sign-in from before still works.
+    assert _runs(context)["tower"]["headers"]["Authorization"] \
+        == "Bearer access-1"
+
+
+def test_a_token_that_is_over_at_once_is_renewed_before_a_run(context, remote):
+    remote.token_answer = {"expires_in": 0}
+    server = _save(context, remote.url)
+    _sign_in(context, remote, server.id)
+    # The renewed token is over too: no agent gets it, and the page says so.
+    # Its new refresh token stays, so the next run can try again.
+    for refreshes in (1, 2):
+        assert _runs(context) == {}
+        assert remote.refreshes == refreshes
+        assert store.get(context, server.id).needs_sign_in
+    with pytest.raises(McpAuthError, match="already over"):
+        custom_mcp.test_server(context, server.id)
+    remote.token_answer = {}
+    assert "tower" in _runs(context)
+    assert not store.get(context, server.id).needs_sign_in
+
+
+@pytest.mark.parametrize("refresh_token, days, refreshes", [
+    (None, 10_000, 0), ("refresh-1", 0.03, 1)])
+def test_a_token_with_no_lifetime(
+        context, remote, refresh_token, days, refreshes):
+    """It has no end if Codee cannot renew it, and an hour if Codee can."""
+    remote.token_answer = {"expires_in": None, "refresh_token": refresh_token}
+    server = _save(context, remote.url)
+    _sign_in(context, remote, server.id)
+    assert "tower" in _runs(context) and remote.refreshes == 0
+    later = time.time() + days * 24 * 60 * 60
+    with patch.object(time, "time", lambda: later):
+        assert "tower" in _runs(context)
+        assert not store.get(context, server.id).needs_sign_in
+    assert remote.refreshes == refreshes
 
 
 def test_a_lost_key_file_asks_for_the_secrets_again(context, remote, tower):

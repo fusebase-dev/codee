@@ -179,10 +179,14 @@ def _renew(context: CodeeMainContext, server: CustomMcpServer,
         log.warning("Cannot renew the token of MCP server %s: %s",
                     server.name, exc)
         return failed
+    is_over = replace(server, secret=tokens).token_is_over
     renewed = store.replace_secret(
-        context, server, {**secret, **tokens, "renewal_failed": False})
+        context, server, {**secret, **tokens, "renewal_failed": is_over})
     if renewed is None:
         raise McpAuthError(CHANGED)
+    if is_over:
+        raise McpAuthError("The sign-in server gave a token that is already "
+                           "over.")
     return renewed
 
 
