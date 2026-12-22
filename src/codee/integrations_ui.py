@@ -27,6 +27,15 @@ VALUE_FIELD = "header_value"
 BORDER = "1px solid var(--codee-border)"
 MUTED = "var(--codee-muted)"
 FONT = "Inter, sans-serif"
+# The font file of the FuseBase design system. Codee serves it itself, because a
+# browser can block Google Fonts.
+FONT_FILE = rx.asset("InterVariable.woff2", shared=True)
+FONT_FACE = f"""@font-face {{
+  font-family: Inter;
+  src: url("{FONT_FILE}") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}}"""
 
 # The controls of the FuseBase design system (component-contracts.md) on the
 # Radix ones. A dialog and a menu are outside the page's element, so each of
@@ -597,6 +606,7 @@ def _delete_dialog() -> rx.Component:
 
 def integrations_view() -> rx.Component:
     return rx.vstack(
+        rx.el.style(FONT_FACE),
         # The sign-in ends in another tab: show its result on the way back.
         rx.window_event_listener(on_focus=IntegrationsState.load),
         _servers(), _how_it_works(), _form_dialog(), _delete_dialog(),

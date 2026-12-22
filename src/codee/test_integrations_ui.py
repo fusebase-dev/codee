@@ -22,6 +22,11 @@ def test_the_page_builds():
     assert admin.integrations_page().render()
 
 
+def test_codee_serves_the_font_itself():
+    assert "/InterVariable.woff2" in str(admin.integrations_page())
+    assert not any("Inter" in sheet for sheet in admin.app.stylesheets)
+
+
 def test_rows_have_the_status_and_nothing_secret(context):
     store.add(context, "new", "https://a.example/mcp", store.OAUTH, {})
     store.add(context, "ready", "https://b.example/mcp", store.OAUTH,

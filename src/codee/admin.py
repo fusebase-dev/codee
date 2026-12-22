@@ -6171,7 +6171,7 @@ app = rx.App(
         },
     },
     stylesheets=[
-        "https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap"
+        "https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
     ],
     head_components=[
         rx.el.link(rel="icon", type="image/svg+xml", href=FAVICON),
