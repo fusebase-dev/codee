@@ -61,6 +61,46 @@ class AzureDevOpsCallbackTest(unittest.TestCase):
         self.assertIn("azure=error", self._location(response))
 
 
+class McpSignInTest(unittest.TestCase):
+    """The two routes of a sign-in to a remote MCP server."""
+
+    def setUp(self) -> None:
+        self.client = TestClient(admin_api.api_app, follow_redirects=False)
+
+    def test_start_sends_the_browser_to_the_sign_in(self) -> None:
+        with patch.object(admin_api.custom_mcp, "start_sign_in",
+                          return_value="https://a.example/authorize") as start:
+            response = self.client.get("/api/oauth/mcp/7/start")
+        self.assertEqual(start.call_args.args[1], 7)
+        self.assertEqual(response.headers["location"],
+                         "https://a.example/authorize")
+
+    def test_a_problem_goes_to_the_page(self) -> None:
+        with patch.object(admin_api.custom_mcp, "start_sign_in",
+                          side_effect=admin_api.McpAuthError("No OAuth")):
+            response = self.client.get("/api/oauth/mcp/7/start")
+        self.assertEqual(response.headers["location"],
+                         "/settings/integrations?sign_in=error&message=No+OAuth")
+
+    def test_the_callback_hands_over_the_code_and_the_issuer(self) -> None:
+        with patch.object(admin_api.custom_mcp, "complete_sign_in",
+                          return_value="tower") as complete:
+            response = self.client.get(
+                "/api/oauth/mcp/7/callback?code=c&state=s&iss=https://a.example")
+        self.assertEqual(complete.call_args.args[1:],
+                         (7, "c", "s", "https://a.example"))
+        self.assertIn("sign_in=ok", response.headers["location"])
+
+    def test_a_refusal_of_the_person_completes_nothing(self) -> None:
+        with patch.object(admin_api.custom_mcp, "complete_sign_in") as complete:
+            response = self.client.get(
+                "/api/oauth/mcp/7/callback?error=access_denied&state=s"
+                "&error_description=the-secret")
+        complete.assert_not_called()
+        self.assertIn("access_denied", response.headers["location"])
+        self.assertNotIn("the-secret", response.headers["location"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

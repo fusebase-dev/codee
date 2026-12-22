@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from codee.lib.custom_mcp import mcp_config_json, run_servers_env
 from codee_agent_abstract import acp
 from codee_agent_abstract.provider import (
     AbstractCodingAgent, AgentModel, AgentResponse, ContextUsage, PeepEntry,
@@ -220,6 +221,10 @@ class GitHubCopilotAgent(AbstractCodingAgent):
         # Also passed when unset, for the same reason as the tier: the CLI
         # otherwise runs on the context tier its own config has stored.
         cmd += ["--context", context_tier or DEFAULT_CONTEXT]
+        servers, server_env = run_servers_env(self._cwd)
+        if servers:
+            cmd += ["--additional-mcp-config",
+                    json.dumps(mcp_config_json(servers))]
         debug_enabled = os.environ.get(
             COPILOT_DEBUG_ENV_VAR, "").strip().lower() == "true"
         if debug_enabled:
@@ -237,6 +242,7 @@ class GitHubCopilotAgent(AbstractCodingAgent):
                 errors="replace",
                 timeout=self.TIMEOUT_SECONDS,
                 cwd=self._cwd,
+                env={**os.environ, **server_env},
             )
         except subprocess.TimeoutExpired:
             raise RuntimeError("Copilot CLI timed out after 2 hours")

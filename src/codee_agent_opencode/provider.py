@@ -16,6 +16,7 @@ from codee_agent_abstract.transcript import clip, token_count, tool_summary
 from codee_main_context.context import Settings
 from codee_main_context.logging import get_logger
 
+from codee.lib.custom_mcp import run_servers
 from codee.lib.mcp_config import read_mcp_servers
 
 
@@ -424,7 +425,8 @@ def _environment(root: Path) -> dict[str, str]:
     if not isinstance(config, dict):
         raise RuntimeError("OPENCODE_CONFIG_CONTENT must hold a JSON object")
 
-    servers = read_mcp_servers(root)
+    integrations = run_servers(root)
+    servers = {**read_mcp_servers(root), **integrations}
     if servers:
         mcp = config.get("mcp") or {}
         if not isinstance(mcp, dict):
@@ -435,6 +437,10 @@ def _environment(root: Path) -> dict[str, str]:
                 entry = {"type": "remote", "url": server["url"], "enabled": True}
                 if server.get("headers"):
                     entry["headers"] = dict(server["headers"])
+                if name in integrations:
+                    # Codee does the sign-in. Without this, OpenCode starts
+                    # its own one when the server refuses the token.
+                    entry["oauth"] = False
             else:
                 entry = {
                     "type": "local",

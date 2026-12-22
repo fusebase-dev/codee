@@ -24,6 +24,7 @@ from codee_main_context.logging import get_logger
 # `.mcp.json` itself: the servers have to be lifted out of that file and handed
 # to the CLI per run. What shape the file has is mcp_config's business, and
 # duplicating it here would be the worse trade.
+from codee.lib.custom_mcp import run_servers_env
 from codee.lib.mcp_config import read_mcp_servers
 
 
@@ -288,7 +289,8 @@ class CodexAgent(AbstractCodingAgent):
                 # Leave compaction to Codex for other window sizes.
                 if windows[1] == 872_000:
                     cmd += ["-c", "model_auto_compact_token_limit=800000"]
-        cmd += _mcp_overrides(self._cwd)
+        servers, server_env = run_servers_env(self._cwd)
+        cmd += _mcp_overrides(self._cwd) + _custom_mcp_overrides(servers)
         # The prompt goes last, behind `--`, so a skill whose slug collides with
         # a subcommand (`codex exec review`) still reaches the model.
         cmd += ["--"]
@@ -311,6 +313,7 @@ class CodexAgent(AbstractCodingAgent):
                 bufsize=1,
                 cwd=self._cwd,
                 stdin=prompt if prompt is not None else subprocess.DEVNULL,
+                env={**os.environ, **server_env},
             )
         out: list[str] = []
         err: list[str] = []
@@ -452,6 +455,18 @@ def _mcp_overrides(root: Path) -> list[str]:
             entry = {"command": server["command"], "args": list(server["args"])}
             if server["env"]:
                 entry["env"] = dict(server["env"])
+        overrides += ["-c", f"mcp_servers.{name}={_toml(entry)}"]
+    return overrides
+
+
+def _custom_mcp_overrides(servers: dict[str, dict]) -> list[str]:
+    """The servers of the Integrations page. Each header names an environment
+    variable and not its value, because these arguments go to the debug log."""
+    overrides = []
+    for name, server in servers.items():
+        entry = {"url": server["url"]}
+        if server["headers"]:
+            entry["env_http_headers"] = server["headers"]
         overrides += ["-c", f"mcp_servers.{name}={_toml(entry)}"]
     return overrides
 

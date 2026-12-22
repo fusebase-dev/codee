@@ -16,6 +16,8 @@ from codee.admin_service import (
     AGENTS_FILE, TASKS_CHECKS, WORKFLOW_HIGHLIGHT_GROUPS, AdminService,
     SKILL_TYPES, WorkflowGeneration, context_tier_label, normalize_work_items)
 from codee.chat_ui import CHAT_ROUTE, ChatState, chat_view, dashboard_chat
+from codee.integrations_ui import (
+    INTEGRATIONS_ROUTE, IntegrationsState, integrations_view)
 from codee.lib.web_access import is_own_origin
 from codee.model_select import ModelOption, model_select
 from codee.task_history_ui import (
@@ -2881,11 +2883,14 @@ FAVICON = (
 )
 
 
-def nav_link(label: str, icon: str, href: str,
-             alert: rx.Component | None = None) -> rx.Component:
-    is_active = AdminState.active_route == href
+def nav_link(label: str, icon: str | None, href: str,
+             alert: rx.Component | None = None,
+             is_group: bool = False) -> rx.Component:
+    # A group opens its first page, and that page has the mark.
+    is_active = (rx.Var.create(False) if is_group
+                 else AdminState.active_route == href)
     return rx.link(
-        rx.hstack(rx.icon(icon, size=17), rx.text(
+        rx.hstack(*([rx.icon(icon, size=17)] if icon else []), rx.text(
             label), *([rx.spacer(), alert] if alert is not None else []),
             spacing="3", align="center", width="100%"),
         href=href,
@@ -2900,6 +2905,20 @@ def nav_link(label: str, icon: str, href: str,
         text_decoration="none",
         width=rx.breakpoints(initial="auto", lg="100%"),
     )
+
+
+def settings_links() -> rx.Component:
+    return rx.fragment(
+        nav_link("Settings", "settings", "/settings", is_group=True),
+        rx.flex(
+            nav_link("General", None, "/settings"),
+            nav_link("Integrations", None, INTEGRATIONS_ROUTE),
+            role="group", aria_label="Settings",
+            direction=rx.breakpoints(initial="row", lg="column"),
+            gap="0.2rem",
+            margin_left=rx.breakpoints(initial="0", lg="1.25rem"),
+            padding_left=rx.breakpoints(initial="0", lg="0.5rem"),
+            border_left=rx.breakpoints(initial="none", lg=BORDER)))
 
 
 def user_block() -> rx.Component:
@@ -3032,7 +3051,7 @@ def shell(content: rx.Component, full_height: bool = False) -> rx.Component:
                         nav_link("Memory", "notebook-text", "/memory"),
                         nav_link("Repositories", "folder-git-2",
                                  "/repositories"),
-                        nav_link("Settings", "settings", "/settings"),
+                        settings_links(),
                         direction=rx.breakpoints(initial="row", lg="column"),
                         wrap="wrap",
                         gap="0.2rem",
@@ -5887,6 +5906,17 @@ def settings_page() -> rx.Component:
         spacing="5", align="start", width="100%"))
 
 
+def integrations_page() -> rx.Component:
+    return shell(rx.vstack(
+        page_header(
+            "Integrations",
+            "MCP servers that Codee gives to its coding agents. Codee signs in "
+            "once and keeps the tokens fresh, so every agent can use the "
+            "server."),
+        integrations_view(),
+        spacing="5", align="start", width="100%"))
+
+
 # The hover tooltip every status node shares: one `::after` whose text is a
 # custom property the node carries, because the graph is drawn by React Flow
 # from plain dicts and a node cannot bring a component of its own.
@@ -6190,4 +6220,8 @@ app.add_page(sessions_page, route="/sessions",
 app.add_page(settings_page, route="/settings",
              title="Settings | Codee",
              on_load=[AdminState.load_settings_page,
+                      AdminState.load_skill_conflicts])
+app.add_page(integrations_page, route=INTEGRATIONS_ROUTE,
+             title="Integrations | Codee",
+             on_load=[IntegrationsState.open_page,
                       AdminState.load_skill_conflicts])
