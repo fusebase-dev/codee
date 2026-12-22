@@ -305,7 +305,8 @@ def _run_agent(user_message: str, session_id: str, model: str = "",
                context_tier: str = "", *, resume: bool = False,
                task_key: str = "",
                on_job: Callable[[int | None], None] | None = None,
-               on_session: Callable[[str], None] | None = None) -> str:
+               on_session: Callable[[str], None] | None = None,
+               system_note: str = "") -> str:
     """Run the skill's coding agent and return its response text.
 
     ``resume`` continues ``session_id`` instead of starting it. ``on_job`` is
@@ -324,6 +325,7 @@ def _run_agent(user_message: str, session_id: str, model: str = "",
     from the prompt — an issue run is always shown as ``/<slug> <task id>``,
     whatever wording the agent needed. Empty means the prompt is the label.
     ``task_key`` is the task of an issue run, empty for all other runs.
+    ``system_note`` is only for an agent with ``TAKES_SYSTEM_NOTE``.
     """
     agent = _agent_for_skill(agent_code)
     job_id = runs_db.start_job(session_id, label or user_message,
@@ -355,8 +357,9 @@ def _run_agent(user_message: str, session_id: str, model: str = "",
         if on_job:
             on_job(job_id)
         run = agent.continue_conversation if resume else agent.run
+        note = {"system_note": system_note} if system_note else {}
         return run(user_message, session_id, model, opened, effort,
-                   context_tier)
+                   context_tier, **note)
     except Exception:
         # The agent exits however SIGTERM makes it exit, usually as a failure.
         # Asked for from the dashboard, that is a kill and not worth a retry.

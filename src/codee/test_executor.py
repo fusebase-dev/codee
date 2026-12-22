@@ -314,6 +314,17 @@ class RunAgentSelectionTest(unittest.TestCase):
         self.assertEqual(agent.run.call_args.args[:3],
                          ("/nightly", "sid-1", "gpt-6-astra"))
         self.assertEqual(agent.run.call_args.args[4:], ("xhigh", "long_context"))
+        # Only the agents that take a note have this parameter.
+        self.assertEqual(agent.run.call_args.kwargs, {})
+
+    def test_a_note_reaches_the_agent(self) -> None:
+        agent = Mock()
+
+        with patch.object(executor, "_agent_for_skill", return_value=agent):
+            executor._run_agent("/nightly", "sid-2", system_note="From Ann")
+
+        self.assertEqual(agent.run.call_args.kwargs,
+                         {"system_note": "From Ann"})
 
     def test_an_issue_skills_effort_reaches_its_worker(self) -> None:
         with patch.object(executor, "_max_parallel_agents", return_value=1), \

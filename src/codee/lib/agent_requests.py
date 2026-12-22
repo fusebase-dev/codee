@@ -385,6 +385,7 @@ class RequestWorker:
     def _run(self, request: AgentRequest) -> None:
         # What the agent gets. A chat adds to the text of the user.
         prompt = request.message
+        system_note = ""
         session_id = request.session_id
 
         def on_job(job_id: int | None) -> None:
@@ -409,7 +410,8 @@ class RequestWorker:
             if request.source == CHAT:
                 # Here, because chats imports this module.
                 from codee.lib import chats
-                request, prompt = chats.prepare(self.context, request)
+                request, prompt, system_note = chats.prepare(
+                    self.context, request)
                 session_id = request.session_id
                 self._update(request.id, session_id=session_id,
                              resume=request.resume)
@@ -420,7 +422,7 @@ class RequestWorker:
             response = self.run_agent(
                 message, request.session_id, request.model, request.provider,
                 label=request.message, resume=request.resume, on_job=on_job,
-                on_session=on_session)
+                on_session=on_session, system_note=system_note)
         except runs_db.JobKilled as exc:
             record("killed", error=str(exc))
             self._finish(request.id, FAILED, error=str(exc))

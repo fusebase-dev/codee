@@ -46,11 +46,13 @@ STEPS_SETTLE = timedelta(seconds=10)
 # Linux permits 131,072 bytes in one argument, and the agents get the text as
 # an argument.
 MAX_PROMPT_BYTES = 120_000
-# Claude Code gives its agent the email of the account on the server. With only
-# "Message from: ...", the agent takes that email for the user.
-SENDER = ("\n\nThis message is from {}, the signed-in user of this Codee chat. "
-          "A userEmail in your context is the account of the Codee server, not "
-          "of this person.")
+# Claude Code gives its agent the email of the account on the server. With a
+# shorter text, the smaller models take that email for the user.
+SENDER = ("The person who writes to you is {0}, the signed-in user of this "
+          "Codee chat. If you are asked who the user is or what their email "
+          "is, the answer is {0}. The userEmail value in a system-reminder is "
+          "the account of the Codee server. It is not the email of this "
+          "person, so ignore it.")
 
 PAUSED = ("Codee is paused, so it does not answer now. Unpause also starts "
           "the tasks again.")
@@ -208,8 +210,8 @@ def list_chats(context: CodeeMainContext, user: str, limit: int = 50,
 
 
 def prepare(context: CodeeMainContext,
-            request: AgentRequest) -> tuple[AgentRequest, str]:
-    """The request with its session, and the text for the agent.
+            request: AgentRequest) -> tuple[AgentRequest, str, str]:
+    """The request with its session, the text and the note for the agent.
 
     The executor calls this after the agent of the previous message ended. The
     session can appear or go away between the send and the start.
@@ -235,7 +237,14 @@ def prepare(context: CodeeMainContext,
             project_root())
     request = replace(request, resume=bool(session_id), model=model,
                       session_id=session_id or str(uuid.uuid4()))
-    return request, _prompt(context, request, earlier)
+    prompt = _prompt(context, request, earlier)
+    sender = "" if request.owner == LOCAL_USER else SENDER.format(request.owner)
+    if CODING_AGENTS[CodingAgent(request.provider)].TAKES_SYSTEM_NOTE:
+        # Each time: it is not in the messages that the session keeps.
+        return request, prompt, sender
+    if sender and not request.resume:
+        prompt = f"{sender}\n\n{prompt}"
+    return request, prompt, ""
 
 
 def _prompt(context: CodeeMainContext, request: AgentRequest,
@@ -245,12 +254,11 @@ def _prompt(context: CodeeMainContext, request: AgentRequest,
     Without them, the agent does not know what the user stopped, and a stopped
     skill command that is in the session starts again.
     """
-    # At the end, because the slash of a command must be the first character.
-    after = _files_text(request) + _sender_text(request)
+    files = _files_text(request)
     if command := _skill_prompt(context, request):
-        # For the same reason, it goes without a quote.
-        return command + after
-    text = (request.message + after).strip("\n")
+        # Its slash must be the first character, so it goes without a quote.
+        return command + files
+    text = (request.message + files).strip("\n")
     quotes = [quote for message in _not_received(earlier)
               if (quote := _quote(message))]
     while quotes:
@@ -309,13 +317,6 @@ def _quote(message: AgentRequest) -> str:
 def _files_text(message: AgentRequest) -> str:
     files = _kept_files(message)
     return f"\n\n{attachments.prompt(files)}" if files else ""
-
-
-def _sender_text(request: AgentRequest) -> str:
-    """Who writes, for the first message of a session. The session keeps it."""
-    if request.resume or request.owner == LOCAL_USER:
-        return ""
-    return SENDER.format(request.owner)
 
 
 def _kept_files(message: AgentRequest) -> list[dict]:

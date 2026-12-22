@@ -104,6 +104,7 @@ class ClaudeCodeAgent(AbstractCodingAgent):
     BEST_MODELS = ("opus", "sonnet", "haiku")
     MODEL_UNAVAILABLE = re.compile(
         r"issue with the selected model \(", re.IGNORECASE)
+    TAKES_SYSTEM_NOTE = True
 
     def __init__(self, settings: Settings, cwd: Path):
         super().__init__(settings, cwd)
@@ -203,12 +204,14 @@ class ClaudeCodeAgent(AbstractCodingAgent):
 
     def run(self, user_message: str, session_id: str, model: str = "",
             on_session_id: Callable[[str], None] | None = None,
-            effort: str = "", context_tier: str = "") -> str:
+            effort: str = "", context_tier: str = "",
+            system_note: str = "") -> str:
         # The session is ours to name and the CLI is told to use it, so the
         # answer is known before the run starts.
         if on_session_id:
             on_session_id(session_id)
-        return self._run(user_message, session_id, model, effort, False)
+        return self._run(user_message, session_id, model, effort, False,
+                         system_note)
 
     def continue_conversation(
         self,
@@ -218,16 +221,18 @@ class ClaudeCodeAgent(AbstractCodingAgent):
         on_session_id: Callable[[str], None] | None = None,
         effort: str = "",
         context_tier: str = "",
+        system_note: str = "",
     ) -> str:
         if on_session_id:
             on_session_id(session_id)
-        return self._run(user_message, session_id, model, effort, True)
+        return self._run(user_message, session_id, model, effort, True,
+                         system_note)
 
     def _run(self, user_message: str, session_id: str, model: str,
-             effort: str, resume: bool) -> str:
+             effort: str, resume: bool, system_note: str) -> str:
         try:
             return self._run_once(user_message, session_id, model, effort,
-                                  resume)
+                                  resume, system_note)
         except ClaudeAuthFailed as error:
             log.warning("Claude Code could not authenticate for session %s: %s",
                         session_id, error)
@@ -250,10 +255,10 @@ class ClaudeCodeAgent(AbstractCodingAgent):
         retry_resume = resume or _transcript(session_id, self._cwd) is not None
         log.info("Retrying session %s after the auth failure.", session_id)
         return self._run_once(user_message, session_id, model, effort,
-                              retry_resume)
+                              retry_resume, system_note)
 
     def _run_once(self, user_message: str, session_id: str, model: str,
-                  effort: str, resume: bool) -> str:
+                  effort: str, resume: bool, system_note: str) -> str:
         cmd = [
             self.CLI_COMMAND,
             "-p", user_message,
@@ -270,6 +275,9 @@ class ClaudeCodeAgent(AbstractCodingAgent):
         # The same holds for the skill's `effort:` frontmatter.
         if effort:
             cmd += ["--effort", effort]
+        # Not in the message: all text after a slash command is its argument.
+        if system_note:
+            cmd += ["--append-system-prompt", system_note]
 
         log.info("Running claude with message: %s", user_message)
         log.debug("cwd=%s cmd=%s", self._cwd, " ".join(cmd))

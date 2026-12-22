@@ -283,7 +283,8 @@ class WorkerCase(Case):
             time.sleep(0.02)
 
     def run_agent(self, message, session_id, model="", agent="", *, label="",
-                  resume=False, on_job=None, on_session=None):
+                  resume=False, on_job=None, on_session=None,
+                  system_note=""):
         on_job(None)
         on_session(self.opened or session_id)
         self.calls.append((message, session_id, model, agent, resume))
