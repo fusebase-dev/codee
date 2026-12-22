@@ -67,6 +67,8 @@ class PathStep(BaseModel):
     runs: str
     # "1 failed run"
     failed: str
+    # The price of the runs that started here, "$1.20"; empty if none.
+    cost: str
     # What is before and after the time in the details: "Moved here by Anna on"
     # and ". Stayed 2 h."
     before: str
@@ -106,6 +108,8 @@ class PathColumn(BaseModel):
     # "3 times", empty for one visit.
     visits: str
     time: str
+    # The price of the runs in this status, empty if none.
+    cost: str
 
 
 class PathSubtask(BaseModel):
@@ -143,6 +147,8 @@ class DetailRun(BaseModel):
     status: str
     at: str
     duration: str
+    # "$0.85", empty while it works or if the price is not known.
+    cost: str
     error: str
     session_url: str
 
@@ -196,6 +202,9 @@ class TaskNumbers(BaseModel):
     runs: str = ""
     work: str = ""
     failed: str = ""
+    cost: str = ""
+    # "3 runs without a price"
+    unpriced: str = ""
 
 
 class TaskHistoryState(rx.State):
@@ -382,7 +391,8 @@ def _path_view(saved: SavedPath, path: TaskPath,
         "numbers": _numbers(path),
         "columns": [PathColumn(
             status=column.status, time=_duration(column.seconds),
-            visits=f"{column.visits} times" if column.visits > 1 else "")
+            visits=f"{column.visits} times" if column.visits > 1 else "",
+            cost=_price(column.cost_usd))
             for column in path.columns],
         "rows": rows,
         "returns": returns,
@@ -414,7 +424,10 @@ def _numbers(path: TaskPath) -> TaskNumbers:
         waited=(_duration(path.waited_seconds)
                 if path.waited_seconds >= 60 else ""),
         runs=f"{len(path.runs):,}", work=_duration(path.work_seconds),
-        failed=f"{path.failed_runs:,} failed" if path.failed_runs else "")
+        failed=f"{path.failed_runs:,} failed" if path.failed_runs else "",
+        cost=_price(path.cost_usd) or "$0.00",
+        unpriced=(_count(path.unpriced_runs, "run") + " without a price"
+                  if path.unpriced_runs else ""))
 
 
 def _row(row: Row, path: TaskPath, places: dict[str, int]) -> PathRow:
@@ -439,6 +452,7 @@ def _step(step: Step, column: int, previous_column: int | None) -> PathStep:
               if len(step.runs) > MANY_RUNS else ""),
         failed=(_count(step.failed_runs, "failed run")
                 if step.failed_runs else ""),
+        cost=_price(step.cost_usd),
         before=_moved_here(step), after=_stay(step))
 
 
@@ -544,6 +558,7 @@ def _detail_run(run: TaskRun, rows: dict[int, dict], now: datetime) -> DetailRun
     return DetailRun(
         id=run.id or 0, skill=run.skill_name, status=run.status,
         at=run.started_at, duration=_duration(max(0, seconds)),
+        cost=_price(run.cost_usd),
         error=rows.get(run.id, {}).get("error") or "",
         session_url=viewer.format(session_id=run.session_id))
 
@@ -581,6 +596,11 @@ def _duration(seconds: float) -> str:
     days, hours = divmod(hours, 24)
     parts = [(days, "d"), (hours, "h"), (0 if days else minutes, "min")]
     return " ".join(f"{amount} {unit}" for amount, unit in parts if amount)
+
+
+def _price(usd: float | None) -> str:
+    """"$1.20", empty for no price or for zero."""
+    return f"${usd:,.2f}" if usd else ""
 
 
 def _count(number: int, one: str) -> str:
@@ -682,6 +702,11 @@ def _numbers_row() -> rx.Component:
                 rx.el.span(f"{numbers.work} of work", class_name="th-part"),
                 rx.cond(numbers.failed != "", rx.el.span(
                     numbers.failed, class_name="th-part th-failed"))),
+        _number("Price of tokens", numbers.cost,
+                rx.el.span("API price of the tokens of Codee runs",
+                           class_name="th-part"),
+                rx.cond(numbers.unpriced != "", rx.el.span(
+                    numbers.unpriced, class_name="th-part"))),
         class_name="th-numbers")
 
 
@@ -726,7 +751,9 @@ def _run(run: Var[DetailRun], open_run: Any) -> rx.Component:
             rx.badge(run.status, color_scheme=rx.match(
                 run.status, ("succeeded", "green"), ("running", "blue"),
                 ("killed", "gray"), "red")),
-            rx.el.div(f"{_time(run.at)} · {run.duration}", class_name="th-note"),
+            rx.el.div(f"{_time(run.at)} · {run.duration}",
+                      rx.cond(run.cost != "", f" · {run.cost}", ""),
+                      class_name="th-note"),
             rx.cond(run.error != "", rx.el.div(
                 run.error, class_name="th-run-error")),
             class_name="th-box-main"),
@@ -795,6 +822,7 @@ def _step_box(step: Var[PathStep]) -> rx.Component:
         f"{step.status}, {_time(step.at)}, {step.author}"
         f"{rx.cond(step.runs != '', f', {step.runs}', '')}"
         f"{rx.cond(step.failed != '', f', {step.failed}', '')}"
+        f"{rx.cond(step.cost != '', f', {step.cost}', '')}"
         f"{rx.cond(step.is_current, ', current status', '')}")
     return rx.el.li(
         rx.el.button(
@@ -808,6 +836,8 @@ def _step_box(step: Var[PathStep]) -> rx.Component:
                 _who(step.author, step.by_codee),
                 rx.cond(step.runs != "", rx.el.span(
                     step.runs, class_name="th-many")),
+                rx.cond(step.cost != "", rx.el.span(
+                    step.cost, class_name="th-cost")),
                 rx.cond(step.is_current, rx.el.span(
                     rx.cond(step.is_live, _live_dot()), "Now",
                     class_name="th-now")),
@@ -870,7 +900,8 @@ def _column_name(column: Var[PathColumn]) -> rx.Component:
     return rx.el.div(
         rx.el.b(column.status),
         rx.el.span(rx.cond(column.visits != "", rx.el.span(column.visits)),
-                   rx.el.span(column.time)),
+                   rx.el.span(column.time),
+                   rx.cond(column.cost != "", rx.el.span(column.cost))),
         key=column.status, class_name="th-column")
 
 

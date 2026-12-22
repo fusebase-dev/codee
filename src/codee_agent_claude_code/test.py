@@ -903,6 +903,75 @@ class ClaudeCodeContextUsageTest(unittest.TestCase):
                     ClaudeCodeAgent.context_usage(SESSION, self.CWD))
 
 
+class ClaudeCodeRunCostTest(unittest.TestCase):
+    CWD = Path("/srv/codee/my_repo")
+
+    def _call(self, message_id: str, at: str, model: str = "claude-opus-5-5",
+              **usage: object) -> dict:
+        return {"type": "assistant", "timestamp": at,
+                "message": {"id": message_id, "model": model,
+                            "role": "assistant", "content": [],
+                            "usage": usage}}
+
+    def _cost_of(self, lines: list[dict], subagent: list[dict] = (),
+                 since: str = "2026-12-22T10:00:00+00:00") -> float | None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config = Path(temporary_directory)
+            directory = config / "projects" / "-srv-codee-my-repo"
+            (directory / SESSION / "subagents").mkdir(parents=True)
+            for path, records in (
+                    (directory / f"{SESSION}.jsonl", lines),
+                    (directory / SESSION / "subagents" / "agent-a.jsonl",
+                     subagent)):
+                path.write_text("".join(json.dumps(line) + "\n"
+                                        for line in records), encoding="utf-8")
+            with patch.dict(os.environ,
+                            {credentials.CONFIG_DIR_ENV: str(config)}):
+                return ClaudeCodeAgent.run_cost(SESSION, self.CWD, since)
+
+    def test_counts_each_call_once_from_the_start_of_the_run(self) -> None:
+        call = self._call(
+            "msg_1", "2026-12-22T10:00:01.000Z", input_tokens=1_000_000,
+            output_tokens=100_000, cache_read_input_tokens=1_000_000,
+            cache_creation={"ephemeral_5m_input_tokens": 1_000_000,
+                            "ephemeral_1h_input_tokens": 1_000_000})
+        cost = self._cost_of([
+            # A call of an earlier run in the same session.
+            self._call("msg_0", "2026-12-22T09:59:59.000Z",
+                       input_tokens=9_000_000),
+            # The CLI writes the same call once for each part of the answer.
+            call, call,
+            self._call("msg_2", "2026-12-22T10:00:02.000Z",
+                       model="<synthetic>", input_tokens=9_000_000)],
+            subagent=[self._call(
+                "msg_3", "2026-12-22T10:00:03.000Z", model="claude-haiku-5-5",
+                output_tokens=1_000_000, speed="fast")])
+
+        # input 4 + output 2 + read 0.2 + 5 min write 5 + 1 h write 8,
+        # and the fast Haiku subagent 2 * 0.5.
+        self.assertAlmostEqual(cost, 19.2 + 1.0)
+
+    def test_a_dated_model_id_finds_its_family(self) -> None:
+        cost = self._cost_of([self._call(
+            "msg_1", "2026-12-22T10:00:01Z", model="claude-haiku-4-5-20251001",
+            input_tokens=1_000_000, cache_creation_input_tokens=1_000_000)])
+
+        self.assertAlmostEqual(cost, 1.0 + 1.25)
+
+    def test_a_model_with_no_price_gives_no_cost(self) -> None:
+        self.assertIsNone(self._cost_of([
+            self._call("msg_1", "2026-12-22T10:00:01Z", input_tokens=5),
+            self._call("msg_2", "2026-12-22T10:00:02Z", model="claude-3-opus",
+                       input_tokens=5)]))
+
+    def test_a_session_with_no_transcript_gives_no_cost(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch.dict(os.environ,
+                            {credentials.CONFIG_DIR_ENV: temporary_directory}):
+                self.assertIsNone(ClaudeCodeAgent.run_cost(
+                    SESSION, self.CWD, "2026-12-22T10:00:00+00:00"))
+
+
 class ClaudeCodeDefaultModelTest(unittest.TestCase):
     def test_the_settings_nearest_to_the_project_win(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

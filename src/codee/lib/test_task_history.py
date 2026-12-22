@@ -278,8 +278,8 @@ def test_the_runs_are_read_only_from_the_indexes(ctx):
         other = " ".join(row[3] for row in conn.execute(
             "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM runs"
             " WHERE trigger_type <> 'issue' AND started_at < ?", ("x",)))
-    assert "runs USING COVERING INDEX idx_runs_task_path" in plans[0]
-    assert "SCAN runs USING COVERING INDEX idx_runs_task_path" in plans[2]
+    assert "runs USING COVERING INDEX idx_runs_task_path_cost" in plans[0]
+    assert "SCAN runs USING COVERING INDEX idx_runs_task_path_cost" in plans[2]
     assert "runs USING INDEX idx_runs_not_task" in other
 
 
@@ -289,6 +289,16 @@ def test_a_database_of_the_version_before_gets_the_tables(ctx):
     assert [run.id for run in task_history.task_runs(ctx, "DEMO-1")] == [1]
     _run(ctx, minute=3)  # runs_db knows nothing of the new index
     assert [run.id for run in task_history.task_runs(ctx, "DEMO-1")] == [1, 2]
+
+
+def test_the_price_of_a_run_is_read_back(ctx):
+    runs_db.record_run("developer", "issue", "s", "succeeded",
+                       started_at=_at(1), message="/developer DEMO-1",
+                       cost_usd=1.25, main_context=ctx)
+    _run(ctx, minute=3)
+
+    assert [run.cost_usd for run in task_history.task_runs(ctx, "DEMO-1")] == [
+        1.25, None]
 
 
 # ------------------------------------------------- deletion of old history

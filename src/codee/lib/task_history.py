@@ -26,13 +26,13 @@ from codee.lib import runs_db
 _RUN_TASK = "substr(message, instr(message, ' ') + 1)"
 
 _FINISHED_RUNS = (
-    "SELECT id, skill_name, session_id, status, started_at, ended_at"
+    "SELECT id, skill_name, session_id, status, started_at, ended_at, cost_usd"
     f" FROM runs WHERE trigger_type = 'issue' AND {_RUN_TASK} = :key")
 # ``active_jobs`` has no trigger type and no skill name. Only the run of a task
 # sets ``task_key``; the message of a task run is "/<skill> <key>".
 _RUNS_IN_PROGRESS = (
     "SELECT NULL, substr(message, 2, instr(message, ' ') - 2), session_id,"
-    " 'running', started_at, NULL"
+    " 'running', started_at, NULL, NULL"
     " FROM active_jobs WHERE task_key = :key")
 
 _TASK_COLUMNS = "key, parent_key, parent_title, title, type, status, updated"
@@ -52,6 +52,8 @@ class TaskRun:
     # Markdown, cut after some hundred characters. Only a run that was active
     # at a move of the task has it: only such an answer can be a reason.
     answer: str = ""
+    # The API price of its tokens. ``None``: not known, or the run works.
+    cost_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -123,10 +125,14 @@ def init(context: CodeeMainContext) -> None:
         # The queries of the path and of the deletion read only these two
         # indexes, never a row of ``runs``: in a row, ``ended_at`` comes after
         # the long answer, and a cold read of thousands of rows takes seconds.
+        # The index before the cost of a run: a query that needs the cost
+        # cannot use it.
+        conn.execute("DROP INDEX IF EXISTS idx_runs_task_path")
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_runs_task_path"
+            "CREATE INDEX IF NOT EXISTS idx_runs_task_path_cost"
             f" ON runs({_RUN_TASK}, started_at, ended_at, skill_name,"
-            " session_id, status, message) WHERE trigger_type = 'issue'")
+            " session_id, status, message, cost_usd)"
+            " WHERE trigger_type = 'issue'")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_runs_not_task"
             " ON runs(started_at) WHERE trigger_type <> 'issue'")
@@ -411,7 +417,7 @@ def _runs(conn: sqlite3.Connection, key: str) -> list[TaskRun]:
     rows = conn.execute(
         f"{_FINISHED_RUNS} UNION ALL {_RUNS_IN_PROGRESS} ORDER BY started_at",
         {"key": key})
-    return [TaskRun(*row) for row in rows]
+    return [TaskRun(*row[:6], cost_usd=row[6]) for row in rows]
 
 
 def _with_answers(conn: sqlite3.Connection, runs: list[TaskRun],

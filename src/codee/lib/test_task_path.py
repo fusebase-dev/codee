@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -391,3 +392,20 @@ def test_thousands_of_runs_in_one_step():
     assert [len(step.runs) for step in path.steps] == [0, 12_000, 0]
     assert path.steps[1].failed_runs == 120
     assert path.work_seconds == 12_000 * 30
+
+
+def test_the_price_of_a_run_counts_once_in_the_step_where_it_started():
+    def priced(start, end, cost):
+        return replace(_run(start, end), cost_usd=cost)
+
+    path = _path(
+        _moves((0, WORK, ANNA), (60, REVIEW, CODEE), (90, WORK, CODEE)),
+        # The first run goes on into CR needed, the third has no price.
+        runs=[priced(1, 70, 2.5), priced(80, 85, 0.25), _run(91, 95), _run(96)],
+        now=120)
+
+    assert [step.cost_usd for step in path.steps] == [2.5, 0.25, 0]
+    assert {column.status: column.cost_usd for column in path.columns} == {
+        WORK: 2.5, REVIEW: 0.25}
+    # The run in progress has no price yet, and that is no gap.
+    assert (path.cost_usd, path.unpriced_runs) == (2.75, 1)

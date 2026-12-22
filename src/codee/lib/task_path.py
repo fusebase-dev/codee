@@ -90,6 +90,9 @@ class Step:
     subtasks: list[SubtaskChange] = field(default_factory=list)
     # Only for a return and for Blocked: why the task came here.
     reason: Reason | None = None
+    # The price of the runs that started in this step. A run that goes on
+    # into the next steps counts only here.
+    cost_usd: float = 0.0
 
     @property
     def failed_runs(self) -> int:
@@ -109,6 +112,7 @@ class Column:
     status: str
     visits: int
     seconds: float
+    cost_usd: float
 
 
 @dataclass(frozen=True)
@@ -139,6 +143,10 @@ class TaskPath:
     runs: list[TaskRun]
     work_seconds: float
     failed_runs: int
+    # The price of all runs with a known price, and how many finished runs
+    # have no price: older runs, or an agent with no transcript.
+    cost_usd: float
+    unpriced_runs: int
     subtasks: list[Subtask]
 
 
@@ -196,6 +204,7 @@ def build_path(saved: SavedPath, workflow: Workflow, now: datetime) -> TaskPath:
     for run, span in zip(runs, spans):
         # From the step in which the run started to the one in which it ended.
         first = _step_at(steps, times, span.start).position
+        steps[first].cost_usd += run.cost_usd or 0
         for step in steps[first:max(first + 1, bisect_left(times, span.end))]:
             step.runs.append(run)
     for change in _subtask_changes(saved.subtasks, workflow.order, work):
@@ -222,6 +231,9 @@ def build_path(saved: SavedPath, workflow: Workflow, now: datetime) -> TaskPath:
         waited_seconds=sum(step.seconds for step in steps if step.waits),
         runs=runs, work_seconds=sum(map(_seconds, spans)),
         failed_runs=_failed(runs),
+        cost_usd=sum(run.cost_usd or 0 for run in runs),
+        unpriced_runs=sum(run.cost_usd is None and run.ended_at is not None
+                          for run in runs),
         subtasks=[Subtask(
             subtask.key, subtask.title, subtask.status,
             len(_returns(subtask, workflow.order)), subtask.updated,
@@ -293,7 +305,8 @@ def _columns(order: list[str], steps: list[Step]) -> list[Column]:
         visits = [step for step in steps if step.status.casefold() == status]
         if visits:
             columns.append(Column(visits[-1].status, len(visits),
-                                  sum(step.seconds for step in visits)))
+                                  sum(step.seconds for step in visits),
+                                  sum(step.cost_usd for step in visits)))
     return columns
 
 
