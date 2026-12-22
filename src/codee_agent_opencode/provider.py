@@ -425,7 +425,8 @@ def _environment(root: Path) -> dict[str, str]:
     if not isinstance(config, dict):
         raise RuntimeError("OPENCODE_CONFIG_CONTENT must hold a JSON object")
 
-    servers = {**read_mcp_servers(root), **run_servers(root)}
+    integrations = run_servers(root)
+    servers = {**read_mcp_servers(root), **integrations}
     if servers:
         mcp = config.get("mcp") or {}
         if not isinstance(mcp, dict):
@@ -436,6 +437,10 @@ def _environment(root: Path) -> dict[str, str]:
                 entry = {"type": "remote", "url": server["url"], "enabled": True}
                 if server.get("headers"):
                     entry["headers"] = dict(server["headers"])
+                if name in integrations:
+                    # Codee does the sign-in. Without this, OpenCode starts
+                    # its own one when the server refuses the token.
+                    entry["oauth"] = False
             else:
                 entry = {
                     "type": "local",

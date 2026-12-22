@@ -689,9 +689,19 @@ def test_the_token_is_only_in_the_environment_of_the_agent(
     assert "PATH" in env
 
 
-def test_opencode_gets_the_server_in_its_config(context, tower):
-    config = json.loads(
-        _environment(context.data_dir.parent)["OPENCODE_CONFIG_CONTENT"])
-    assert config["mcp"] == {"tower": {
-        "type": "remote", "url": tower.url, "enabled": True,
-        "headers": {"Authorization": "Bearer access-1"}}}
+def test_opencode_gets_the_server_and_does_not_sign_in_itself(context, tower):
+    root = context.data_dir.parent
+    _save(context, tower.url, auth=store.HEADER, name="docs",
+          header="X-Api-Key", value="right")
+    (root / ".mcp.json").write_text(json.dumps({"mcpServers": {
+        "own": {"type": "http", "url": "https://own.example/mcp"}}}))
+    config = json.loads(_environment(root)["OPENCODE_CONFIG_CONTENT"])
+    assert config["mcp"] == {
+        "tower": {"type": "remote", "url": tower.url, "enabled": True,
+                  "headers": {"Authorization": "Bearer access-1"},
+                  "oauth": False},
+        "docs": {"type": "remote", "url": tower.url, "enabled": True,
+                 "headers": {"X-Api-Key": "right"}, "oauth": False},
+        # A server of the project keeps the sign-in of OpenCode.
+        "own": {"type": "remote", "url": "https://own.example/mcp",
+                "enabled": True}}
