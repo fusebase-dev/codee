@@ -9,6 +9,7 @@ empty, which the page shows as "Sign-in needed".
 import json
 import os
 import sqlite3
+import time
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
@@ -49,12 +50,20 @@ class CustomMcpServer:
 
     @property
     def needs_sign_in(self) -> bool:
-        """No token, or the last renewal failed and the token is of no use.
+        """The stored secret is missing or over, or its last renewal failed.
 
-        In the second case the tokens stay, and the next run tries again.
+        After a failed renewal the tokens stay: a run still gets a token that
+        has time left, and the next run tries the renewal again.
         """
-        return self.auth == OAUTH and (
-            not self.has_token or bool(self.secret.get("renewal_failed")))
+        if self.auth == HEADER:
+            return not self.secret.get("value")
+        if self.auth != OAUTH:
+            return False
+        if not self.has_token or self.secret.get("renewal_failed"):
+            return True
+        ends = self.secret.get("expires_at")
+        return bool(ends and ends <= time.time()
+                    and not self.secret.get("refresh_token"))
 
 
 def _cipher(context: CodeeMainContext) -> Fernet:

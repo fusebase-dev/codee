@@ -273,20 +273,55 @@ def test_a_refused_renewal_asks_for_a_sign_in(context, remote, tower):
 
 def test_a_broken_token_server_does_not_end_the_sign_in(context, remote, tower):
     remote.token_status = 503
+    # The token still works, so the agent gets it, but the page says that the
+    # renewal failed. The next run tries again.
     _age(context, tower.id, 60)
-    assert _runs(context)["tower"]["headers"]["Authorization"] \
-        == "Bearer access-1"
-    _age(context, tower.id, -1)
-    assert not store.get(context, tower.id).needs_sign_in
-    # The agent has no server now, so the page must not say "Connected".
-    assert _runs(context) == {}
-    failed = store.get(context, tower.id)
-    assert failed.needs_sign_in and failed.has_token
-    assert _runs(context) == {}
+    for _ in range(2):
+        assert _runs(context)["tower"]["headers"]["Authorization"] \
+            == "Bearer access-1"
+        assert store.get(context, tower.id).needs_sign_in
+    assert custom_mcp.test_server(context, tower.id) == 2
+    assert store.get(context, tower.id).needs_sign_in
     remote.token_status = 0
     assert _runs(context)["tower"]["headers"]["Authorization"] \
         == "Bearer access-2"
     assert not store.get(context, tower.id).needs_sign_in
+
+    remote.token_status = 503
+    _age(context, tower.id, -1)
+    for _ in range(2):
+        assert _runs(context) == {}
+        failed = store.get(context, tower.id)
+        assert failed.needs_sign_in and failed.has_token
+    remote.token_status = 0
+    assert _runs(context)["tower"]["headers"]["Authorization"] \
+        == "Bearer access-3"
+    assert not store.get(context, tower.id).needs_sign_in
+
+
+def test_a_token_that_codee_cannot_renew_needs_a_sign_in_at_its_end(
+        context, tower):
+    store.replace_secret(context, tower, {
+        **tower.secret, "refresh_token": "", "expires_at": time.time() + 60})
+    assert "tower" in _runs(context)
+    assert not store.get(context, tower.id).needs_sign_in
+    _age(context, tower.id, -1)
+    assert store.get(context, tower.id).needs_sign_in
+
+
+def test_a_lost_key_file_asks_for_the_secrets_again(context, remote, tower):
+    form = {"auth": store.HEADER, "name": "docs", "header": "X-Api-Key"}
+    docs = _save(context, remote.url, value="right", **form)
+    assert not docs.needs_sign_in
+    (context.data_dir / store.KEY_FILE).unlink()
+    assert _runs(context) == {}
+    assert store.get(context, tower.id).needs_sign_in
+    assert store.get(context, docs.id).needs_sign_in
+    with pytest.raises(McpAuthError, match="Enter the value"):
+        _save(context, remote.url, server_id=docs.id, **form)
+    docs = _save(context, remote.url, server_id=docs.id, value="right", **form)
+    assert not docs.needs_sign_in
+    assert _runs(context)["docs"]["headers"] == {"X-Api-Key": "right"}
 
 
 def test_a_token_that_was_refused_waits_for_a_renewal(context, remote, tower):

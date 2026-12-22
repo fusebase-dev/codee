@@ -60,7 +60,8 @@ class McpRow(BaseModel):
     name: str
     url: str
     auth: str
-    # The name of the header, empty for the other kinds.
+    # The name of the header, empty for the other kinds and if Codee cannot
+    # read the stored secret.
     header: str
     status: str
     sign_in_url: str
@@ -122,7 +123,7 @@ class IntegrationsState(rx.State):
     def keeps_value(self) -> bool:
         """Whether the form can stay without a value: Codee has one."""
         row = self._find(self.form_id)
-        return (row is not None and row.auth == HEADER
+        return (row is not None and row.auth == HEADER and row.header != ""
                 and row.url == self.form_url.strip())
 
     def _find(self, server_id: int) -> McpRow | None:
@@ -161,7 +162,9 @@ class IntegrationsState(rx.State):
         self.form_auth = row.auth if row else OAUTH
         self.form_header = row.header if row and row.header else "Authorization"
         self.form_value = ""
-        self.form_error = ""
+        self.form_error = (
+            "Codee cannot read the saved header. Enter its name and value again."
+            if row and row.auth == HEADER and not row.header else "")
         self.checked_url = ""
         self.form_open = True
 
@@ -251,13 +254,19 @@ class IntegrationsState(rx.State):
             count = await asyncio.to_thread(
                 custom_mcp.test_server, _context, server_id)
         except McpAuthError as exc:
+            self.load()  # A refused sign-in changes the status.
             yield rx.toast.error(f"{name}: {exc}")
         else:
-            yield rx.toast.success(
-                f"{name} works: {count} tool{'' if count == 1 else 's'}")
+            self.load()
+            row = self._find(server_id)
+            if row and row.status == SIGN_IN_NEEDED:
+                yield rx.toast.warning(
+                    f"{name} works now, but Codee cannot renew its sign-in. "
+                    "Sign in again.")
+            else:
+                yield rx.toast.success(
+                    f"{name} works: {count} tool{'' if count == 1 else 's'}")
         self.testing = 0
-        # A refused sign-in changes the status.
-        self.load()
 
     @rx.event
     def turn(self, server_id: int, on: bool) -> None:
@@ -339,14 +348,18 @@ def _table_row(row: McpRow) -> rx.Component:
         rx.table.cell(rx.match(
             row.auth,
             (OAUTH, rx.text("OAuth")),
-            (HEADER, rx.text("Header ", rx.code(
-                row.header, variant="soft", color_scheme="gray"))),
+            (HEADER, rx.text("Header ", rx.cond(row.header != "", rx.code(
+                row.header, variant="soft", color_scheme="gray")))),
             rx.text("None"))),
         rx.table.cell(_status(row)),
         rx.table.cell(rx.hstack(
-            rx.cond(row.status == SIGN_IN_NEEDED, rx.button(
-                "Sign in", on_click=rx.redirect(row.sign_in_url,
-                                                is_external=True))),
+            rx.cond(row.status == SIGN_IN_NEEDED, rx.cond(
+                row.auth == HEADER,
+                # A header has no page to sign in on: the form takes its value.
+                rx.button("Sign in",
+                          on_click=IntegrationsState.open_form(row.id)),
+                rx.button("Sign in", on_click=rx.redirect(
+                    row.sign_in_url, is_external=True)))),
             _menu(row), spacing="3", justify="end", align="center")),
         align="center")
 

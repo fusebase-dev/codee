@@ -145,9 +145,9 @@ def _renew(context: CodeeMainContext, server: CustomMcpServer,
            force: bool) -> CustomMcpServer:
     """Only for ``with_fresh_token``, which holds the lock."""
     secret = server.secret
-    # What is left of the token also counts, except after a refusal of it.
-    works = not force and not secret.get("renewal_failed") and (
-        not secret["expires_at"] or secret["expires_at"] > time.time())
+    if force:  # The server refused the token, so no time is left on it.
+        secret = {**secret, "expires_at": time.time()}
+    works = not secret["expires_at"] or secret["expires_at"] > time.time()
     if not secret["refresh_token"]:
         if works:
             return server
@@ -160,13 +160,16 @@ def _renew(context: CodeeMainContext, server: CustomMcpServer,
         log.warning("MCP server %s needs a new sign-in: %s", server.name, exc)
         raise McpAuthRefused(SIGN_IN_ENDED) from None
     except McpAuthError as exc:
+        # The page shows each failed renewal, also when the token still works.
+        failed = store.replace_secret(context, server,
+                                      {**secret, "renewal_failed": True})
         if not works:
-            store.replace_secret(context, server,
-                                 {**secret, "renewal_failed": True})
             raise
+        if failed is None:
+            raise McpAuthError(CHANGED) from None
         log.warning("Cannot renew the token of MCP server %s: %s",
                     server.name, exc)
-        return server
+        return failed
     renewed = store.replace_secret(
         context, server, {**secret, **tokens, "renewal_failed": False})
     if renewed is None:

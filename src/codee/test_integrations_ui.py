@@ -29,6 +29,7 @@ def test_rows_have_the_status_and_nothing_secret(context):
     key = store.add(context, "key", "https://c.example/mcp", store.HEADER,
                     {"header": "X-Key", "value": "hidden"})
     store.set_enabled(context, key, False)
+    lost = store.add(context, "lost", "https://c.example/mcp", store.HEADER, {})
 
     state = ui.IntegrationsState(_reflex_internal_init=True)
     state.load()
@@ -36,5 +37,13 @@ def test_rows_have_the_status_and_nothing_secret(context):
     assert [(row.name, row.status, row.header) for row in state.rows] == [
         ("new", ui.SIGN_IN_NEEDED, ""), ("ready", ui.CONNECTED, ""),
         ("failed", ui.SIGN_IN_NEEDED, ""),
-        ("key", ui.OFF, "X-Key")]
+        ("key", ui.OFF, "X-Key"), ("lost", ui.SIGN_IN_NEEDED, "")]
     assert "hidden" not in str(state.rows)
+
+    state.open_form(lost)
+    assert "name and value again" in state.form_error and not state.keeps_value
+    state.open_form(key)
+    assert state.form_error == "" and state.keeps_value
+    store.set_enabled(context, lost, False)
+    state.load()
+    assert state.rows[-1].status == ui.OFF
