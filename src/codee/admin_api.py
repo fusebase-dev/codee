@@ -19,6 +19,9 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from codee import chat_api, sign_in
 from codee.admin_service import PLUGIN_CALLBACK_PATH, AdminService
+from codee.integrations_ui import INTEGRATIONS_ROUTE
+from codee.lib import custom_mcp
+from codee.lib.mcp_oauth import McpAuthError
 from codee_main_context.context import SettingsError
 from codee_main_context.logging import get_logger
 from codee_plugin_abstract.plugin import (
@@ -103,6 +106,45 @@ def _complete_sign_in_test(name: str, code: str, state: str) -> RedirectResponse
     return response
 
 
+def start_mcp_sign_in(request: Request) -> RedirectResponse:
+    """Send the browser to the sign-in of a remote MCP server.
+
+    A route and not an event of the page: to find the sign-in server and to
+    register there takes some requests, and a browser opens a new tab only
+    right after the click.
+    """
+    try:
+        url = custom_mcp.start_sign_in(
+            _service.context, request.path_params["id"],
+            _service.admin_base_url())
+    except McpAuthError as exc:
+        return _back_to_integrations(False, str(exc))
+    return RedirectResponse(url, status_code=303)
+
+
+def mcp_sign_in_callback(request: Request) -> RedirectResponse:
+    """The sign-in server of a remote MCP server redirects here."""
+    params = request.query_params
+    if params.get("error"):
+        text = params.get("error_description") or params["error"]
+        return _back_to_integrations(False, text.splitlines()[0][:200])
+    if not params.get("code") or not params.get("state"):
+        return _back_to_integrations(False, "No authorization code came back.")
+    try:
+        name = custom_mcp.complete_sign_in(
+            _service.context, request.path_params["id"], params["code"],
+            params["state"], params.get("iss"))
+    except McpAuthError as exc:
+        return _back_to_integrations(False, str(exc))
+    return _back_to_integrations(True, f"{name} is connected")
+
+
+def _back_to_integrations(connected: bool, message: str) -> RedirectResponse:
+    query = urlencode({"sign_in": "ok" if connected else "error",
+                       "message": message})
+    return RedirectResponse(f"{INTEGRATIONS_ROUTE}?{query}", status_code=303)
+
+
 def plugin_http(request: Request) -> Response:
     """``/p/<name>/<path>``: whatever the plugin serves there.
 
@@ -163,6 +205,10 @@ def _plugin_routes(plugin: AbstractCodeePlugin) -> list[Route]:
 api_app = Starlette(routes=[
     Route(CALLBACK_PATH, azure_devops_callback, methods=["GET"]),
     Route(PLUGIN_CALLBACK_PATH, plugin_sign_in_callback, methods=["GET"]),
+    Route(custom_mcp.START_PATH.format(id="{id:int}"), start_mcp_sign_in,
+          methods=["GET"]),
+    Route(custom_mcp.CALLBACK_PATH.format(id="{id:int}"), mcp_sign_in_callback,
+          methods=["GET"]),
     Route(PLUGIN_HTTP_PATH, plugin_http, methods=["GET", "HEAD"]),
     *chat_api.routes(_service.context),
     *(route for plugin in _service.plugins.plugins

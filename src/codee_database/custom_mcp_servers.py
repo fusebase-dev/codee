@@ -1,0 +1,170 @@
+"""SQLite storage for the remote MCP servers people add on the Integrations page.
+
+What signs a request in (OAuth tokens, a client secret, an API key) is one
+encrypted JSON object per server. The key is in its own file, so a copy of
+``codee.db`` alone does not give access to the servers. Calls raise rather than
+swallow errors, except for a secret that cannot be decrypted: that one reads as
+empty, which the page shows as "Sign-in needed".
+"""
+import json
+import os
+import sqlite3
+import uuid
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from codee_database.database import get_db_connection
+from codee_main_context.context import CodeeMainContext
+from codee_main_context.logging import get_logger
+
+log = get_logger(__name__)
+
+KEY_FILE = "mcp-secret.key"
+
+OAUTH = "oauth"
+HEADER = "header"
+NO_AUTH = "none"
+
+_COLUMNS = "id, name, url, auth, enabled, secret"
+
+
+@dataclass(frozen=True)
+class CustomMcpServer:
+    id: int
+    name: str
+    url: str
+    auth: str
+    enabled: bool
+    # The stored text. It is different after each write, so it also says
+    # whether somebody else changed the secret. Not in repr: that goes to logs.
+    sealed: str = field(repr=False)
+    secret: dict = field(repr=False)
+
+    @property
+    def needs_sign_in(self) -> bool:
+        return self.auth == OAUTH and not self.secret.get("access_token")
+
+
+def _cipher(context: CodeeMainContext) -> Fernet:
+    path = context.data_dir / KEY_FILE
+    if not path.exists():
+        temp = path.with_name(f".{KEY_FILE}.{uuid.uuid4()}.tmp")
+        descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(descriptor, "wb") as file:
+                file.write(Fernet.generate_key())
+            # Not a rename: the admin UI and the executor can both be here,
+            # and the second one must take the key of the first.
+            os.link(temp, path)
+        except FileExistsError:
+            pass
+        finally:
+            temp.unlink()
+    return Fernet(path.read_bytes())
+
+
+def seal(context: CodeeMainContext, value: dict) -> str:
+    return _cipher(context).encrypt(json.dumps(value).encode()).decode()
+
+
+def unseal(context: CodeeMainContext, sealed: str) -> dict:
+    try:
+        return json.loads(_cipher(context).decrypt(sealed.encode()))
+    except InvalidToken:
+        log.error("A stored MCP secret does not fit the key in %s.", KEY_FILE)
+        return {}
+
+
+def init(context: CodeeMainContext) -> None:
+    with closing(get_db_connection(context)) as conn, conn:
+        # AUTOINCREMENT: a late sign-in for a deleted server must not find a
+        # new server with the same id.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS custom_mcp_server (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                url TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                secret TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )""")
+
+
+def servers(context: CodeeMainContext) -> list[CustomMcpServer]:
+    init(context)
+    with closing(get_db_connection(context)) as conn:
+        rows = conn.execute(f"SELECT {_COLUMNS} FROM custom_mcp_server"
+                            " ORDER BY id").fetchall()
+    return [_server(context, row) for row in rows]
+
+
+def get(context: CodeeMainContext, server_id: int) -> CustomMcpServer | None:
+    init(context)
+    with closing(get_db_connection(context)) as conn:
+        row = conn.execute(f"SELECT {_COLUMNS} FROM custom_mcp_server"
+                           " WHERE id = ?", (server_id,)).fetchone()
+    return _server(context, row) if row else None
+
+
+def _server(context: CodeeMainContext, row: tuple) -> CustomMcpServer:
+    server_id, name, url, auth, enabled, sealed = row
+    return CustomMcpServer(server_id, name, url, auth, bool(enabled), sealed,
+                           unseal(context, sealed))
+
+
+def add(context: CodeeMainContext, name: str, url: str, auth: str,
+        secret: dict) -> int:
+    """Returns the id. Raises ValueError when another server has the name."""
+    init(context)
+    with _unique(name), closing(get_db_connection(context)) as conn, conn:
+        return int(conn.execute(
+            "INSERT INTO custom_mcp_server (name, url, auth, secret, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (name, url, auth, seal(context, secret),
+             datetime.now(timezone.utc).isoformat())).lastrowid)
+
+
+def update(context: CodeeMainContext, server_id: int, name: str, url: str,
+           auth: str, secret: dict | None) -> None:
+    """``secret`` None leaves the stored one: a run can renew it at this moment.
+
+    Raises ValueError when another server has the name.
+    """
+    sealed = None if secret is None else seal(context, secret)
+    with _unique(name), closing(get_db_connection(context)) as conn, conn:
+        conn.execute(
+            "UPDATE custom_mcp_server SET name = ?, url = ?, auth = ?,"
+            " secret = COALESCE(?, secret) WHERE id = ?",
+            (name, url, auth, sealed, server_id))
+
+
+@contextmanager
+def _unique(name: str):
+    try:
+        yield
+    except sqlite3.IntegrityError:
+        raise ValueError(f"A server with the name {name} already exists.") from None
+
+
+def replace_secret(context: CodeeMainContext, server: CustomMcpServer,
+                   secret: dict) -> bool:
+    """Store a new secret, unless the server changed since ``server`` was read."""
+    with closing(get_db_connection(context)) as conn, conn:
+        return bool(conn.execute(
+            "UPDATE custom_mcp_server SET secret = ? WHERE id = ? AND secret = ?",
+            (seal(context, secret), server.id, server.sealed)).rowcount)
+
+
+def set_enabled(context: CodeeMainContext, server_id: int, enabled: bool) -> None:
+    with closing(get_db_connection(context)) as conn, conn:
+        conn.execute("UPDATE custom_mcp_server SET enabled = ? WHERE id = ?",
+                     (enabled, server_id))
+
+
+def delete(context: CodeeMainContext, server_id: int) -> None:
+    with closing(get_db_connection(context)) as conn, conn:
+        conn.execute("DELETE FROM custom_mcp_server WHERE id = ?", (server_id,))

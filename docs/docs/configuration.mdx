@@ -274,6 +274,38 @@ provider as well as read from it.
 When you have set up a task provider you will have button `Setup MCP Server` activated. In order to work for Codee you should also click
 this button. That will configure mcp server for the selected provider in `.mcp.json` file.
 
+## Integrations: custom MCP servers
+
+**Settings → Integrations** has the remote MCP servers (Streamable HTTP) that Codee gives to
+its agents. Each server that is on goes to every agent: Claude Code, Codex, OpenCode and
+GitHub Copilot, in chats and in task runs.
+
+Click **Add MCP server** and enter:
+
+- **Name**: agents see it in front of the names of the tools. Use letters, digits, `-` and `_`.
+- **Server URL**: for example `https://example.com/mcp`.
+- **Authentication**:
+  - **OAuth**: Codee finds the sign-in server and registers there by itself (dynamic client
+    registration). A new tab opens, and you sign in one time. When Codee is not on
+    `localhost`, set its [public address](#public-address) first: the sign-in comes back to it.
+  - **Header / API key**: Codee sends this header with each request.
+  - **None**.
+
+All agents use the one sign-in that you did here. The status shows whether it works:
+
+| Status | Meaning |
+| --- | --- |
+| Connected | Agents get the server from their next run. |
+| Sign-in needed | The sign-in ended or was never done. Click **Sign in**. Agents run without the server until then. |
+| Off | Agents do not get the server. The sign-in stays. |
+
+Codee renews the tokens. An agent gets its token at the start of a run and cannot renew it, so
+a run that takes longer than the server lets a token live loses the server's tools.
+
+Tokens and header values are encrypted in `.codee/codee.db`. The key is in
+`.codee/mcp-secret.key`: keep it out of copies of the database, and keep it when you move
+Codee to another machine. Without it, sign in again and enter the header values again.
+
 ## Advanced
 
 ### Keep history for
