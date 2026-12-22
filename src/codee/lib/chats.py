@@ -34,6 +34,7 @@ from codee.lib.agent_requests import (
     RequestError, chat_messages, now_iso)
 from codee.lib.runtime_control import is_paused
 from codee.lib.trigger_issue_skills import skill_argument_name
+from codee.lib.web_access import LOCAL_USER
 
 MAX_TEXT = 30_000
 MAX_STEPS = 100
@@ -45,6 +46,11 @@ STEPS_SETTLE = timedelta(seconds=10)
 # Linux permits 131,072 bytes in one argument, and the agents get the text as
 # an argument.
 MAX_PROMPT_BYTES = 120_000
+# Claude Code gives its agent the email of the account on the server. With only
+# "Message from: ...", the agent takes that email for the user.
+SENDER = ("\n\nThis message is from {}, the signed-in user of this Codee chat. "
+          "A userEmail in your context is the account of the Codee server, not "
+          "of this person.")
 
 PAUSED = ("Codee is paused, so it does not answer now. Unpause also starts "
           "the tasks again.")
@@ -239,11 +245,12 @@ def _prompt(context: CodeeMainContext, request: AgentRequest,
     Without them, the agent does not know what the user stopped, and a stopped
     skill command that is in the session starts again.
     """
-    files = _files_text(request)
+    # At the end, because the slash of a command must be the first character.
+    after = _files_text(request) + _sender_text(request)
     if command := _skill_prompt(context, request):
-        # Its slash must be the first character, so it goes without a quote.
-        return command + files
-    text = (request.message + files).strip("\n")
+        # For the same reason, it goes without a quote.
+        return command + after
+    text = (request.message + after).strip("\n")
     quotes = [quote for message in _not_received(earlier)
               if (quote := _quote(message))]
     while quotes:
@@ -302,6 +309,13 @@ def _quote(message: AgentRequest) -> str:
 def _files_text(message: AgentRequest) -> str:
     files = _kept_files(message)
     return f"\n\n{attachments.prompt(files)}" if files else ""
+
+
+def _sender_text(request: AgentRequest) -> str:
+    """Who writes, for the first message of a session. The session keeps it."""
+    if request.resume or request.owner == LOCAL_USER:
+        return ""
+    return SENDER.format(request.owner)
 
 
 def _kept_files(message: AgentRequest) -> list[dict]:

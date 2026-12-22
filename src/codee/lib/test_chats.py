@@ -21,8 +21,11 @@ from codee_main_context.context import CodeeMainContext, CodingAgent
 from codee.coding_agents import CODING_AGENTS
 from codee.lib import agent_requests, chats, runs_db
 from codee.lib.runtime_control import set_paused
+from codee.lib.web_access import LOCAL_USER
 
 ANN, BOB = "ann@example.com", "bob@example.com"
+# The end of the first text that a session gets.
+FROM_ANN = chats.SENDER.format(ANN)
 
 
 def upload(name: str, content: bytes = b"x" * 2048,
@@ -215,7 +218,7 @@ class ConversationTest(ChatCase):
             "Earlier messages of the user in this chat. They were stopped or"
             " they failed, so the user does not want them now. Do not do them,"
             " unless the message now asks for it:\n> first\n> line two"
-            "\n\nThe message now:\nsecond"))
+            "\n\nThe message now:\nsecond" + FROM_ANN))
         self.assertFalse(resumed)
         self.assertNotEqual(session_id, self.calls[0][1])
         # The agent has it now.
@@ -343,7 +346,8 @@ class PromptTest(ChatCase):
     def test_a_skill_command_has_no_quote(self) -> None:
         chat_id = self.stop_early("hi")
         self.ask("/planner NIM-1\ncontinue", chat_id)
-        self.assertEqual(self.calls[0][0], "/planner NIM-1\ncontinue")
+        self.assertEqual(self.calls[0][0],
+                         "/planner NIM-1\ncontinue" + FROM_ANN)
 
     def test_a_skill_command_for_an_agent_without_them(self) -> None:
         with patch.object(chats, "load_settings") as settings:
@@ -351,7 +355,7 @@ class PromptTest(ChatCase):
             self.ask("/planner NIM-1")
         self.assertEqual(self.calls[0][0], (
             "Read .claude/skills/planner/SKILL.md and follow its instructions "
-            "exactly. STORY_ID = NIM-1"))
+            "exactly. STORY_ID = NIM-1" + FROM_ANN))
 
     def test_other_texts_go_as_they_are(self) -> None:
         texts = ["/home/ann/app is slow", "/empty x", "/unknown", "/../x y",
@@ -360,11 +364,27 @@ class PromptTest(ChatCase):
             settings.return_value.coding_agent = CodingAgent.CODEX
             for text in texts:
                 self.ask(text)
-        self.assertEqual([call[0] for call in self.calls], texts)
+        self.assertEqual([call[0] for call in self.calls],
+                         [text + FROM_ANN for text in texts])
+
+    def test_only_a_new_session_gets_the_sender(self) -> None:
+        chat_id = self.ask("first")
+        self.ask("second", chat_id)
+        self.assertEqual([call[0] for call in self.calls],
+                         ["first" + FROM_ANN, "second"])
+        self.assertIn(ANN, FROM_ANN)
+        # The chat shows only the text of the user.
+        self.assertEqual(self.chat(chat_id)["messages"][0]["text"], "first")
+
+    def test_no_sender_without_a_sign_in_proxy(self) -> None:
+        chats.send(self.context, LOCAL_USER, "hi")
+        self.worker.tick()
+        self.finish()
+        self.assertEqual(self.calls[0][0], "hi")
 
     def test_a_dash_is_not_an_option(self) -> None:
         self.ask("--version")
-        self.assertEqual(self.calls[0][0], "\n--version")
+        self.assertEqual(self.calls[0][0], "\n--version" + FROM_ANN)
 
     def test_files(self) -> None:
         intro = "The user attached files to this message. Read them:"
@@ -378,10 +398,11 @@ class PromptTest(ChatCase):
         stopped = self.stop_early("look", files=[upload("c.png")])
         self.ask("go on", stopped)
         self.assertEqual(self.calls[0][0],
-                         f"{intro}\n- {folder}/1-a.png (image/png, 2 KB)")
+                         f"{intro}\n- {folder}/1-a.png (image/png, 2 KB)"
+                         + FROM_ANN)
         self.assertEqual(
             self.calls[1][0], f"/planner NIM-1\n\n{intro}\n"
-            f"- {self.paths(command)[0]} (image/png, 2 KB)")
+            f"- {self.paths(command)[0]} (image/png, 2 KB)" + FROM_ANN)
         self.assertIn(f"> look\n>\n> {intro}\n> - {self.paths(stopped)[0]}",
                       self.calls[2][0])
 
@@ -446,7 +467,8 @@ class PromptTest(ChatCase):
     def test_the_largest_message_fits_alone(self) -> None:
         chat_id = self.stop_early("old")
         self.ask("😀" * chats.MAX_TEXT, chat_id)
-        self.assertEqual(self.calls[0][0], "😀" * chats.MAX_TEXT)
+        self.assertEqual(self.calls[0][0],
+                         "😀" * chats.MAX_TEXT + FROM_ANN)
 
     def test_the_run_has_both_texts(self) -> None:
         chat_id = self.stop_early("first")
@@ -580,7 +602,9 @@ class EndTest(ChatCase):
         self.assertEqual(chat["messages"][1]["status"], "done")
         self.assertEqual(self.models, ["wrong", "right"])
         # Same text and files, in the session that the first attempt opened.
-        self.assertEqual(self.calls[1], (*self.calls[0][:2], True))
+        text, session_id, _ = self.calls[0]
+        self.assertEqual(self.calls[1],
+                         (text.removesuffix(FROM_ANN), session_id, True))
         self.assert_refused("Only a failed", chats.send_again, ANN, chat_id)
 
     def test_the_default_model_is_named_when_a_session_continues(self) -> None:
