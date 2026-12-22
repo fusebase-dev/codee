@@ -220,9 +220,9 @@ def save_server(context: CodeeMainContext, root: Path, server_id: int | None,
     if auth != OAUTH:
         _list_tools(url, {header: value} if auth == HEADER else {})
     try:
-        if server_id is None:
+        if current is None:
             server_id = store.add(context, name, url, auth, secret)
-        elif not store.update(context, server_id, name, url, auth, secret):
+        elif not store.update(context, current, name, url, auth, secret):
             raise McpAuthError(CHANGED)
     except ValueError as exc:
         raise McpAuthError(str(exc)) from None

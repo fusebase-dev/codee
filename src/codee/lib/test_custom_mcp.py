@@ -404,7 +404,7 @@ def test_a_run_does_not_send_the_token_of_a_new_address_to_the_old_one(
     _age(context, tower.id, -1)
     old = store.get(context, tower.id)
     # Between the start of the run and its renewal: a new address, a sign-in.
-    store.update(context, tower.id, "tower", "https://b.example/mcp",
+    store.update(context, old, "tower", "https://b.example/mcp",
                  store.OAUTH, {**old.secret, "access_token": "for-b",
                                "expires_at": 0})
     with patch.object(store, "servers", return_value=[old]):
@@ -452,8 +452,8 @@ def test_a_late_refusal_of_a_test_keeps_the_new_secret(context, remote, tower):
     def list_tools(url, headers):
         calls.append(headers)
         if len(calls) == 2:
-            store.update(context, tower.id, "tower", url, store.HEADER,
-                         {"header": "X-Api-Key", "value": "right"})
+            store.update(context, store.get(context, tower.id), "tower", url,
+                         store.HEADER, {"header": "X-Api-Key", "value": "right"})
         raise McpAuthRefused("no")
 
     with patch.object(custom_mcp, "_list_tools", list_tools), \
@@ -478,8 +478,44 @@ def test_an_edit_during_the_code_exchange_keeps_the_new_secret(
     assert store.get(context, tower.id).secret["value"] == "right"
 
 
+@pytest.mark.parametrize("change", [
+    {"value": "new"}, {"value": "new", "header": "X-New"},
+    {"auth": store.OAUTH}, {"auth": store.NO_AUTH},
+    {"url": "https://b.example/mcp", "value": "new"}, None])
+@pytest.mark.parametrize("form", [{}, {"value": "mine"}])
+def test_a_slow_edit_does_not_undo_an_edit_that_came_later(
+        context, form, change):
+    """The test of the server takes up to 30 seconds. ``change`` None: deleted."""
+    key = {"url": "https://a.example/mcp", "auth": store.HEADER,
+           "header": "X-Api-Key"}
+    with patch.object(custom_mcp, "_list_tools", return_value=1):
+        server = _save(context, **key, value="old")
+
+    def list_tools(url, headers):
+        with patch.object(custom_mcp, "_list_tools", return_value=1):
+            if change is None:
+                custom_mcp.delete_server(context, server.id)
+            else:
+                _save(context, **{**key, **change}, server_id=server.id)
+        later.extend(store.servers(context))
+        return 1
+
+    later = []
+    with patch.object(custom_mcp, "_list_tools", list_tools), \
+            pytest.raises(McpAuthError, match="changed or deleted"):
+        _save(context, **{**key, **form}, name="renamed", server_id=server.id)
+    assert store.servers(context) == later
+    if change is None:
+        return
+    # The person tries again: the new name comes with the later secret.
+    with patch.object(custom_mcp, "_list_tools", return_value=1):
+        again = _save(context, **{**key, **change, "value": ""},
+                      name="renamed", server_id=server.id)
+    assert (again.name, again.secret) == ("renamed", later[0].secret)
+
+
 def test_an_edit_that_keeps_the_secret_needs_the_same_address(context, tower):
-    assert not store.update(context, tower.id, "tower", "https://b.example",
+    assert not store.update(context, tower, "tower", "https://b.example",
                             store.OAUTH, None)
     assert store.get(context, tower.id) == tower
 

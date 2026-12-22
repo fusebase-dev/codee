@@ -146,21 +146,24 @@ def add(context: CodeeMainContext, name: str, url: str, auth: str,
              datetime.now(timezone.utc).isoformat())).lastrowid)
 
 
-def update(context: CodeeMainContext, server_id: int, name: str, url: str,
-           auth: str, secret: dict | None) -> bool:
-    """``secret`` None leaves the stored one: a run can renew it at this moment.
+def update(context: CodeeMainContext, server: CustomMcpServer, name: str,
+           url: str, auth: str, secret: dict | None) -> bool:
+    """``server`` is what the edit started from.
 
-    That works only while the server still has this URL and auth, because a
-    secret belongs to them. Returns False if it does not, or if it was deleted.
-    Raises ValueError when another server has the name.
+    A new ``secret`` is stored only if nobody changed the one of ``server``
+    since then. ``secret`` None leaves the stored one: a run can renew it at
+    this moment. That works only while the server still has this URL and auth,
+    because a secret belongs to them. Returns False if nothing was stored, also
+    if the server was deleted. Raises ValueError when another server has the name.
     """
     sealed = None if secret is None else seal(context, secret)
     with _unique(name), closing(get_db_connection(context)) as conn, conn:
         return bool(conn.execute(
             "UPDATE custom_mcp_server SET name = ?, url = ?, auth = ?,"
-            " secret = COALESCE(?, secret) WHERE id = ?"
-            " AND (? IS NOT NULL OR (url = ? AND auth = ?))",
-            (name, url, auth, sealed, server_id, sealed, url, auth)).rowcount)
+            " secret = COALESCE(?, secret) WHERE id = ? AND CASE"
+            " WHEN ? IS NULL THEN url = ? AND auth = ? ELSE secret = ? END",
+            (name, url, auth, sealed, server.id, sealed, url, auth,
+             server.sealed)).rowcount)
 
 
 @contextmanager
