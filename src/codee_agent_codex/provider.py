@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
 
 from codee_agent_abstract.provider import (
@@ -41,6 +42,43 @@ AGENT_MESSAGE = "agent_message"
 # it used and the window's size), and each time the thread is compacted.
 TOKEN_COUNT = "token_count"
 COMPACTED = "compacted"
+# The line that names the model of the turns after it.
+TURN_CONTEXT = "turn_context"
+
+# API prices in USD per million tokens: input, cached input, output. A cache
+# write costs 1.25 times the input (30 minute retention). A call with more
+# than LONG_CONTEXT input tokens costs 2 times for input, 1.5 for output.
+# A model id matches the longest key it starts with. Checked 22 Dec 2026.
+PRICES = {
+    "gpt-6.3-astra": (8.0, 0.40, 40.0),
+    "gpt-6.2-astra": (8.0, 0.40, 40.0),
+    "gpt-6-astra": (10.0, 1.0, 50.0),
+    "gpt-6-luna": (0.10, 0.01, 0.50),
+    "gpt-6.2-sol": (2.0, 0.10, 10.0),
+    "gpt-6.1-sol": (2.0, 0.10, 10.0),
+    "gpt-6-sol": (2.0, 0.20, 10.0),
+    "gpt-6.1-terra": (1.0, 0.05, 5.0),
+}
+LONG_CONTEXT = 272_000
+
+
+def call_cost(model: str, usage: dict) -> float | None:
+    """The price in USD of one model call, None for a model with no price."""
+    keys = [key for key in PRICES if model.startswith(key)]
+    if not keys:
+        return None
+    input_price, cached_price, output_price = PRICES[max(keys, key=len)]
+    tokens = token_count(usage.get("input_tokens"))
+    cached = token_count(usage.get("cached_input_tokens"))
+    written = token_count(usage.get("cache_write_input_tokens"))
+    input_factor, output_factor = (2, 1.5) if tokens > LONG_CONTEXT else (1, 1)
+    # The input tokens include the cached and the written ones.
+    cost = ((max(0, tokens - cached - written) * input_price
+             + cached * cached_price + written * input_price * 1.25)
+            * input_factor
+            + token_count(usage.get("output_tokens")) * output_price
+            * output_factor)
+    return cost / 1_000_000
 
 # `codex` has no "list models" command, but its app server answers `model/list`
 # with the account's live catalog — ids, display names and the reasoning effort
@@ -121,6 +159,39 @@ class CodexAgent(AbstractCodingAgent):
         if not tokens and not compactions:
             return None
         return ContextUsage(tokens, window, compactions)
+
+    @classmethod
+    def run_cost(cls, session_id: str, cwd: Path, since: str) -> float | None:
+        path = _rollout(session_id)
+        if path is None:
+            return None
+        start = datetime.fromisoformat(since)
+        model, total, cost = "", None, 0.0
+        for record in scan_jsonl(path, b'"type"'):
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if record.get("type") == TURN_CONTEXT:
+                model = str(payload.get("model") or model)
+                continue
+            info = payload.get("info")
+            if (payload.get("type") != TOKEN_COUNT or not isinstance(info, dict)
+                    or not isinstance(info.get("last_token_usage"), dict)):
+                continue
+            # Codex repeats the last count when only its rate limits change.
+            if info.get("total_token_usage") == total:
+                continue
+            total = info.get("total_token_usage")
+            try:
+                if datetime.fromisoformat(record["timestamp"]) < start:
+                    continue
+            except (KeyError, TypeError, ValueError):
+                continue
+            call = call_cost(model, info["last_token_usage"])
+            if call is None:
+                return None
+            cost += call
+        return cost
 
     def run(self, user_message: str, session_id: str, model: str = "",
             on_session_id: Callable[[str], None] | None = None,

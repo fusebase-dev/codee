@@ -282,6 +282,16 @@ class AbstractCodingAgent(ABC):
         """
         return None
 
+    @classmethod
+    def run_cost(cls, session_id: str, cwd: Path, since: str) -> float | None:
+        """The API price in USD of the tokens the session used from ``since``.
+
+        ``since`` is an ISO time: a continued session has earlier runs in the
+        same transcript. None when this agent keeps no transcript Codee can
+        read, or a model in it has no known price. Never raises.
+        """
+        return None
+
     def describe(self) -> str:
         """Human-readable one-liner about this agent, for logs."""
         return type(self).__name__

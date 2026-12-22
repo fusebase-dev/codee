@@ -376,6 +376,17 @@ def _run_agent(user_message: str, session_id: str, model: str = "",
             log.warning("failed to clear in-flight job %s: %s", job_id, exc)
 
 
+def _run_cost(agent_code: str, session_id: str, started_at: str) -> float | None:
+    """The price of the tokens of a finished run, None if it is not known."""
+    try:
+        # Codex runs under its own thread id; record_run reads the note later.
+        return _agent_for_skill(agent_code).run_cost(
+            runs_db.agent_session(session_id, keep=True), REPO_ROOT, started_at)
+    except Exception as exc:  # ponytail: a missing price must never fail the run
+        log.warning("Could not read the cost of session %s: %s", session_id, exc)
+        return None
+
+
 def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
               model: str = "", agent_code: str = "", label: str = "",
               effort: str = "", context_tier: str = "") -> None:
@@ -401,6 +412,7 @@ def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
         runs_db.record_run(skill_name, "issue", session_id, "succeeded",
                            started_at=started_at, message=shown,
                            user_message=message, response=response,
+                           cost_usd=_run_cost(agent_code, session_id, started_at),
                            main_context=context)
     except runs_db.JobKilled as exc:
         # The task keeps its status, so a poll that still finds it there starts
@@ -409,6 +421,7 @@ def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
         runs_db.record_run(skill_name, "issue", session_id, "killed",
                            error=str(exc), started_at=started_at,
                            message=shown, user_message=message,
+                           cost_usd=_run_cost(agent_code, session_id, started_at),
                            main_context=context)
     except Exception as exc:
         # Over-limit / transient failure: leave the task in its current
@@ -418,6 +431,7 @@ def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
         runs_db.record_run(skill_name, "issue", session_id, "failed",
                            error=str(exc)[:500], started_at=started_at,
                            message=shown, user_message=message,
+                           cost_usd=_run_cost(agent_code, session_id, started_at),
                            main_context=context)
     finally:
         with _inflight_lock:

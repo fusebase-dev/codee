@@ -489,6 +489,53 @@ class CodexPeepTest(unittest.TestCase):
                     CodexAgent.peep("codee-session-1", Path("/repo")), [])
 
 
+class CodexRunCostTest(unittest.TestCase):
+    THREAD = "01a03949-7aee-70e0-af79-2b81ba610169"
+
+    def _model(self, model: str) -> dict:
+        return {"type": "turn_context", "payload": {"model": model}}
+
+    def _count(self, at: str, total: int, **last: int) -> dict:
+        return {"timestamp": at, "type": "event_msg", "payload": {
+            "type": "token_count", "info": {
+                "total_token_usage": {"total_tokens": total},
+                "last_token_usage": last}}}
+
+    def _cost_of(self, *lines: dict) -> float | None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            day = Path(temporary_directory) / "sessions" / "2026" / "12" / "22"
+            day.mkdir(parents=True)
+            (day / f"rollout-2026-12-22T10-00-00-{self.THREAD}.jsonl"
+             ).write_text("".join(json.dumps(line) + "\n" for line in lines),
+                          encoding="utf-8")
+            with patch.dict(os.environ, {"CODEX_HOME": temporary_directory}):
+                return CodexAgent.run_cost(self.THREAD, Path("/repo"),
+                                           "2026-12-22T10:00:00+00:00")
+
+    def test_counts_each_call_of_the_run_once(self) -> None:
+        call = self._count("2026-12-22T10:00:01Z", 2,
+                           input_tokens=1_000_000, cached_input_tokens=500_000,
+                           output_tokens=100_000)
+        cost = self._cost_of(
+            self._model("gpt-6.3-astra"),
+            # A call of an earlier run in the same thread.
+            self._count("2026-12-22T09:59:00Z", 1, input_tokens=9_000_000),
+            # A repeated count: only the rate limits changed.
+            call, call,
+            self._model("gpt-6-luna"),
+            self._count("2026-12-22T10:00:02Z", 3, input_tokens=100_000,
+                        cache_write_input_tokens=100_000, output_tokens=0))
+
+        # Long context: 2 * (0.5 * 8 + 0.5 * 0.4) + 1.5 * 0.1 * 40, and a
+        # cache write on the Luna model: 0.1 * 0.10 * 1.25.
+        self.assertAlmostEqual(cost, 8.4 + 6.0 + 0.0125)
+
+    def test_a_model_with_no_price_gives_no_cost(self) -> None:
+        self.assertIsNone(self._cost_of(
+            self._model("gpt-99"),
+            self._count("2026-12-22T10:00:01Z", 1, input_tokens=5)))
+
+
 class CodexContextUsageTest(unittest.TestCase):
     THREAD = "01a03949-7aee-70e0-af79-2b81ba610169"
 

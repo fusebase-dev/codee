@@ -48,9 +48,14 @@ def note_agent_session(session_id: str, agent_session_id: str) -> None:
         _agent_sessions[session_id] = agent_session_id
 
 
-def agent_session(session_id: str) -> str:
-    """The id the agent ran under, consuming the note. Falls back to the given one."""
+def agent_session(session_id: str, keep: bool = False) -> str:
+    """The id the agent ran under, consuming the note unless ``keep``.
+
+    Falls back to the given one.
+    """
     with _agent_sessions_lock:
+        if keep:
+            return _agent_sessions.get(session_id, session_id)
         return _agent_sessions.pop(session_id, session_id)
 
 
@@ -85,6 +90,9 @@ def init(main_context: CodeeMainContext) -> None:
             conn.execute("ALTER TABLE runs ADD COLUMN user_message TEXT")
         if "debug_logs" not in cols:
             conn.execute("ALTER TABLE runs ADD COLUMN debug_logs TEXT")
+        # The API price of the tokens of a run. NULL: not known.
+        if "cost_usd" not in cols:
+            conn.execute("ALTER TABLE runs ADD COLUMN cost_usd REAL")
         if "ended_at" not in cols:
             conn.execute("ALTER TABLE runs ADD COLUMN ended_at TEXT")
             conn.execute(
@@ -120,7 +128,8 @@ def init(main_context: CodeeMainContext) -> None:
 
 def record_run(skill_name, trigger_type, session_id, status, error=None, started_at=None,
                message=None, user_message=None, response=None, debug_logs=None,
-               ended_at=None, *, main_context: CodeeMainContext) -> None:
+               ended_at=None, cost_usd=None, *,
+               main_context: CodeeMainContext) -> None:
     """Insert one run row. Never raises to the caller (FR-009)."""
     try:
         init(main_context)
@@ -134,11 +143,11 @@ def record_run(skill_name, trigger_type, session_id, status, error=None, started
         with get_db_connection(main_context) as conn:
             conn.execute(
                 "INSERT INTO runs (skill_name, trigger_type, session_id, status, error,"
-                " started_at, ended_at, message, user_message, response, debug_logs)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " started_at, ended_at, message, user_message, response, debug_logs,"
+                " cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (skill_name, trigger_type, session_id,
                  status, error, started_at, ended_at, message, user_message, response,
-                 debug_logs),
+                 debug_logs, cost_usd),
             )
     except Exception as exc:  # ponytail: a logging miss must never abort the skill run
         print(f"[runs_db] Failed to record run for {skill_name}: {exc}")

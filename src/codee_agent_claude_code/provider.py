@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from codee_agent_abstract.provider import (
@@ -170,6 +171,36 @@ class ClaudeCodeAgent(AbstractCodingAgent):
         return ContextUsage(tokens, _context_window(model, tokens) if tokens
                             else 0, compactions)
 
+    @classmethod
+    def run_cost(cls, session_id: str, cwd: Path, since: str) -> float | None:
+        path = _transcript(session_id, cwd)
+        if path is None:
+            return None
+        start = datetime.fromisoformat(since)
+        # The calls of subagents are in their own files, next to the session.
+        paths = [path, *(path.parent / session_id / "subagents").glob("*.jsonl")]
+        # The CLI writes one record for each part of an answer, each with the
+        # usage of the whole call, so a call is counted once by its id.
+        costs: dict[str, float] = {}
+        for record in (r for p in paths for r in scan_jsonl(p, b'"usage"')):
+            message = record.get("message")
+            if (record.get("type") != "assistant"
+                    or not isinstance(message, dict)
+                    or message.get("model") == SYNTHETIC_MODEL
+                    or not isinstance(message.get("usage"), dict)):
+                continue
+            try:
+                if datetime.fromisoformat(record["timestamp"]) < start:
+                    continue
+            except (KeyError, TypeError, ValueError):
+                continue
+            cost = message_cost(str(message.get("model") or ""),
+                                message["usage"])
+            if cost is None:
+                return None
+            costs[str(message.get("id") or len(costs))] = cost
+        return sum(costs.values())
+
     def run(self, user_message: str, session_id: str, model: str = "",
             on_session_id: Callable[[str], None] | None = None,
             effort: str = "", context_tier: str = "") -> str:
@@ -299,6 +330,58 @@ class ClaudeCodeAgent(AbstractCodingAgent):
                 f"{reason[:500]}"
             )
         return response.get("result", stdout)
+
+
+# API prices in USD per million tokens: input, output, cache read. A cache
+# write costs 1.25 times the input for 5 minutes and 2 times for 1 hour.
+# A model id matches the longest key it starts with, so a dated id such as
+# claude-haiku-4-5-20251001 finds its family. Checked 22 Dec 2026.
+# ponytail: Haiku 5.5 prompts over 100K cost more ($0.50 / $2.50); not counted.
+PRICES = {
+    "claude-fable-5-2": (8.0, 40.0, 0.20),
+    "claude-mythos-5-2": (8.0, 40.0, 0.20),
+    "claude-fable-5-1": (10.0, 50.0, 0.25),
+    "claude-mythos-5-1": (10.0, 50.0, 0.25),
+    "claude-fable-5": (10.0, 50.0, 1.0),
+    "claude-mythos-5": (10.0, 50.0, 1.0),
+    "claude-opus-5-6": (4.0, 20.0, 0.20),
+    "claude-opus-5-5": (4.0, 20.0, 0.20),
+    "claude-opus-5": (5.0, 25.0, 0.50),
+    "claude-opus-4-8": (5.0, 25.0, 0.50),
+    "claude-opus-4-7": (5.0, 25.0, 0.50),
+    "claude-opus-4-6": (5.0, 25.0, 0.50),
+    "claude-opus-4-5": (5.0, 25.0, 0.50),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.10),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.10),
+    "claude-sonnet-5": (2.0, 10.0, 0.20),
+    "claude-sonnet-4-6": (3.0, 15.0, 0.30),
+    "claude-sonnet-4-5": (3.0, 15.0, 0.30),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01),
+    "claude-haiku-4-5": (1.0, 5.0, 0.10),
+}
+# Fast mode costs two times the standard price.
+FAST_FACTOR = 2
+
+
+def message_cost(model: str, usage: dict) -> float | None:
+    """The price in USD of one API call, None for a model with no price."""
+    keys = [key for key in PRICES if model.startswith(key)]
+    if not keys:
+        return None
+    input_price, output_price, read_price = PRICES[max(keys, key=len)]
+    written = usage.get("cache_creation")
+    if isinstance(written, dict):
+        hour = token_count(written.get("ephemeral_1h_input_tokens"))
+        minutes = token_count(written.get("ephemeral_5m_input_tokens"))
+    else:
+        hour, minutes = 0, token_count(usage.get("cache_creation_input_tokens"))
+    cost = (token_count(usage.get("input_tokens")) * input_price
+            + token_count(usage.get("output_tokens")) * output_price
+            + token_count(usage.get("cache_read_input_tokens")) * read_price
+            + minutes * input_price * 1.25 + hour * input_price * 2)
+    if usage.get("speed") == "fast":
+        cost *= FAST_FACTOR
+    return cost / 1_000_000
 
 
 # A session id names a file, so anything that could step out of the projects

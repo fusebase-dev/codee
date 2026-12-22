@@ -24,7 +24,7 @@
 .th-live::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: inherit; animation: th-live 1.8s cubic-bezier(0, 0, 0.2, 1) infinite; }
 @keyframes th-live { 0% { scale: 1; opacity: 0.55; } 70%, 100% { scale: 2.6; opacity: 0; } }
 
-.th-numbers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-bottom: 1.25rem; }
+.th-numbers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; margin-bottom: 1.25rem; }
 .th-number { margin: 0; }
 .th-number > :first-child { color: var(--codee-muted); }
 .th-number strong { display: block; margin: 0.1rem 0 0.25rem; font-size: 1.75rem; font-weight: 700; line-height: 1.2; }
@@ -69,6 +69,7 @@
 .is-human .th-who { color: inherit; }
 .th-now { display: inline-flex; align-items: center; gap: 0.3rem; color: var(--codee-accent); font-size: 0.7rem; font-weight: 600; }
 .th-many { color: var(--return-text); font-size: 0.7rem; font-weight: 600; white-space: nowrap; }
+.th-cost { color: var(--codee-muted); font-size: 0.7rem; white-space: nowrap; }
 
 /* The focus must not go below the column names. */
 :is(.th-step, .th-line) { scroll-margin-block: 6rem 1rem; }
