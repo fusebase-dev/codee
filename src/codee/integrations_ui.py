@@ -26,13 +26,16 @@ VALUE_FIELD = "header_value"
 
 BORDER = "1px solid var(--codee-border)"
 MUTED = "var(--codee-muted)"
+FONT = "Inter, sans-serif"
 
 # The controls of the FuseBase design system (component-contracts.md) on the
 # Radix ones. A dialog and a menu are outside the page's element, so each of
 # them needs this too, and the font.
 CONTROLS = {
-    "font_family": "IBM Plex Sans, sans-serif",
-    "--strong-font-family": "inherit",
+    "font_family": FONT,
+    "--heading-font-family": FONT,
+    "--strong-font-family": FONT,
+    "--font-weight-bold": "600",
     "--accent-9": "#164E63",
     "--accent-10": "#1B5E76",
     "--accent-indicator": "#164E63",
@@ -51,6 +54,30 @@ CONTROLS = {
         "& .rt-IconButton": {"height": "44px", "width": "44px"},
         "& .rt-BaseMenuItem": {"height": "44px"}},
 }
+
+# In a short window the fields of the form scroll, the title and the buttons
+# stay. The height is the window without the space that Radix keeps around a
+# dialog.
+FORM_DIALOG = {
+    **CONTROLS,
+    "display": "flex",
+    "flex_direction": "column",
+    "max_height": "calc(100dvh - var(--space-6) - max(var(--space-6), 6vh))",
+    "& form": {"display": "flex", "flex_direction": "column",
+               "min_height": "0"},
+}
+
+# A shadow at each edge that has more fields behind it. The first two layers
+# move with the fields and cover the shadow at the end of the scroll.
+SCROLL_SHADOWS = ", ".join((
+    "linear-gradient(var(--color-panel-solid) 30%, transparent)"
+    " top / 100% 2.5rem no-repeat local",
+    "linear-gradient(transparent, var(--color-panel-solid) 70%)"
+    " bottom / 100% 2.5rem no-repeat local",
+    "linear-gradient(var(--gray-a6), transparent)"
+    " top / 100% 0.6rem no-repeat",
+    "linear-gradient(transparent, var(--gray-a6))"
+    " bottom / 100% 0.6rem no-repeat"))
 
 _context = CodeeMainContext(data_dir=data_dir())
 
@@ -519,6 +546,16 @@ def _form_dialog() -> rx.Component:
                             direction=rx.breakpoints(initial="column",
                                                      xs="row"))),
                     rx.cond(state.form_signs_in, _oauth_note()),
+                    spacing="4", overflow_y="auto",
+                    background=SCROLL_SHADOWS,
+                    # Below this height the complete dialog scrolls.
+                    min_height="6rem",
+                    # Up to the edge of the dialog, so that the scroll area
+                    # does not cut the focus ring of a field.
+                    margin_x="calc(-1 * var(--dialog-content-padding))",
+                    padding_x="var(--dialog-content-padding)",
+                    padding_y="0.25rem"),
+                rx.vstack(
                     rx.cond(state.form_error != "", rx.callout(
                         state.form_error, icon="circle-alert", role="alert",
                         color_scheme="red", size="1", width="100%")),
@@ -530,9 +567,10 @@ def _form_dialog() -> rx.Component:
                             _submit_label(), type="submit",
                             loading=state.saving),
                         spacing="3", justify="end", width="100%"),
-                    spacing="4", width="100%"),
-                on_submit=state.save, margin_top="1rem"),
-            max_width="34rem", aria_describedby="", style=CONTROLS,
+                    spacing="4", width="100%", flex_shrink="0",
+                    margin_top="1rem"),
+                on_submit=state.save),
+            max_width="34rem", aria_describedby="", style=FORM_DIALOG,
             on_close_auto_focus=state.focus_opener),
         open=state.form_open, on_open_change=state.set_form_open)
 
