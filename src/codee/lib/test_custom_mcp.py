@@ -552,6 +552,68 @@ def test_an_edit_during_the_code_exchange_keeps_the_new_secret(
     assert store.get(context, tower.id).secret["value"] == "right"
 
 
+@pytest.mark.parametrize("renewed", [False, True])
+def test_a_slow_sign_in_does_not_replace_a_newer_one(
+        context, remote, tower, renewed):
+    """The server of ``tower`` has access-1, the slow sign-in gets access-2."""
+    slow = remote.approve(custom_mcp.start_sign_in(context, tower.id, CODEE))
+    real = mcp_oauth.exchange_code
+
+    def exchange_code(*args):
+        tokens = real(*args)
+        with patch.object(mcp_oauth, "exchange_code", real):
+            _sign_in(context, remote, tower.id)
+        if renewed:
+            _age(context, tower.id, -1)
+            _runs(context)
+        return tokens
+
+    with patch.object(mcp_oauth, "exchange_code", exchange_code), \
+            pytest.raises(McpAuthError, match="newer sign-in"):
+        custom_mcp.complete_sign_in(context, tower.id, **slow, issuer=None)
+    assert _runs(context)["tower"]["headers"]["Authorization"] \
+        == ("Bearer access-4" if renewed else "Bearer access-3")
+
+
+def test_an_old_sign_in_tab_does_not_replace_a_newer_sign_in(context, remote):
+    server = _save(context, remote.url)
+    old_tab = custom_mcp.start_sign_in(context, server.id, CODEE)
+    _sign_in(context, remote, server.id)
+    with pytest.raises(McpAuthError, match="newer sign-in"):
+        custom_mcp.complete_sign_in(
+            context, server.id, **remote.approve(old_tab), issuer=None)
+    assert _runs(context)["tower"]["headers"]["Authorization"] \
+        == "Bearer access-1"
+
+
+def test_the_newer_sign_in_replaces_one_that_ends_during_it(
+        context, remote, tower):
+    older = custom_mcp.start_sign_in(context, tower.id, CODEE)
+    newer = remote.approve(custom_mcp.start_sign_in(context, tower.id, CODEE))
+    real = mcp_oauth.exchange_code
+
+    def exchange_code(*args):
+        tokens = real(*args)
+        with patch.object(mcp_oauth, "exchange_code", real):
+            custom_mcp.complete_sign_in(
+                context, tower.id, **remote.approve(older), issuer=None)
+        return tokens
+
+    with patch.object(mcp_oauth, "exchange_code", exchange_code):
+        custom_mcp.complete_sign_in(context, tower.id, **newer, issuer=None)
+    assert _runs(context)["tower"]["headers"]["Authorization"] \
+        == "Bearer access-2"
+
+
+def test_a_new_sign_in_works_after_the_clock_was_set_back(
+        context, remote, tower):
+    earlier = time.time() - 60
+    with patch.object(time, "time", lambda: earlier):
+        _sign_in(context, remote, tower.id)
+        assert _runs(context)["tower"]["headers"]["Authorization"] \
+            == "Bearer access-2"
+
+
 @pytest.mark.parametrize("change", [
     {"value": "new"}, {"value": "new", "header": "X-New"},
     {"auth": store.OAUTH}, {"auth": store.NO_AUTH},

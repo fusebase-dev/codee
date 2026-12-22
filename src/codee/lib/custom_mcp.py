@@ -350,10 +350,14 @@ def start_sign_in(context: CodeeMainContext, server_id: int,
     auth_server = mcp_oauth.discover(server.url)
     client = mcp_oauth.register(auth_server, redirect_uri)
     state, verifier = mcp_oauth.new_verifier(), mcp_oauth.new_verifier()
+    # Two persons can sign in at the same time, see complete_sign_in. Not before
+    # the sign-in in use, or a clock that was set back blocks each new one.
+    started = max(time.time(), server.secret.get("started", 0))
     # The callback needs more than the verifier, and there can be a client
     # secret in it, so the column holds it all, encrypted.
     flow = store.seal(context, {
         "verifier": verifier, "client": client, "url": server.url,
+        "started": started,
         "issuer": auth_server.issuer, "sends_issuer": auth_server.sends_issuer})
     oauth_tokens.create_pending(f"mcp:{server_id}", state, flow, redirect_uri,
                                 main_context=context)
@@ -363,7 +367,11 @@ def start_sign_in(context: CodeeMainContext, server_id: int,
 
 def complete_sign_in(context: CodeeMainContext, server_id: int, code: str,
                      state: str, issuer: str | None) -> str:
-    """Store the tokens. Returns the server's name. Raises McpAuthError."""
+    """Store the tokens. Returns the server's name. Raises McpAuthError.
+
+    A sign-in does not replace one that started later: the answer of the first
+    one can come last, and it can be for a different account.
+    """
     pending = oauth_tokens.consume_pending(
         f"mcp:{server_id}", state, main_context=context)
     server = store.get(context, server_id)
@@ -381,9 +389,13 @@ def complete_sign_in(context: CodeeMainContext, server_id: int, code: str,
     # Under the lock of the renewal: one that runs now ends first.
     with FileLock(context.data_dir / f"mcp-refresh-{server_id}.lock"):
         server = store.get(context, server_id)
+        if server and server.secret.get("started", 0) > flow["started"]:
+            raise McpAuthError("A newer sign-in to this server is complete. "
+                               "Codee keeps that one.")
         if server is None or server.auth != OAUTH \
                 or server.url != flow["url"] or not store.replace_secret(
-                    context, server, {**flow["client"], **tokens}):
+                    context, server, {**flow["client"], **tokens,
+                                      "started": flow["started"]}):
             raise McpAuthError("The server changed during the sign-in. "
                                "Sign in again.")
     return server.name
