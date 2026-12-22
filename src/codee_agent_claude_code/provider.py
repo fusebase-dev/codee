@@ -27,8 +27,10 @@ log = get_logger(__name__)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 EFFORTS_WITHOUT_XHIGH = ("low", "medium", "high", "max")
 MODELS = [
+    AgentModel("claude-opus-5-6", "Claude Opus 5.6", EFFORTS, "medium"),
     AgentModel("claude-opus-5-5", "Claude Opus 5.5", EFFORTS, "medium"),
     AgentModel("claude-opus-5", "Claude Opus 5", EFFORTS, "high"),
+    AgentModel("claude-sonnet-5-6", "Claude Sonnet 5.6", EFFORTS, "medium"),
     AgentModel("claude-sonnet-5", "Claude Sonnet 5", EFFORTS, "high"),
     AgentModel("claude-fable-5-2", "Claude Fable 5.2", EFFORTS, "high"),
     AgentModel("claude-fable-5-1", "Claude Fable 5.1", EFFORTS, "high"),

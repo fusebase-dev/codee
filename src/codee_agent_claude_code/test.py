@@ -210,6 +210,8 @@ class ClaudeCodeAuthFailureTest(unittest.TestCase):
     def test_opus_5_5_is_available_in_the_model_catalog(self) -> None:
         models = [(model.id, model.name) for model in self.agent.list_models()]
 
+        self.assertIn(("claude-opus-5-6", "Claude Opus 5.6"), models)
+        self.assertIn(("claude-sonnet-5-6", "Claude Sonnet 5.6"), models)
         self.assertIn(("claude-opus-5-5", "Claude Opus 5.5"), models)
 
     def test_fable_5_2_is_available_in_the_model_catalog(self) -> None:
@@ -226,6 +228,8 @@ class ClaudeCodeAuthFailureTest(unittest.TestCase):
         self.assertEqual(models["claude-opus-5-5"].efforts,
                          ("low", "medium", "high", "xhigh", "max"))
         self.assertEqual(models["claude-opus-5-5"].default_effort, "medium")
+        self.assertEqual(models["claude-opus-5-6"].default_effort, "medium")
+        self.assertEqual(models["claude-sonnet-5-6"].default_effort, "medium")
         # The 4.6 generation predates xhigh, and Haiku has no effort at all.
         self.assertNotIn("xhigh", models["claude-opus-4-6"].efforts)
         self.assertEqual(models["claude-haiku-4-5"].efforts, ())
