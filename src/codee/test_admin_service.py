@@ -1694,7 +1694,10 @@ class AdminServiceIssueTriggerTest(unittest.TestCase):
                 'then to CR Needed."},'
                 '{"source":"Human Review","target":"CR Needed",'
                 '"label":"develop","evidence":"Move the issue to Human Review, '
-                'then to CR Needed."}],"final_statuses":["CR Needed"]}'
+                'then to CR Needed."}],"final_statuses":["CR Needed"],'
+                '"human_transitions":[{"source":"Human Review",'
+                '"target":"CR Needed","evidence":"Move the issue to Human '
+                'Review, then to CR Needed."}]}'
             )
             service = AdminService.__new__(AdminService)
             service.root = root
@@ -1714,6 +1717,10 @@ class AdminServiceIssueTriggerTest(unittest.TestCase):
                  for edge in workflow["edges"]],
                 [("status-0", "status-1"), ("status-1", "status-2")],
             )
+            # The agent listed the second hop as a person's move too. The
+            # skill makes it, so it is not drawn as a person's.
+            self.assertNotIn("workflow-edge--human",
+                             workflow["edges"][1]["className"])
 
     def test_generate_workflow_reports_progress(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

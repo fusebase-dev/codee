@@ -953,6 +953,116 @@ def _own_work_item_statuses(
     return own, foreign
 
 
+def _quoted(values: Iterable[str]) -> str:
+    return ", ".join(f'"{value}"' for value in values)
+
+
+def _skill_transition_problem(
+    transition: dict[str, str],
+    transitions: list[dict[str, str]],
+    statuses: list[str],
+    skill_documents: dict[str, tuple[IssueTriggeredSkill, str]],
+    scope: _WorkItemScope,
+) -> tuple[str, str] | None:
+    """The first rule a skill's transition breaks, None when it is valid.
+
+    Returned as a short text for the progress line and a detailed one that
+    tells the agent what to correct.
+    """
+    source = transition["source"]
+    target = transition["target"]
+    evidence = transition["evidence"]
+
+    declared = {status.casefold() for status in statuses}
+    undeclared = [status for status in (source, target)
+                  if status.casefold() not in declared]
+    if undeclared:
+        return (
+            "each transition must connect two declared statuses",
+            f"uses {_quoted(undeclared)}, which is missing from statuses "
+            f"{_quoted(statuses)}.",
+        )
+
+    skill_entry = skill_documents.get(transition["label"].casefold())
+    if skill_entry is None:
+        names = dict.fromkeys(skill.name for skill, _ in skill_documents.values())
+        return (
+            "each transition label must name its defining skill",
+            "is labelled with a skill that was not supplied: the label must be "
+            f"one of {_quoted(names)}.",
+        )
+    skill, skill_document = skill_entry
+
+    # A skill can move the issue on through a status that does not trigger it
+    # ("move to X first, then to Y"), so its own moves lead to a source too.
+    sources = {status.casefold() for status in skill.statuses}
+    for other in transitions:
+        if (other is not transition
+                and skill_documents.get(other["label"].casefold()) == skill_entry):
+            sources.add(other["target"].casefold())
+    if source.casefold() not in sources:
+        return (
+            f"transition source is not an entry status of {skill.name}",
+            f'starts from a status "{skill.name}" never has the issue in: its '
+            f"entry statuses are {_quoted(skill.statuses)} and no other "
+            f'transition of that skill moves the issue to "{source}".',
+        )
+
+    if not evidence or evidence not in skill_document:
+        return (
+            f"transition evidence is not an exact quote from {skill.name}",
+            f'quotes "{evidence}", which does not appear in "{skill.name}": '
+            "evidence must be copied from it word for word.",
+        )
+    if target.casefold() not in evidence.casefold():
+        return (
+            f"transition evidence does not name its target for {skill.name}",
+            f'quotes "{evidence}", which does not name "{target}".',
+        )
+    other_item = scope.other_work_item(evidence)
+    if other_item:
+        return (
+            f"transition evidence from {skill.name} moves the {other_item} "
+            f"rather than the {scope.issue_type}, so {target} is not a "
+            f"{scope.issue_type} status",
+            f'quotes "{evidence}", which moves the {other_item} rather than '
+            f'the {scope.issue_type}, so "{target}" is not a '
+            f"{scope.issue_type} status.",
+        )
+    return None
+
+
+def _human_transition_problem(
+    transition: dict[str, str],
+    declared_statuses: set[str],
+    triggered: set[str],
+    skill_documents: dict[str, tuple[IssueTriggeredSkill, str]],
+    scope: _WorkItemScope,
+) -> str:
+    """The first rule a person's transition breaks, empty when it is valid."""
+    source = transition["source"]
+    target = transition["target"]
+    evidence = transition["evidence"]
+    if (source.casefold() not in declared_statuses
+            or target.casefold() not in declared_statuses):
+        return "each human transition must connect two declared statuses"
+    if source.casefold() in triggered:
+        return (f"human transition source {source} is an entry status of a "
+                "skill, so the skill makes that move")
+    if not evidence or not any(
+        evidence in document for _, document in skill_documents.values()
+    ):
+        return "human transition evidence is not an exact quote from a skill"
+    if target.casefold() not in evidence.casefold():
+        return "human transition evidence does not name its target"
+    other_item = scope.other_work_item(evidence)
+    if other_item:
+        return (f"human transition evidence moves the {other_item} rather than "
+                f"the {scope.issue_type}, so {target} is not a "
+                f"{scope.issue_type} status")
+    return ""
+
+
 def _remove_redundant_skill_transitions(
     transitions: list[dict[str, str]],
 ) -> list[dict[str, str]]:
@@ -1577,7 +1687,8 @@ class AdminService:
             ". Every status must be copied exactly from the "
             "skill documents. Every transition must connect two listed statuses and its "
             "label must be the skill that defines it. Its source must be one of that "
-            "skill's Entry statuses. evidence must be a verbatim quote from that same "
+            "skill's Entry statuses, or the target of another transition of that "
+            "same skill. evidence must be a verbatim quote from that same "
             "skill which explicitly names the target status, and it must be a "
             f"sentence that moves the {issue_type} rather than one of the other "
             f"work items. statuses must contain every {issue_type} status named "
@@ -1615,12 +1726,15 @@ class AdminService:
             nonlocal session_id
             session_id = agent_session_id
 
-        validation_error = ""
+        # What is wrong with the last answer: a short text for the progress line
+        # and the full text for the agent. All of it goes into the one retry.
+        problems: list[tuple[str, str]] = []
         for attempt in range(2):
-            if validation_error:
+            if problems:
+                details = "\n".join(f"- {detail}" for _, detail in problems)
                 response = agent.continue_conversation(
-                    "Your previous response was invalid: "
-                    f"{validation_error}. Return corrected JSON only.",
+                    f"Your previous response was invalid:\n{details}\n"
+                    "Return corrected JSON only.",
                     session_id,
                     models[0],
                     opened,
@@ -1629,6 +1743,7 @@ class AdminService:
                 response = _run_on_available_model(
                     agent, prompt, models, opened, report)
             payload_text = _strip_code_fence(response)
+            problems = []
             try:
                 payload = json.loads(payload_text)
                 if not isinstance(payload, dict):
@@ -1636,96 +1751,71 @@ class AdminService:
                         "Coding agent did not return a workflow object")
                 statuses = _string_values(payload.get("statuses"))
                 transitions = _transition_values(payload.get("transitions"))
+                final_statuses = _string_values(payload.get("final_statuses"))
+                human_actions = _human_action_values(
+                    payload.get("human_actions"))
+                human_transitions = _transition_values(
+                    payload.get("human_transitions"))
+            except ValueError as error:
+                problems.append((str(error), str(error)))
+            else:
                 declared_statuses = {
                     status.casefold() for status in statuses
                 }
-                for transition in transitions:
-                    if (transition["source"].casefold() not in declared_statuses
-                            or transition["target"].casefold() not in declared_statuses):
-                        raise ValueError(
-                            "each transition must connect two declared statuses")
-                    label = transition["label"]
-                    evidence = transition["evidence"]
-                    skill_entry = skill_documents.get(label.casefold())
-                    if not label or skill_entry is None:
-                        raise ValueError(
-                            "each transition label must name its defining skill")
-                    skill, skill_document = skill_entry
-                    if not any(
-                        transition["source"].casefold() == status.casefold()
-                        for status in skill.statuses
-                    ):
-                        raise ValueError(
-                            f"transition source is not an entry status of {skill.name}")
-                    if not evidence or evidence not in skill_document:
-                        raise ValueError(
-                            f"transition evidence is not an exact quote from {skill.name}")
-                    if transition["target"].casefold() not in evidence.casefold():
-                        raise ValueError(
-                            f"transition evidence does not name its target for {skill.name}")
-                    other_item = scope.other_work_item(evidence)
-                    if other_item:
-                        raise ValueError(
-                            f"transition evidence from {skill.name} moves the "
-                            f"{other_item} rather than the {issue_type}, so "
-                            f"{transition['target']} is not a {issue_type} status")
-                final_statuses = _string_values(payload.get("final_statuses"))
-                if any(
-                    status.casefold() not in declared_statuses
-                    for status in final_statuses
-                ):
-                    raise ValueError(
-                        "each final status must be a declared status")
-                human_actions = _human_action_values(
-                    payload.get("human_actions"))
+                for number, transition in enumerate(transitions, start=1):
+                    problem = _skill_transition_problem(
+                        transition, transitions, statuses, skill_documents, scope)
+                    if problem:
+                        summary, detail = problem
+                        problems.append((
+                            summary,
+                            f'transition {number} ("{transition["source"]}" -> '
+                            f'"{transition["target"]}", label '
+                            f'"{transition["label"]}") {detail}',
+                        ))
+                for status in final_statuses:
+                    if status.casefold() not in declared_statuses:
+                        problems.append((
+                            "each final status must be a declared status",
+                            f'final_statuses contains "{status}", missing from '
+                            f"statuses {_quoted(statuses)}.",
+                        ))
                 if any(status not in declared_statuses
                        for status in human_actions):
-                    raise ValueError(
-                        "each human action must name a declared status")
-                human_transitions = _transition_values(
-                    payload.get("human_transitions"))
+                    message = "each human action must name a declared status"
+                    problems.append((message, message))
                 for transition in human_transitions:
-                    if (transition["source"].casefold() not in declared_statuses
-                            or transition["target"].casefold()
-                            not in declared_statuses):
-                        raise ValueError(
-                            "each human transition must connect two declared statuses")
-                    if transition["source"].casefold() in triggered:
-                        raise ValueError(
-                            f"human transition source {transition['source']} is an "
-                            "entry status of a skill, so the skill makes that move")
-                    evidence = transition["evidence"]
-                    if not evidence or not any(
-                        evidence in document
-                        for _, document in skill_documents.values()
-                    ):
-                        raise ValueError(
-                            "human transition evidence is not an exact quote "
-                            "from a skill")
-                    if transition["target"].casefold() not in evidence.casefold():
-                        raise ValueError(
-                            "human transition evidence does not name its target")
-                    other_item = scope.other_work_item(evidence)
-                    if other_item:
-                        raise ValueError(
-                            f"human transition evidence moves the {other_item} "
-                            f"rather than the {issue_type}, so "
-                            f"{transition['target']} is not a {issue_type} status")
+                    message = _human_transition_problem(
+                        transition, declared_statuses, triggered,
+                        skill_documents, scope)
+                    if message:
+                        problems.append((message, message))
+            if not problems:
                 break
-            except (json.JSONDecodeError, ValueError) as error:
-                validation_error = str(error)
-                if attempt == 1:
-                    report(
-                        f"Detected error in the workflow: {error}. "
-                        f"The coding agent could not correct it."
-                    )
-                    raise ValueError(
-                        f"Coding agent returned invalid workflow data: {error}"
-                    ) from error
+            summaries = "; ".join(
+                dict.fromkeys(summary for summary, _ in problems))
+            if attempt == 1:
                 report(
-                    f"Detected error in the workflow: {error}, "
-                    f"asking agent to fix..."
+                    f"Detected error in the workflow: {summaries}. "
+                    f"The coding agent could not correct it."
                 )
+                raise ValueError(
+                    f"Coding agent returned invalid workflow data: {summaries}")
+            report(
+                f"Detected error in the workflow: {summaries}, "
+                f"asking agent to fix..."
+            )
+
+        # A chained skill transition can start where no skill is triggered, so
+        # the agent can list the same move as a person's too. The skill makes it.
+        skill_moves = {(transition["source"].casefold(),
+                        transition["target"].casefold())
+                       for transition in transitions}
+        human_transitions = [
+            transition for transition in human_transitions
+            if (transition["source"].casefold(),
+                transition["target"].casefold()) not in skill_moves
+        ]
 
         # Every transition that got this far quotes a sentence moving this work
         # item, so its statuses stay. A status with no such transition behind it
@@ -1768,8 +1858,8 @@ class AdminService:
         }
         grouped_transitions: dict[tuple[str, str], dict[str, Any]] = {}
         # Human moves come first so the arrows a person makes keep the order
-        # the agent listed them in. The two kinds can never meet in one group:
-        # a human transition starts where no skill's Entry statuses reach.
+        # the agent listed them in. The two kinds never meet in one group: a
+        # move that a skill makes was taken off the human ones above.
         for transition, human_made in (
             [(transition, True) for transition in human_transitions]
             + [(transition, False) for transition in transitions]
