@@ -357,6 +357,8 @@ class RequestWorker:
                  now_iso(), QUEUED, RUNNING,
                  *(request.id for request in resumed)))
         for request in resumed:
+            log.info("Continuing message %s after the restart, session %s.",
+                     request.id, interrupted[request.job_id]["session_id"])
             with self._lock:
                 self._running[request.id] = request.chat_id
             threading.Thread(

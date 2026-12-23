@@ -525,12 +525,12 @@ def _resume_interrupted_jobs() -> dict[int, dict]:
         if paused or not agent.has_session(job["session_id"], REPO_ROOT):
             # A task keeps its status, so the next poll starts it again.
             continue
-        log.info("Continuing %r after the restart, session %s.",
-                 job["message"], job["session_id"])
         task_id = job["task_key"]
         if not task_id:
             requests[job["id"]] = job
             continue
+        log.info("Continuing %r after the restart, session %s.",
+                 job["message"], job["session_id"])
         with _inflight_lock:
             _inflight.add(task_id)
         # ponytail: the label is "/<slug> <task id>", the slug stands in for
