@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -51,6 +52,8 @@ _CODING_AGENTS: dict[CodingAgent, type[AbstractCodingAgent]] = {
 }
 
 POLL_INTERVAL = 60  # 1 minute
+# How long an agent the previous process left gets to stop before SIGKILL.
+ORPHAN_STOP_SECONDS = 10
 
 SESSIONS_FILE = context.data_dir / "sessions.json"
 # The project Codee operates on — same root the trigger modules scan for
@@ -329,6 +332,7 @@ def _run_agent(user_message: str, session_id: str, model: str = "",
     job_id = runs_db.start_job(session_id, label or user_message,
                                agent=agent.DISPLAY_NAME,
                                model=model, task_key=task_key,
+                               effort=effort, context_tier=context_tier,
                                main_context=context)
     log.debug("job %s started: session=%s message=%r model=%r effort=%r "
               "context_tier=%r agent=%s", job_id, session_id, user_message,
@@ -389,7 +393,8 @@ def _run_cost(agent_code: str, session_id: str, started_at: str) -> float | None
 
 def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
               model: str = "", agent_code: str = "", label: str = "",
-              effort: str = "", context_tier: str = "") -> None:
+              effort: str = "", context_tier: str = "",
+              resume: bool = False) -> None:
     """Pool worker: run one task's coding agent, then release its in-flight slot.
 
     Logs the outcome to the runs table like the cron/email/sqs triggers do, so
@@ -406,7 +411,8 @@ def _run_task(task_id: str, message: str, session_id: str, skill_name: str,
     history_worker.add(task_id)
     try:
         response = _run_agent(message, session_id, model, agent_code, label,
-                              effort, context_tier, task_key=task_id)
+                              effort, context_tier, resume=resume,
+                              task_key=task_id)
         log.info("Agent response for %s (%d chars): %s",
                  task_id, len(response), response)
         runs_db.record_run(skill_name, "issue", session_id, "succeeded",
@@ -472,6 +478,71 @@ def _submit_task(task_id: str, message: str, session_id: str, skill_name: str,
     log.info("Started an agent for %s (%d running, max %d).",
              task_id, depth, limit)
     return True
+
+
+def _stop_orphan(pid: int, cli_command: str) -> None:
+    """Stop an agent that the previous Codee process left running.
+
+    Nothing reads its output any more, and the session must be free before it
+    can continue. The pid is checked against the agent's CLI first: after a
+    reboot the number can belong to an unrelated process.
+    """
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as file:
+            cmdline = file.read().decode(errors="replace")
+    except OSError:
+        return  # gone already, or no /proc to check it with
+    if cli_command not in cmdline:
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+        for _ in range(ORPHAN_STOP_SECONDS * 10):
+            os.killpg(pid, 0)  # raises when the whole group has exited
+            time.sleep(0.1)
+        log.warning("Agent %s did not stop on SIGTERM; killing it.", pid)
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _resume_interrupted_jobs() -> dict[int, dict]:
+    """Continue the agent runs that a Codee restart stopped.
+
+    The agent of each one is stopped first. A task run whose session exists
+    continues here, under its old session. A message run (chat, MCP, Chrome
+    panel) is returned keyed by its job id, for the request worker to continue.
+    Runs of other triggers (cron, email, SQS, plugins) are not continued: their
+    triggers already run again what did not end, so it would run twice.
+    A paused Codee continues nothing.
+    """
+    jobs = runs_db.take_active_jobs(context)
+    paused = is_paused(context)
+    requests: dict[int, dict] = {}
+    for job in jobs:
+        agent = _agent_for_skill(job["agent"] or "")
+        if job["pid"] and os.name == "posix":
+            _stop_orphan(job["pid"], agent.CLI_COMMAND)
+        if paused or not agent.has_session(job["session_id"], REPO_ROOT):
+            # A task keeps its status, so the next poll starts it again.
+            continue
+        log.info("Continuing %r after the restart, session %s.",
+                 job["message"], job["session_id"])
+        task_id = job["task_key"]
+        if not task_id:
+            requests[job["id"]] = job
+            continue
+        with _inflight_lock:
+            _inflight.add(task_id)
+        # ponytail: the label is "/<slug> <task id>", the slug stands in for
+        # the skill's name in the run log.
+        skill_name = (job["message"] or "").split(" ")[0].lstrip("/")
+        threading.Thread(
+            target=_run_task, name=f"task-agent-{task_id}",
+            args=(task_id, runs_db.RESUME_PROMPT, job["session_id"],
+                  skill_name, job["model"] or "", job["agent"] or "",
+                  job["message"] or "", job["effort"] or "",
+                  job["context_tier"] or "", True)).start()
+    return requests
 
 
 def run_once() -> None:
@@ -601,13 +672,14 @@ def main() -> None:
         log.warning("tasks provider is not configured; task polling stays "
                     "idle until it is set up in Settings (no restart needed)")
 
-    runs_db.clear_active_jobs(context)  # purge rows left by a previous process
     subprocess.Popen = _JobPopen  # so the dashboard can kill a running agent
     # Before the first tick: the thread's own first check puts the configured
     # key into Claude Code's credentials file, so an agent launched by that
     # tick already runs on the key Codee thinks it is running on.
     claude_key_rotation.start(context)
     codex_account_rotation.start(context)
+    # Before any new run: it takes over the rows a previous process left.
+    interrupted = _resume_interrupted_jobs()
 
     for kind, (_, trigger) in load_plugins().triggers.items():
         log.info("Plugin trigger %s polls every %ss.", kind,
@@ -617,7 +689,7 @@ def main() -> None:
 
     agent_requests.RequestWorker(
         _run_agent, context, lambda: is_paused(context),
-        _max_parallel_agents).start()
+        _max_parallel_agents).start(interrupted)
 
     history_worker.start()
 

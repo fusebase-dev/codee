@@ -542,6 +542,20 @@ class EndTest(ChatCase):
             self.worker.start()
         self.assert_failed(chat_id, "restarted")
 
+    def test_a_restart_continues_a_running_answer(self) -> None:
+        chat_id = self.start("hi")
+        session = self.calls[-1][1]
+        self.execute("UPDATE agent_requests SET job_id = 7")
+        restarted = agent_requests.RequestWorker(
+            self.run_agent, self.context, lambda: False, lambda: 5)
+        with patch.object(restarted, "_run_forever"):
+            restarted.start({7: {"session_id": session}})
+        self.finish()
+        self.wait_until(lambda: not restarted._running)
+        self.assertEqual(self.calls[-1],
+                         (runs_db.RESUME_PROMPT, session, True))
+        self.assertEqual(self.last(chat_id)["status"], "done")
+
     def test_too_long_in_the_queue_without_an_executor(self) -> None:
         chat_id = self.send("hi")
         with patch.object(agent_requests, "QUEUE_LIMIT", timedelta(0)):

@@ -27,6 +27,10 @@ _agent_sessions: dict[str, str] = {}
 _agent_sessions_lock = threading.Lock()
 
 KILLED_MESSAGE = "Killed from the dashboard"
+# What an agent is told when it continues a run that a Codee restart stopped.
+# Its session has the rest of the conversation.
+RESUME_PROMPT = ("Codee restarted while you were working, so your last step "
+                 "may not have finished. Check where you stopped and continue.")
 
 
 class JobKilled(RuntimeError):
@@ -110,7 +114,9 @@ def init(main_context: CodeeMainContext) -> None:
                 model TEXT,
                 pid INTEGER,
                 killed INTEGER NOT NULL DEFAULT 0,
-                task_key TEXT
+                task_key TEXT,
+                effort TEXT,
+                context_tier TEXT
             )"""
         )
         # Migrate DBs created before the dashboard named the agent behind a
@@ -120,7 +126,8 @@ def init(main_context: CodeeMainContext) -> None:
         for column, kind in (("agent", "TEXT"), ("model", "TEXT"),
                              ("pid", "INTEGER"),
                              ("killed", "INTEGER NOT NULL DEFAULT 0"),
-                             ("task_key", "TEXT")):
+                             ("task_key", "TEXT"), ("effort", "TEXT"),
+                             ("context_tier", "TEXT")):
             if column not in job_cols:
                 conn.execute(
                     f"ALTER TABLE active_jobs ADD COLUMN {column} {kind}")
@@ -201,18 +208,32 @@ def counts(main_context: CodeeMainContext) -> dict:
         return {"total": 0, "last_24h": 0}
 
 
-def clear_active_jobs(main_context: CodeeMainContext) -> None:
-    """Drop all in-flight job rows. Called on cron_jira startup to purge stale rows."""
+def take_active_jobs(main_context: CodeeMainContext) -> list[dict]:
+    """Remove the in-flight job rows a previous process left, and return them.
+
+    Called once at executor startup. A row is left only when Codee stopped
+    while its agent was running, so these are the runs to continue. Rows that
+    were killed from the dashboard are dropped and not returned. [] on error.
+    """
     try:
         init(main_context)
         with get_db_connection(main_context) as conn:
-            conn.execute("DELETE FROM active_jobs")
-    except Exception as exc:  # ponytail: never abort startup over a bookkeeping wipe
-        print(f"[runs_db] Failed to clear active jobs: {exc}")
+            rows = conn.execute(
+                "DELETE FROM active_jobs RETURNING id, session_id, message,"
+                " agent, model, pid, killed, task_key, effort, context_tier"
+            ).fetchall()
+    except Exception as exc:  # ponytail: never abort startup over bookkeeping
+        print(f"[runs_db] Failed to take active jobs: {exc}")
+        return []
+    names = ("id", "session_id", "message", "agent", "model", "pid", "killed",
+             "task_key", "effort", "context_tier")
+    jobs = [dict(zip(names, row)) for row in rows]
+    return [job for job in jobs if not job["killed"]]
 
 
 def start_job(session_id, message, started_at=None, *, agent="", model="",
-              task_key="", main_context: CodeeMainContext) -> int | None:
+              task_key="", effort="", context_tier="",
+              main_context: CodeeMainContext) -> int | None:
     """Mark a claude run as in-flight. Returns its job id (or None if logging failed).
 
     ``agent`` is the coding agent driving the run as a human reads it ("Codex"),
@@ -222,6 +243,9 @@ def start_job(session_id, message, started_at=None, *, agent="", model="",
 
     ``task_key`` is set only by the run of a task. A chat can have the same
     message ("/story-qa KEY"), so the message cannot tell it.
+
+    ``effort`` and ``context_tier`` are kept so a run that a restart stopped
+    continues with the same settings.
     """
     try:
         init(main_context)
@@ -230,8 +254,10 @@ def start_job(session_id, message, started_at=None, *, agent="", model="",
         with get_db_connection(main_context) as conn:
             cur = conn.execute(
                 "INSERT INTO active_jobs (session_id, message, started_at, agent,"
-                " model, task_key) VALUES (?, ?, ?, ?, ?, ?)",
-                (session_id, message, started_at, agent, model, task_key),
+                " model, task_key, effort, context_tier)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, message, started_at, agent, model, task_key,
+                 effort, context_tier),
             )
             return cur.lastrowid
     except Exception as exc:  # ponytail: a logging miss must never abort the run

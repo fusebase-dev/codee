@@ -333,14 +333,35 @@ class RequestWorker:
         self._running: dict[str, str] = {}
         self._lock = threading.Lock()
 
-    def start(self) -> None:
+    def start(self, interrupted: dict[int, dict] | None = None) -> None:
+        """Start the worker thread.
+
+        ``interrupted`` holds the runs a Codee restart stopped whose session
+        can continue, keyed by job id. Their requests continue; all other
+        requests left open fail, as nothing runs them any more.
+        """
+        interrupted = interrupted or {}
         init(self.context)
         with closing(get_db_connection(self.context)) as conn, conn:
+            running = [_request(row) for row in conn.execute(
+                f"SELECT {_COLUMNS} FROM agent_requests WHERE status = ?",
+                (RUNNING,))]
+            resumed = [request for request in running
+                       if request.job_id in interrupted]
+            keep = ", ".join("?" for _ in resumed)
             conn.execute(
                 "UPDATE agent_requests SET status = ?, error = ?,"
-                " finished_at = ? WHERE status IN (?, ?)",
+                " finished_at = ? WHERE status IN (?, ?)"
+                f" AND id NOT IN ({keep})",
                 (FAILED, "Codee restarted before this message was answered.",
-                 now_iso(), QUEUED, RUNNING))
+                 now_iso(), QUEUED, RUNNING,
+                 *(request.id for request in resumed)))
+        for request in resumed:
+            with self._lock:
+                self._running[request.id] = request.chat_id
+            threading.Thread(
+                target=self._run, args=(request, interrupted[request.job_id]),
+                name=f"agent-request-{request.id}").start()
         threading.Thread(target=self._run_forever, name="agent-requests",
                          daemon=True).start()
 
@@ -382,7 +403,9 @@ class RequestWorker:
                 (RUNNING, now_iso(), QUEUED, *busy_chats)).fetchone()
         return _request(row) if row else None
 
-    def _run(self, request: AgentRequest) -> None:
+    def _run(self, request: AgentRequest,
+             interrupted: dict | None = None) -> None:
+        """Run one request's agent. ``interrupted`` continues a stopped run."""
         # What the agent gets. A chat adds to the text of the user.
         prompt = request.message
         session_id = request.session_id
@@ -406,7 +429,13 @@ class RequestWorker:
                 user_message=prompt, main_context=self.context, **outcome)
 
         try:
-            if request.source == CHAT:
+            if interrupted:
+                # Prepared before the restart: the session already has it.
+                prompt = runs_db.RESUME_PROMPT
+                request = replace(request, resume=True,
+                                  session_id=interrupted["session_id"])
+                session_id = request.session_id
+            elif request.source == CHAT:
                 # Here, because chats imports this module.
                 from codee.lib import chats
                 request, prompt = chats.prepare(self.context, request)
