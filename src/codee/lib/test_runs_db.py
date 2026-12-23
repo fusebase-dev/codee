@@ -251,11 +251,20 @@ def test_active_jobs_elapsed_and_order(tmp_path):
     assert jobs[1]["elapsed"] >= 3500  # ~1h old
 
 
-def test_clear_active_jobs_purges_stale(tmp_path):
+def test_take_active_jobs_returns_and_purges_stale(tmp_path):
     ctx = _ctx(tmp_path)
-    runs_db.start_job("s1", "m1", main_context=ctx)
-    runs_db.start_job("s2", "m2", main_context=ctx)
-    runs_db.clear_active_jobs(ctx)
+    runs_db.start_job("s1", "m1", agent="Codex", model="gpt", task_key="T-1",
+                      effort="high", context_tier="1m", main_context=ctx)
+    killed = runs_db.start_job("s2", "m2", main_context=ctx)
+    runs_db.set_job_pid(killed, 999999, main_context=ctx)
+    with patch("os.killpg"):
+        runs_db.kill_job(killed, main_context=ctx)
+    [job] = runs_db.take_active_jobs(ctx)
+    assert {key: job[key] for key in ("session_id", "message", "agent",
+                                      "model", "task_key", "effort",
+                                      "context_tier")} == {
+        "session_id": "s1", "message": "m1", "agent": "Codex", "model": "gpt",
+        "task_key": "T-1", "effort": "high", "context_tier": "1m"}
     assert runs_db.active_jobs(ctx) == []
 
 
@@ -264,7 +273,7 @@ def test_active_jobs_never_raise_on_bad_path(tmp_path):
     assert runs_db.active_jobs(bad) == []
     assert runs_db.start_job("s", "m", main_context=bad) is None
     runs_db.finish_job(None, main_context=bad)  # no-op, no raise
-    runs_db.clear_active_jobs(bad)
+    assert runs_db.take_active_jobs(bad) == []
 
 
 def test_fmt_elapsed():

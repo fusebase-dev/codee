@@ -80,8 +80,10 @@ and send it when the answer is there.
 
 - **Stop** (the square in place of **Send**) ends the answer. You can then write a new message
   in the same chat. Changes that Codee made before the stop stay.
-- **Send again** shows below the last message if its answer failed, for example because Codee
-  restarted. It sends the same text and files again, with the model that is selected now.
+- **Send again** shows below the last message if its answer failed. It sends the same text and
+  files again, with the model that is selected now.
+- If Codee restarts during an answer, the agent continues in the same session after the restart.
+  The step that ran at the restart can be lost, and the agent checks where it stopped.
 
 ## Who can read a chat
 
