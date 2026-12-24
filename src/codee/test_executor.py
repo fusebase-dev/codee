@@ -1,6 +1,7 @@
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -701,6 +702,9 @@ class ParentWorkItemSkipTest(unittest.TestCase):
             patcher = patch.object(executor, name, return_value=result)
             self.addCleanup(patcher.stop)
             patcher.start()
+        threads = patch.dict(executor._trigger_threads, clear=True)
+        self.addCleanup(threads.stop)
+        threads.start()
         provider = patch.object(executor, "tasks_provider", self.provider)
         self.addCleanup(provider.stop)
         provider.start()
@@ -714,15 +718,55 @@ class ParentWorkItemSkipTest(unittest.TestCase):
 
     def test_paused_executor_starts_no_trigger_or_issue_work(self) -> None:
         with patch.object(executor, "is_paused", return_value=True), \
-                patch.object(executor, "trigger_cron_skills") as cron, \
-                patch.object(executor, "trigger_aws_sqs_skills") as sqs, \
-                patch.object(executor, "trigger_email_skills") as email:
+                patch.object(executor, "_start_trigger") as start:
             executor.run_once()
 
-        cron.assert_not_called()
-        sqs.assert_not_called()
-        email.assert_not_called()
+        start.assert_not_called()
         self.provider.get_tasks.assert_not_called()
+
+    def test_a_running_trigger_holds_up_nothing_else(self) -> None:
+        names = {"cron": "trigger_cron_skills",
+                 "aws-sqs": "trigger_aws_sqs_skills",
+                 "email": "trigger_email_skills"}
+        self.provider.get_tasks.return_value = [_polled_task("NIM-5")]
+        for slow in names:
+            with self.subTest(slow=slow), \
+                    patch.dict(executor._trigger_threads, clear=True), \
+                    patch.object(executor, "_submit_task") as submit:
+                release = threading.Event()
+                triggers = {name: getattr(executor, attribute)
+                            for name, attribute in names.items()}
+                for trigger in triggers.values():
+                    trigger.reset_mock(side_effect=True)
+                triggers[slow].side_effect = (
+                    lambda *args, **kwargs: release.wait(10))
+                try:
+                    for _ in range(2):
+                        executor.run_once()
+                        for name in names:
+                            if name != slow:
+                                executor._trigger_threads[name].join(5)
+                    self.assertTrue(executor._trigger_threads[slow].is_alive())
+                    self.assertEqual(submit.call_count, 2)
+                    # The slow one is not started again, the others are.
+                    self.assertEqual(
+                        {name: trigger.call_count
+                         for name, trigger in triggers.items()},
+                        {name: 1 if name == slow else 2 for name in names})
+                finally:
+                    release.set()
+                    executor._trigger_threads[slow].join(5)
+                executor.run_once()
+                for thread in executor._trigger_threads.values():
+                    thread.join(5)
+                self.assertEqual(triggers[slow].call_count, 2)
+
+    def test_a_failed_pass_does_not_stop_the_next_one(self) -> None:
+        trigger = Mock(side_effect=OSError("no state file"))
+        for _ in range(2):
+            executor._start_trigger("cron", trigger)
+            executor._trigger_threads["cron"].join(5)
+        self.assertEqual(trigger.call_count, 2)
 
     def test_pause_while_polling_prevents_issue_launch(self) -> None:
         with patch.object(executor, "is_paused", return_value=True), \

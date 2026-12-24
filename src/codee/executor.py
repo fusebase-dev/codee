@@ -72,6 +72,10 @@ REPO_ROOT = project_root()
 _inflight: set[str] = set()
 _inflight_lock = threading.Lock()
 
+# The last pass of each trigger (cron, SQS, email), by its name. Only the main
+# (polling) thread uses it.
+_trigger_threads: dict[str, threading.Thread] = {}
+
 # The live job the calling thread is running an agent for. Each agent runs in
 # the thread that asked for it, so this is how a spawned process is told apart
 # from another job's running alongside it.
@@ -548,6 +552,33 @@ def _resume_interrupted_jobs() -> dict[int, dict]:
     return requests
 
 
+def _run_trigger(name: str, trigger: Callable[..., None]) -> None:
+    """Trigger worker: one pass over the skills of a trigger."""
+    try:
+        trigger(_run_agent, main_context=context)
+    except Exception as exc:
+        log.error("%s skills failed: %s %s", name, exc, traceback.format_exc())
+
+
+def _start_trigger(name: str, trigger: Callable[..., None]) -> None:
+    """Run a trigger's skills in the background, so nothing else waits for them.
+
+    One pass at a time for each trigger: a cron slot is marked as run, and an
+    email deleted, only after the run, so a second pass would start the same
+    work again. What arrives in the meantime waits for the next pass.
+    """
+    running = _trigger_threads.get(name)
+    if running is not None and running.is_alive():
+        log.debug("%s skills are still running; the next poll checks again.",
+                  name)
+        return
+    # Non-daemon for the same reason as the task agents.
+    thread = threading.Thread(target=_run_trigger, name=f"trigger-{name}",
+                              args=(name, trigger))
+    _trigger_threads[name] = thread
+    thread.start()
+
+
 def run_once() -> None:
     """Single cron tick: reconcile scheduled skills, fetch tasks, and run Claude."""
     log.debug("tick: reconciling scheduled skills and polling for tasks")
@@ -575,9 +606,9 @@ def run_once() -> None:
         log.info("New agent work is paused; active agents continue running.")
         return
 
-    trigger_cron_skills(_run_agent, main_context=context)
-    trigger_aws_sqs_skills(_run_agent, main_context=context)
-    trigger_email_skills(_run_agent, main_context=context)
+    _start_trigger("cron", trigger_cron_skills)
+    _start_trigger("aws-sqs", trigger_aws_sqs_skills)
+    _start_trigger("email", trigger_email_skills)
     # Plugin triggers are ticked by their own scheduler, each at its own
     # interval (see main).
 

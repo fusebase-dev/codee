@@ -80,7 +80,8 @@ The executor ticks **every 60 seconds**. Each tick checks every trigger. Plugin 
 their own schedule: the Teams trigger checks every 30 seconds.
 
 Issue-triggered tasks run in parallel, up to
-[Max parallel tasks](../configuration#max-parallel-tasks).
+[Max parallel tasks](../configuration#max-parallel-tasks). Cron, SQS and email skills run in the
+background, next to the tasks and to each other: at most one run at a time for each of the three.
 
 ## Seeing what ran
 

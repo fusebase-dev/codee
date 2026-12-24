@@ -13,8 +13,8 @@ from codee_main_context.context import project_root, skills_dir as default_skill
 REPO_ROOT = project_root()
 SKILLS_DIR = default_skills_dir(REPO_ROOT)
 
-# How far back to look for a missed scheduled fire. A tick can be delayed for
-# hours because a single run_once may block on long-running Claude jobs (each up
+# How far back to look for a missed scheduled fire. A pass can start
+# hours late because the one before it may still run long Claude jobs (each up
 # to 2h). Without catch-up the exact cron minute is skipped and the job waits a
 # whole period (e.g. a week for "0 0 * * 1"). 24h covers realistic backlogs
 # while still refusing to run occurrences that are absurdly stale.

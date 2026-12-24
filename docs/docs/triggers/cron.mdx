@@ -82,6 +82,7 @@ ignoring the schedule, and the schedule is untouched.
 
 ## Things worth knowing
 
-- **One run at a time, and it blocks the tick.** Every other trigger on that tick waits
-  for it. Keep scheduled work short, or accept that it delays the rest.
-- **Several skills can share a schedule.** They run one after another in the same tick.
+- **Cron runs do not block other work.** They run in the background, so Codee continues to
+  pick up tasks. They do not count towards **Max parallel tasks**.
+- **One cron run at a time.** Several skills can share a schedule; they run one after
+  another. A skill that becomes due during a long cron run starts after it.

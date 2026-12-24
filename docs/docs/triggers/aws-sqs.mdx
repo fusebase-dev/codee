@@ -124,8 +124,10 @@ The run appears on the **Runs** page within a minute.
 
 - **One message per skill per tick.** A tick is a minute, so a queue drains at roughly
   one message a minute, slower if runs are long. SQS is a buffer here, not a fan-out.
-- **The run blocks the tick.** Every other trigger on that tick waits for the agent to
-  finish.
+- **SQS runs do not block other work.** They run in the background, so tasks and other
+  triggers continue. They do not count towards **Max parallel tasks**.
+- **One SQS run at a time.** If several SQS skills have a message, they run one after
+  another. The next messages are received when all of them are done.
 - **Delivery is at-least-once.** SQS can deliver the same message twice, and a crash
   after the agent worked but before the delete has the same effect. Make the skill check
   for an existing ticket before it creates one.
