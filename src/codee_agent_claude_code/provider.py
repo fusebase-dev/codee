@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from codee.lib.custom_mcp import mcp_config_json, run_servers_env
 from codee_agent_abstract.provider import (
     AbstractCodingAgent, AgentModel, ContextUsage, PeepEntry)
 from codee_agent_abstract.transcript import (
@@ -278,6 +279,10 @@ class ClaudeCodeAgent(AbstractCodingAgent):
         # Not in the message: all text after a slash command is its argument.
         if system_note:
             cmd += ["--append-system-prompt", system_note]
+        # Next to the project's `.mcp.json`, which Claude Code reads itself.
+        servers, server_env = run_servers_env(self._cwd)
+        if servers:
+            cmd += ["--mcp-config", json.dumps(mcp_config_json(servers))]
 
         log.info("Running claude with message: %s", user_message)
         log.debug("cwd=%s cmd=%s", self._cwd, " ".join(cmd))
@@ -291,6 +296,7 @@ class ClaudeCodeAgent(AbstractCodingAgent):
                 errors="replace",
                 timeout=self.TIMEOUT_SECONDS,
                 cwd=self._cwd,
+                env={**os.environ, **server_env},
             )
         except subprocess.TimeoutExpired:
             raise RuntimeError("Claude CLI timed out after 2 hours")

@@ -1,4 +1,5 @@
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -338,6 +339,61 @@ class RunAgentSelectionTest(unittest.TestCase):
         self.assertTrue(launched)
         self.assertEqual(thread.call_args.kwargs["args"][-2:],
                          ("max", "long_context"))
+
+
+class ResumeInterruptedJobsTest(unittest.TestCase):
+    """Runs a restart stopped continue under their sessions, for every agent."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        original_data_dir = executor.context.data_dir
+        self.addCleanup(
+            lambda: setattr(executor.context, "data_dir", original_data_dir))
+        executor.context.data_dir = Path(temporary.name)
+        self.addCleanup(executor._inflight.clear)
+
+    def _start(self, session: str, message: str, agent: str,
+               task_key: str = "") -> int:
+        return runs_db.start_job(session, message, agent=agent, model="m",
+                                 task_key=task_key, effort="high",
+                                 main_context=executor.context)
+
+    def test_tasks_and_messages_continue_when_their_session_exists(self) -> None:
+        self._start("thread-1", "/story-developer NIM-1", "Codex", "NIM-1")
+        self._start("no-session", "/story-developer NIM-2", "Codex", "NIM-2")
+        chat = self._start("sid-3", "hi", "GitHub Copilot")
+        with patch.object(CodexAgent, "has_session",
+                          side_effect=lambda s, cwd: s != "no-session"), \
+                patch.object(GitHubCopilotAgent, "has_session",
+                             return_value=True), \
+                patch.object(executor, "is_paused", return_value=False), \
+                patch.object(executor.threading, "Thread") as thread:
+            requests = executor._resume_interrupted_jobs()
+
+        self.assertEqual(list(requests), [chat])
+        self.assertEqual(requests[chat]["session_id"], "sid-3")
+        [call] = thread.call_args_list
+        self.assertEqual(call.kwargs["args"], (
+            "NIM-1", runs_db.RESUME_PROMPT, "thread-1", "story-developer",
+            "m", "Codex", "/story-developer NIM-1", "high", "", True))
+        self.assertEqual(executor._inflight, {"NIM-1"})
+        self.assertEqual(runs_db.active_jobs(executor.context), [])
+
+    def test_a_paused_codee_continues_nothing(self) -> None:
+        self._start("sid-1", "hi", "Codex")
+        with patch.object(CodexAgent, "has_session", return_value=True), \
+                patch.object(executor, "is_paused", return_value=True):
+            self.assertEqual(executor._resume_interrupted_jobs(), {})
+
+    def test_stop_orphan_stops_the_agent_process_group(self) -> None:
+        process = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(process.kill)
+        executor._stop_orphan(process.pid, "claude")  # not the agent's CLI
+        self.assertIsNone(process.poll())
+        with patch.object(executor, "ORPHAN_STOP_SECONDS", 1):
+            executor._stop_orphan(process.pid, "sleep")
+        self.assertEqual(process.wait(5), -15)
 
 
 class RunTaskLoggingTest(unittest.TestCase):
