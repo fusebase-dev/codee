@@ -38,6 +38,8 @@ class Workflow:
     triggers: frozenset[str] = frozenset()
     # The work ends in these statuses, and in those of ``_FINAL``.
     final: frozenset[str] = frozenset()
+    # A skill only passes through these statuses, so no person must act there.
+    automatic: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -78,7 +80,8 @@ class Step:
     by_codee: bool
     is_return: bool
     is_blocked: bool
-    # Most of the time no agent worked, and no skill starts in this status.
+    # Most of the time no agent worked, and no skill starts in this status or
+    # only passes through it.
     waits: bool
     # The current step, and an agent works now.
     live: bool = False
@@ -164,7 +167,8 @@ def build_path(saved: SavedPath, workflow: Workflow, now: datetime) -> TaskPath:
              != task.moves[position - 1].to_status.casefold()]
     times = [_time(move.at) for move in moves]
     final = _FINAL | _folded(workflow.final)
-    no_wait = final | _folded(workflow.triggers)
+    no_wait = (final | _folded(workflow.triggers)
+               | _folded(workflow.automatic))
     is_done = moves[-1].to_status.casefold() in final
     end = times[-1] if is_done else max(now, times[-1])
 

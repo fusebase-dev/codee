@@ -63,6 +63,16 @@ class ClaudeCodeRunTest(unittest.TestCase):
         cmd = run.call_args.args[0]
         self.assertEqual(cmd[cmd.index("--effort") + 1], "low")
 
+    def test_a_note_is_not_in_the_message(self) -> None:
+        for run_agent in (self.agent.run, self.agent.continue_conversation):
+            with patch("subprocess.run", return_value=_completed()) as run:
+                run_agent("/do-it", SESSION, system_note="From Ann")
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("-p") + 1], "/do-it")
+            self.assertEqual(cmd[cmd.index("--append-system-prompt") + 1],
+                             "From Ann")
+        self.assertNotIn("--append-system-prompt", self._run())
+
     def test_a_skill_run_leaves_the_model_to_the_frontmatter(self) -> None:
         # Claude Code reads the skill's `model:` itself; a flag would override it.
         self.assertNotIn("--model", self._run())

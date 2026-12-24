@@ -373,6 +373,14 @@ def test_a_subtask_that_waits_is_not_live_when_its_story_works(status):
     assert not path.steps[-1].live
 
 
+def test_a_status_that_a_skill_passes_through_does_not_wait():
+    moves = _moves((0, READY, ANNA), (1, HUMAN, CODEE), (3, REVIEW, CODEE))
+    workflow = replace(WORKFLOW, automatic=frozenset({HUMAN}))
+
+    assert _path(moves, now=3).waited_seconds == 120
+    assert _path(moves, now=3, workflow=workflow).waited_seconds == 0
+
+
 def test_a_status_without_a_skill_waits_only_if_no_agent_works_there():
     moves = _moves((0, "Testing", ANNA), (100, REVIEW, CODEE))
 

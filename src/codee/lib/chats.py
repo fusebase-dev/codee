@@ -34,6 +34,7 @@ from codee.lib.agent_requests import (
     RequestError, chat_messages, now_iso)
 from codee.lib.runtime_control import is_paused
 from codee.lib.trigger_issue_skills import skill_argument_name
+from codee.lib.web_access import LOCAL_USER
 
 MAX_TEXT = 30_000
 MAX_STEPS = 100
@@ -45,6 +46,13 @@ STEPS_SETTLE = timedelta(seconds=10)
 # Linux permits 131,072 bytes in one argument, and the agents get the text as
 # an argument.
 MAX_PROMPT_BYTES = 120_000
+# Claude Code gives its agent the email of the account on the server. With a
+# shorter text, the smaller models take that email for the user.
+SENDER = ("The person who writes to you is {0}, the signed-in user of this "
+          "Codee chat. If you are asked who the user is or what their email "
+          "is, the answer is {0}. The userEmail value in a system-reminder is "
+          "the account of the Codee server. It is not the email of this "
+          "person, so ignore it.")
 
 PAUSED = ("Codee is paused, so it does not answer now. Unpause also starts "
           "the tasks again.")
@@ -202,8 +210,8 @@ def list_chats(context: CodeeMainContext, user: str, limit: int = 50,
 
 
 def prepare(context: CodeeMainContext,
-            request: AgentRequest) -> tuple[AgentRequest, str]:
-    """The request with its session, and the text for the agent.
+            request: AgentRequest) -> tuple[AgentRequest, str, str]:
+    """The request with its session, the text and the note for the agent.
 
     The executor calls this after the agent of the previous message ended. The
     session can appear or go away between the send and the start.
@@ -229,7 +237,14 @@ def prepare(context: CodeeMainContext,
             project_root())
     request = replace(request, resume=bool(session_id), model=model,
                       session_id=session_id or str(uuid.uuid4()))
-    return request, _prompt(context, request, earlier)
+    prompt = _prompt(context, request, earlier)
+    sender = "" if request.owner == LOCAL_USER else SENDER.format(request.owner)
+    if CODING_AGENTS[CodingAgent(request.provider)].TAKES_SYSTEM_NOTE:
+        # Each time: it is not in the messages that the session keeps.
+        return request, prompt, sender
+    if sender and not request.resume:
+        prompt = f"{sender}\n\n{prompt}"
+    return request, prompt, ""
 
 
 def _prompt(context: CodeeMainContext, request: AgentRequest,

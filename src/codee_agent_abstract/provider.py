@@ -133,6 +133,9 @@ class AbstractCodingAgent(ABC):
     BEST_MODELS: tuple[str, ...] = ("",)
     # What this CLI's error says when it can't run the model it was given.
     MODEL_UNAVAILABLE: re.Pattern[str] | None = None
+    # Whether ``run`` and ``continue_conversation`` take a ``system_note``: a
+    # text for the agent that is not a part of the user's message.
+    TAKES_SYSTEM_NOTE = False
 
     def __init__(self, settings: Settings, cwd: Path):
         self._cwd = cwd

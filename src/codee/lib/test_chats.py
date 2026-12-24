@@ -21,8 +21,10 @@ from codee_main_context.context import CodeeMainContext, CodingAgent
 from codee.coding_agents import CODING_AGENTS
 from codee.lib import agent_requests, chats, runs_db
 from codee.lib.runtime_control import set_paused
+from codee.lib.web_access import LOCAL_USER
 
 ANN, BOB = "ann@example.com", "bob@example.com"
+FROM_ANN = chats.SENDER.format(ANN)
 
 
 def upload(name: str, content: bytes = b"x" * 2048,
@@ -32,7 +34,8 @@ def upload(name: str, content: bytes = b"x" * 2048,
 
 
 class FakeAgent(AbstractCodingAgent):
-    """An agent whose sessions are in memory."""
+    """An agent whose sessions are in memory. It takes a note, as Claude Code."""
+    TAKES_SYSTEM_NOTE = True
     sessions: dict[str, list[PeepEntry]] = {}
 
     def run(self, *args, **kwargs) -> str:
@@ -48,7 +51,8 @@ class FakeAgent(AbstractCodingAgent):
 
 
 class FileAgent(FakeAgent):
-    """An agent with no slash commands, as Codex."""
+    """An agent with no slash commands and no note, as Codex."""
+    TAKES_SYSTEM_NOTE = False
 
     def skill_prompt(self, slug, path, argument="", argument_name=""):
         return skill_file_prompt(path, self._cwd, argument, argument_name)
@@ -74,6 +78,7 @@ class ChatCase(unittest.TestCase):
         # (text, session, resume) of each start of the agent.
         self.calls: list[tuple[str, str, bool]] = []
         self.models: list[str] = []
+        self.notes: list[str] = []
         self.gate = threading.Event()
         self.gate.set()
         # What the agent does: the session that it opens, and its failure.
@@ -86,9 +91,11 @@ class ChatCase(unittest.TestCase):
         self.addCleanup(self.finish)
 
     def run_agent(self, message, session_id, model="", agent="", *, label="",
-                  resume=False, on_job=None, on_session=None):
+                  resume=False, on_job=None, on_session=None,
+                  system_note=""):
         self.calls.append((message, session_id, resume))
         self.models.append(model)
+        self.notes.append(system_note)
         on_job(None)
         opened = self.own_session or session_id
         if self.opens_session:
@@ -350,8 +357,8 @@ class PromptTest(ChatCase):
             settings.return_value.coding_agent = CodingAgent.CODEX
             self.ask("/planner NIM-1")
         self.assertEqual(self.calls[0][0], (
-            "Read .claude/skills/planner/SKILL.md and follow its instructions "
-            "exactly. STORY_ID = NIM-1"))
+            f"{FROM_ANN}\n\nRead .claude/skills/planner/SKILL.md and follow its "
+            "instructions exactly. STORY_ID = NIM-1"))
 
     def test_other_texts_go_as_they_are(self) -> None:
         texts = ["/home/ann/app is slow", "/empty x", "/unknown", "/../x y",
@@ -360,7 +367,40 @@ class PromptTest(ChatCase):
             settings.return_value.coding_agent = CodingAgent.CODEX
             for text in texts:
                 self.ask(text)
+        self.assertEqual([call[0] for call in self.calls],
+                         [f"{FROM_ANN}\n\n{text}" for text in texts])
+
+    def test_the_sender_is_not_in_the_arguments_of_a_skill(self) -> None:
+        texts = ["/planner", "/planner NIM-1", "hi"]
+        for text in texts:
+            self.ask(text)
         self.assertEqual([call[0] for call in self.calls], texts)
+        self.assertEqual(self.notes, [FROM_ANN] * 3)
+        self.assertIn(ANN, FROM_ANN)
+
+    def test_the_sender_when_a_session_continues(self) -> None:
+        self.ask("second", self.ask("first"))
+        self.assertEqual(self.notes, [FROM_ANN] * 2)
+        with patch.object(chats, "load_settings") as settings:
+            settings.return_value.coding_agent = CodingAgent.CODEX
+            chat_id = self.ask("first")
+        self.ask("second", chat_id)
+        # The session keeps the first message, so one time is enough.
+        self.assertEqual([call[0] for call in self.calls[2:]],
+                         [f"{FROM_ANN}\n\nfirst", "second"])
+        self.assertEqual(self.notes[2:], ["", ""])
+        # The chat shows only the text of the user.
+        self.assertEqual(self.chat(chat_id)["messages"][0]["text"], "first")
+
+    def test_no_sender_without_a_sign_in_proxy(self) -> None:
+        for agent in (CodingAgent.CLAUDE_CODE, CodingAgent.CODEX):
+            with patch.object(chats, "load_settings") as settings:
+                settings.return_value.coding_agent = agent
+                chats.send(self.context, LOCAL_USER, "hi")
+            self.worker.tick()
+            self.finish()
+        self.assertEqual([call[0] for call in self.calls], ["hi", "hi"])
+        self.assertEqual(self.notes, ["", ""])
 
     def test_a_dash_is_not_an_option(self) -> None:
         self.ask("--version")
