@@ -420,18 +420,18 @@ class SessionTest(Case):
 
     def test_a_busy_database_does_not_sign_the_person_out(self) -> None:
         self.sign_in()
-        database = self.root / "codee.db"
-        lock = sqlite3.connect(database, isolation_level=None)
-        self.addCleanup(lock.close)
-        lock.execute("BEGIN EXCLUSIVE")
-        with patch.object(ui_sessions, "get_db_connection",
-                          lambda _: sqlite3.connect(database, timeout=0)):
+
+        def locked(_):
+            # In WAL mode a writer no longer blocks this read, so the lock is
+            # simulated: it is what a write that holds it too long gives.
+            raise sqlite3.OperationalError("database is locked")
+
+        with patch.object(ui_sessions, "get_db_connection", locked):
             for headers in ({}, PAGE):
                 answer = self.http.get("/ping", headers=headers)
                 self.assertEqual(answer.status_code, 503)
                 self.assertEqual(answer.text, sign_in.NO_DATABASE)
                 self.assertNotIn("set-cookie", answer.headers)
-        lock.execute("ROLLBACK")
         self.assertEqual(self.http.get("/ping").status_code, 200)
 
 
