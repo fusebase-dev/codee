@@ -10,4 +10,9 @@ def _get_db_path(main_context: CodeeMainContext) -> Path:
 
 
 def get_db_connection(main_context: CodeeMainContext) -> Connection:
-    return sqlite3.connect(_get_db_path(main_context))
+    # Many agents and the dashboard write at the same time. The default 5 s
+    # wait made writes fail with "database is locked" (lost runs, ghost jobs).
+    # WAL lets readers work while one writer writes; the setting stays in the file.
+    conn = sqlite3.connect(_get_db_path(main_context), timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
